@@ -2,13 +2,13 @@
 //! analytical/MC/Dual collimators, `.isd` isotopes, multi-projection SPECT, and `scattwin`).
 
 use crate::tally::Tally;
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use ndarray::Array3;
 use rayon::prelude::*;
 use simind_core::{
-    eval_gtf_f32x8, fast_exp, fast_exp_f32x8, fast_ln, horiz_cylinder_exit_f32x8,
-    CrossSectionTable, EnergyResModel, EnergyWindow, IniConfig, PhantomType, Photon, SimConfig,
-    SimRng, SourceType, XoshiroRng,
+    eval_gtf_f32x8, fast_exp, fast_exp_f32, fast_exp_f32x8, fast_ln, fast_ln_f32,
+    horiz_cylinder_exit_f32x8, CrossSectionTable, EnergyResModel, EnergyWindow, IniConfig,
+    PhantomType, Photon, SimConfig, SimRng, SourceType, XoshiroRng,
 };
 use wide::f32x8;
 use simind_detector::{
@@ -16,11 +16,12 @@ use simind_detector::{
 };
 use simind_io::output::SimulationSummary;
 use simind_physics::{
-    compton_scatter_trig, compton_scatter_trig_lut, forced_compton_weight,
-    forced_compton_weight_lut, forced_rayleigh_weight, kn_inv_4pi_lut, kn_inv_cdf_lut,
-    rayleigh_scatter, rotate_direction_trig, sample_cone_direction, sample_isotropic,
-    AnalyticalPhantom, AnalyticalSource, IsotopeSampler, JaszczakSource, MyocardSource,
-    SpectOrbit, TransmissionSource, VoxelPhantom, VoxelSource,
+    compton_scatter_trig, compton_scatter_trig_f32, compton_scatter_trig_lut,
+    forced_compton_weight, forced_compton_weight_f32, forced_compton_weight_lut,
+    forced_rayleigh_weight, kn_inv_4pi_lut, kn_inv_cdf_lut, path_to_horiz_cylinder_f32,
+    rayleigh_scatter, rotate_direction_trig, rotate_direction_trig_f32, sample_cone_direction,
+    sample_isotropic, sample_isotropic_f32, AnalyticalPhantom, AnalyticalSource, IsotopeSampler,
+    JaszczakSource, MyocardSource, SpectOrbit, TransmissionSource, VoxelPhantom, VoxelSource,
 };
 use simind_scoring::ScattWinScorer;
 use std::sync::Arc;
@@ -751,6 +752,19 @@ fn simulate_chunk_analytical<R: SimRng>(
         let neg_mu0_v = f32x8::splat((-cs_hv0.total) as f32);
         let init_w_v = f32x8::splat(initial_weight as f32);
 
+        let origin_f32 = origin_phant.as_vec3();
+        let hv0_f32 = hv0 as f32;
+        let init_w_f32 = initial_weight as f32;
+        let cutoff_f32 = cutoff_kev as f32;
+        let half_x_f32 = phantom.half_dims_cm.x as f32;
+        let inv_y_f32 = phantom.inv_half_dims_cm.y as f32;
+        let inv_z_f32 = phantom.inv_half_dims_cm.z as f32;
+        let z_det_f32 = col.z_detector_cm as f32;
+        let theta_max_f32 = theta_max as f32;
+        let half_theta_f32 = (0.5 * theta_max) as f32;
+        let slope_to_t_f32 = col.slope_to_t as f32;
+        let cs_hv0_f32 = phantom_table.lookup_unmasked_f32(hv0_f32);
+
         while remaining >= 8 {
             remaining -= 8;
 
@@ -759,10 +773,10 @@ fn simulate_chunk_analytical<R: SimRng>(
             let mut cp_arr = [0.0_f32; 8];
             let mut sp_arr = [0.0_f32; 8];
             for lane in 0..8 {
-                let (u, cp, sp) = rng.uniform_and_unit_circle();
-                u_arr[lane] = u as f32;
-                cp_arr[lane] = cp as f32;
-                sp_arr[lane] = sp as f32;
+                let (u, cp, sp) = rng.uniform_and_unit_circle_f32();
+                u_arr[lane] = u;
+                cp_arr[lane] = cp;
+                sp_arr[lane] = sp;
             }
             let u_v = f32x8::new(u_arr);
             let cp_v = f32x8::new(cp_arr);
@@ -800,10 +814,10 @@ fn simulate_chunk_analytical<R: SimRng>(
 
             for lane in 0..8 {
                 if t_arr[lane] < 1.0 {
-                    let det_x = f64::from(det_x_arr[lane]);
-                    let det_y = f64::from(det_y_arr[lane]);
                     let w_enter = f64::from(w_arr[lane]);
-                    if w_enter > 0.0 && detector.inside_aperture(det_x, det_y) {
+                    if w_enter > 0.0 && detector.inside_aperture_f32(det_x_arr[lane], det_y_arr[lane]) {
+                        let det_x = f64::from(det_x_arr[lane]);
+                        let det_y = f64::from(det_y_arr[lane]);
                         tally.entering_crystal_weight += w_enter;
                         if let Some(outcome) = detector.transport_fast(
                             DVec3::new(det_x, det_y, col.z_detector_cm),
@@ -835,74 +849,103 @@ fn simulate_chunk_analytical<R: SimRng>(
                 }
             }
 
-            // 2. Scatter orders 1..=max_scatter for the 8 histories
+            // 2. Scatter orders 1..=max_scatter for the 8 histories (pure f32 inner loop)
             if max_scatter > 0 {
                 for _ in 0..8 {
-                    let mut analog_pos = origin_phant;
-                    let mut analog_dir = sample_isotropic(rng);
-                    let mut analog_e = hv0;
-                    let mut analog_w = initial_weight;
-                    let mut cs = cs_hv0;
+                    let mut analog_pos = origin_f32;
+                    let mut analog_dir = sample_isotropic_f32(rng);
+                    let mut analog_e = hv0_f32;
+                    let mut analog_w = init_w_f32;
+                    let mut cs = cs_hv0_f32;
 
                     for order in 1..=max_scatter {
                         if order > 1 {
-                            if analog_e <= cutoff_kev || analog_w <= 0.0 {
+                            if analog_e <= cutoff_f32 || analog_w <= 0.0_f32 {
                                 break;
                             }
-                            cs = phantom_table.lookup_unmasked(analog_e);
+                            cs = phantom_table.lookup_unmasked_f32(analog_e);
                         }
-                        if cs.total <= 0.0 {
+                        if cs.total <= 0.0_f32 {
                             break;
                         }
-                        let d_exit = phantom.path_to_exit_interior(analog_pos, analog_dir);
+                        let d_exit = path_to_horiz_cylinder_f32(
+                            analog_pos,
+                            analog_dir,
+                            half_x_f32,
+                            inv_y_f32,
+                            inv_z_f32,
+                        );
                         let tau_exit = cs.total * d_exit;
-                        if tau_exit <= 1.0e-12 {
+                        if tau_exit <= 1.0e-7_f32 {
                             break;
                         }
-                        let p_interact = 1.0 - fast_exp(-tau_exit);
-                        if p_interact <= 0.0 {
+                        let p_interact = 1.0_f32 - fast_exp_f32(-tau_exit);
+                        if p_interact <= 0.0_f32 {
                             break;
                         }
-                        let step = -fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30))
-                            * cs.inv_total;
+                        let step = -fast_ln_f32(
+                            (1.0_f32 - rng.uniform_f32() * p_interact).max(1.0e-30_f32),
+                        ) * cs.inv_total;
                         analog_pos += analog_dir * step;
 
                         let mu_scatter = cs.compton + cs.coherent;
-                        if mu_scatter <= 0.0 {
+                        if mu_scatter <= 0.0_f32 {
                             break;
                         }
                         analog_w *= p_interact * (mu_scatter * cs.inv_total);
-                        let is_compton = rng.uniform() * mu_scatter < cs.compton;
+                        let is_compton = rng.uniform_f32() * mu_scatter < cs.compton;
 
-                        if let Some((dir_cam, inv_w, w_geom)) =
-                            sample_cone_and_gtf(rng, theta_max, cos_max, linear_theta, col)
-                        {
-                            let dz = col.z_detector_cm - analog_pos.z;
+                        let (u_c, cp_c, sp_c) = rng.uniform_and_unit_circle_f32();
+                        let theta = theta_max_f32 * u_c;
+                        let t2 = theta * theta;
+                        let sin_t = theta * (1.0_f32 - t2 * (1.0_f32 / 6.0_f32 - t2 * (1.0_f32 / 120.0_f32)));
+                        let cos_t_c = 1.0_f32 - t2 * (0.5_f32 - t2 * (1.0_f32 / 24.0_f32));
+                        let inv_w = 1.0_f32 + t2 * (0.5_f32 + t2 * (5.0_f32 / 24.0_f32));
+                        let t_col = slope_to_t_f32 * sin_t * inv_w;
+                        if t_col < 1.0_f32 {
+                            let dir_cam = Vec3::new(sin_t * cp_c, sin_t * sp_c, cos_t_c);
+                            let dz = z_det_f32 - analog_pos.z;
                             let det_x = analog_pos.x + dir_cam.x * inv_w * dz;
                             let det_y = analog_pos.y + dir_cam.y * inv_w * dz;
-                            if detector.inside_aperture(det_x, det_y) {
+                            if detector.inside_aperture_f32(det_x, det_y) {
+                                let w_geom =
+                                    half_theta_f32 * sin_t * (col.eval_gtf_from_t(f64::from(t_col)) as f32);
                                 let cos_t = analog_dir.dot(dir_cam);
                                 let (forced_e, pdf_4pi) = if is_compton {
-                                    forced_compton_weight_lut(analog_e, cos_t, kn_4pi)
+                                    forced_compton_weight_f32(analog_e, cos_t, kn_4pi)
                                 } else {
                                     (
                                         analog_e,
-                                        forced_rayleigh_weight(analog_e, cos_t, phantom_table),
+                                        forced_rayleigh_weight(
+                                            f64::from(analog_e),
+                                            f64::from(cos_t),
+                                            phantom_table,
+                                        ) as f32,
                                     )
                                 };
                                 let forced_w = analog_w * w_geom * pdf_4pi;
-                                if forced_e > cutoff_kev && forced_w > 0.0 {
-                                    let d_out = phantom.path_to_exit_interior(analog_pos, dir_cam);
+                                if forced_e > cutoff_f32 && forced_w > 0.0_f32 {
+                                    let d_out = path_to_horiz_cylinder_f32(
+                                        analog_pos,
+                                        dir_cam,
+                                        half_x_f32,
+                                        inv_y_f32,
+                                        inv_z_f32,
+                                    );
                                     let tau_out =
-                                        phantom_table.lookup_unmasked(forced_e).total * d_out;
-                                    let w_enter = forced_w * fast_exp(-tau_out);
+                                        phantom_table.lookup_unmasked_f32(forced_e).total * d_out;
+                                    let w_enter = f64::from(forced_w * fast_exp_f32(-tau_out));
                                     if w_enter > 0.0 {
                                         tally.entering_crystal_weight += w_enter;
                                         if let Some(outcome) = detector.transport_fast(
-                                            DVec3::new(det_x, det_y, col.z_detector_cm),
-                                            dir_cam,
-                                            inv_w,
-                                            forced_e,
+                                            DVec3::new(
+                                                f64::from(det_x),
+                                                f64::from(det_y),
+                                                col.z_detector_cm,
+                                            ),
+                                            dir_cam.as_dvec3(),
+                                            f64::from(inv_w),
+                                            f64::from(forced_e),
                                             w_enter,
                                             order,
                                             crystal_table,
@@ -928,13 +971,14 @@ fn simulate_chunk_analytical<R: SimRng>(
                         if order < max_scatter {
                             if is_compton {
                                 let (cos_t, new_e, c_phi, s_phi) =
-                                    compton_scatter_trig_lut(analog_e, phantom_table, kn_cdf, rng);
+                                    compton_scatter_trig_f32(analog_e, phantom_table, kn_cdf, rng);
                                 analog_e = new_e;
-                                analog_dir = rotate_direction_trig(analog_dir, cos_t, c_phi, s_phi);
+                                analog_dir = rotate_direction_trig_f32(analog_dir, cos_t, c_phi, s_phi);
                             } else {
-                                let cos_t = rayleigh_scatter(analog_e, phantom_table, rng);
-                                let (c_phi, s_phi) = rng.unit_circle();
-                                analog_dir = rotate_direction_trig(analog_dir, cos_t, c_phi, s_phi);
+                                let cos_t =
+                                    rayleigh_scatter(f64::from(analog_e), phantom_table, rng) as f32;
+                                let (_, c_phi, s_phi) = rng.uniform_and_unit_circle_f32();
+                                analog_dir = rotate_direction_trig_f32(analog_dir, cos_t, c_phi, s_phi);
                             }
                         }
                     }

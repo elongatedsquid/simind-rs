@@ -101,6 +101,17 @@ impl ScintillationDetector {
         }
     }
 
+    /// Single-precision aperture check for `f32` transport hot loops.
+    #[inline(always)]
+    pub fn inside_aperture_f32(&self, x: f32, y: f32) -> bool {
+        let hx = self.half_length_x_cm as f32;
+        if let Some(hy) = self.half_width_y_cm {
+            x.abs() <= hx && y.abs() <= (hy as f32)
+        } else {
+            x * x + y * y <= hx * hx
+        }
+    }
+
     /// Transport a photon entering the crystal at `z = z_front_cm` (`MAIN__` lines 822–920 + `crystal_`).
     ///
     /// Spatial resolution blurring (`fwhm_spatial_cm`) is only applied when the blurred energy
@@ -345,7 +356,7 @@ impl ScintillationDetector {
                 }
                 break;
             }
-            if !self.inside_aperture(f64::from(next_pos.x), f64::from(next_pos.y)) {
+            if !self.inside_aperture_f32(next_pos.x, next_pos.y) {
                 break;
             }
             pos = next_pos;

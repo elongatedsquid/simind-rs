@@ -408,6 +408,31 @@ pub fn forced_compton_weight_lut(energy_kev: f64, cos_theta: f64, lut: &[f64]) -
     (new_energy, dsig_factor * inv_4pi_scaled)
 }
 
+/// Single-precision forced Compton scattering weight `(new_energy_kev, angular_pdf_4pi)`
+/// for `f32` scatter loops.
+#[inline(always)]
+pub fn forced_compton_weight_f32(energy_kev: f32, cos_theta: f32, lut: &[f64]) -> (f32, f32) {
+    let cos_t = cos_theta.clamp(-1.0_f32, 1.0_f32);
+    let alpha = energy_kev * (1.0_f32 / ELECTRON_REST_MASS_KEV as f32);
+    let inv_eps = 1.0_f32 + alpha * (1.0_f32 - cos_t);
+    let eps = inv_eps.recip();
+    let new_energy = energy_kev * eps;
+
+    let sin2 = (1.0_f32 - cos_t * cos_t).max(0.0_f32);
+    let dsig_factor = eps * eps * (eps + inv_eps - sin2);
+
+    let max_i = lut.len() - 1;
+    let pos = (energy_kev * 2.0_f32).clamp(0.0_f32, max_i as f32);
+    let i0 = pos as usize;
+    let i1 = (i0 + 1).min(max_i);
+    let frac = pos - (i0 as f32);
+    let l0 = lut[i0] as f32;
+    let l1 = lut[i1] as f32;
+    let inv_4pi_scaled = l0 + frac * (l1 - l0);
+
+    (new_energy, dsig_factor * inv_4pi_scaled)
+}
+
 /// Forced Compton scattering probability per unit solid angle times $4\pi$ (`w_scattering_`):
 /// given incoming photon energy `energy_kev` and forced scattering cosine `cos_theta`,
 /// returns `(new_energy_kev, angular_pdf_4pi)` matching `w_scattering_` (pure Klein-Nishina

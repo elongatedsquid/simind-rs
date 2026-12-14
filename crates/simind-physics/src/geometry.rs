@@ -13,6 +13,15 @@ pub fn sample_isotropic<R: SimRng>(rng: &mut R) -> DVec3 {
     DVec3::new(sin_theta * cos_phi, sin_theta * sin_phi, cos_theta)
 }
 
+/// Single-precision isotropic unit direction sampler with zero trig calls and a single RNG draw.
+#[inline(always)]
+pub fn sample_isotropic_f32<R: SimRng>(rng: &mut R) -> Vec3 {
+    let (u, cos_phi, sin_phi) = rng.uniform_and_unit_circle_f32();
+    let cos_theta = 2.0_f32 * u - 1.0_f32;
+    let sin_theta = (1.0_f32 - cos_theta * cos_theta).max(0.0_f32).sqrt();
+    Vec3::new(sin_theta * cos_phi, sin_theta * sin_phi, cos_theta)
+}
+
 /// Sample a direction uniformly in polar angle (if `linear_theta`) or solid angle
 /// within a cone of half-angle `theta_max_rad` around `+Z`.
 ///
@@ -173,6 +182,41 @@ pub fn path_to_horiz_cylinder(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
         }
     }
     if t.is_finite() { t } else { 0.0 }
+}
+
+/// Single-precision distance from an interior point `pos` (in phantom-centered coordinates)
+/// along unit ray `dir` to the surface of a horizontal elliptical cylinder.
+#[inline(always)]
+pub fn path_to_horiz_cylinder_f32(
+    pos: Vec3,
+    dir: Vec3,
+    half_x: f32,
+    inv_half_y: f32,
+    inv_half_z: f32,
+) -> f32 {
+    let py = pos.y * inv_half_y;
+    let pz = pos.z * inv_half_z;
+    let dy = dir.y * inv_half_y;
+    let dz = dir.z * inv_half_z;
+
+    let a = dy * dy + dz * dz;
+    let mut t = if a > 1.0e-12_f32 {
+        let b = py * dy + pz * dz;
+        let c = py * py + pz * pz - 1.0_f32;
+        let disc = (b * b - a * c).max(0.0_f32);
+        ((-b + disc.sqrt()) / a).max(0.0_f32)
+    } else {
+        f32::INFINITY
+    };
+
+    if dir.x.abs() > 1.0e-7_f32 {
+        let x_hit = pos.x + dir.x * t;
+        if !t.is_finite() || x_hit.abs() > half_x {
+            let cap = if dir.x > 0.0_f32 { half_x } else { -half_x };
+            t = ((cap - pos.x) / dir.x).max(0.0_f32);
+        }
+    }
+    if t.is_finite() { t } else { 0.0_f32 }
 }
 
 /// Distance from an interior point `pos` along unit ray `dir` to a vertical elliptical cylinder
