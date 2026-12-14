@@ -1,0 +1,19 @@
+[package]
+name = "simind-engine"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+simind-core.workspace = true
+simind-io.workspace = true
+simind-physics.workspace = true
+simind-detector.workspace = true
+simind-scoring.workspace = true
+glam.workspace = true
+ndarray.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

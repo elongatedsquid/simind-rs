@@ -1,0 +1,704 @@
+//! Typed simulation configuration replacing `COMMON /c_smc_/` and `simind.ini`.
+
+use crate::error::{CoreError, Result};
+
+/// Number of floating-point parameters in an `.smc` file (`hvinit`..`smc120`).
+pub const SMC_PARAM_COUNT: usize = 120;
+/// Number of boolean flags in an `.smc` file (`flag(1:30)`).
+pub const SMC_FLAG_COUNT: usize = 30;
+/// Number of text variable slots in an `.smc` V2 file.
+pub const SMC_TEXT_COUNT: usize = 8;
+/// Number of data file slots in an `.smc` V2 file.
+pub const SMC_DATAFILE_COUNT: usize = 12;
+
+/// Raw 120-element `.smc` parameter array with typed accessors matching `COMMON /c_smc_/`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmcParams {
+    raw: [f64; SMC_PARAM_COUNT],
+}
+
+impl Default for SmcParams {
+    fn default() -> Self {
+        Self {
+            raw: [0.0; SMC_PARAM_COUNT],
+        }
+    }
+}
+
+impl SmcParams {
+    /// Create from a 120-element array.
+    pub const fn new(raw: [f64; SMC_PARAM_COUNT]) -> Self {
+        Self { raw }
+    }
+
+    /// Borrow the underlying 0-based slice of 120 parameters.
+    pub fn as_slice(&self) -> &[f64; SMC_PARAM_COUNT] {
+        &self.raw
+    }
+
+    /// Get a parameter by its 1-based SIMIND index (`1..=120`).
+    pub fn get(&self, index_1based: usize) -> Result<f64> {
+        if !(1..=SMC_PARAM_COUNT).contains(&index_1based) {
+            return Err(CoreError::InvalidSmcIndex {
+                index: index_1based,
+            });
+        }
+        Ok(self.raw[index_1based - 1])
+    }
+
+    /// Set a parameter by its 1-based SIMIND index (`1..=120`).
+    pub fn set(&mut self, index_1based: usize, value: f64) -> Result<()> {
+        if !(1..=SMC_PARAM_COUNT).contains(&index_1based) {
+            return Err(CoreError::InvalidSmcIndex {
+                index: index_1based,
+            });
+        }
+        self.raw[index_1based - 1] = value;
+        Ok(())
+    }
+
+    /// Index 1: Initial photon energy in keV (negative => sample from isotope routine).
+    pub const fn photon_energy_kev(&self) -> f64 {
+        self.raw[0]
+    }
+    /// Indices 2, 3, 4: Source half-dimensions (x, y, z) in cm.
+    pub const fn source_half_dims_cm(&self) -> [f64; 3] {
+        [self.raw[1], self.raw[2], self.raw[3]]
+    }
+    /// Indices 5, 6, 7: Phantom half-dimensions (x, y, z) in cm.
+    pub const fn phantom_half_dims_cm(&self) -> [f64; 3] {
+        [self.raw[4], self.raw[5], self.raw[6]]
+    }
+    /// Index 8: Detector crystal length X (cm).
+    pub const fn detector_length_x_cm(&self) -> f64 {
+        self.raw[7]
+    }
+    /// Index 9: Detector crystal thickness Z (cm).
+    pub const fn detector_thickness_z_cm(&self) -> f64 {
+        self.raw[8]
+    }
+    /// Index 10: Detector crystal width Y (cm); `0.0` means circular detector of radius `detx`.
+    pub const fn detector_width_y_cm(&self) -> f64 {
+        self.raw[9]
+    }
+    /// Index 11: Backscatter compartment thickness (cm).
+    pub const fn backscatter_thickness_cm(&self) -> f64 {
+        self.raw[10]
+    }
+    /// Index 12: Distance from origin to detector surface (cm).
+    pub const fn distance_to_detector_cm(&self) -> f64 {
+        self.raw[11]
+    }
+    /// Index 13: Protective cover thickness (cm).
+    pub const fn cover_thickness_cm(&self) -> f64 {
+        self.raw[12]
+    }
+    /// Index 14: Phantom geometry type code.
+    pub fn phantom_type(&self) -> PhantomType {
+        PhantomType::from_code(self.raw[13].round() as i32)
+    }
+    /// Index 15: Source geometry type code.
+    pub fn source_type(&self) -> SourceType {
+        SourceType::from_code(self.raw[14].round() as i32)
+    }
+    /// Indices 16, 17, 18: Source translation (x, y, z) in cm.
+    pub const fn source_shift_cm(&self) -> [f64; 3] {
+        [self.raw[15], self.raw[16], self.raw[17]]
+    }
+    /// Index 19: Emission acceptance solid-angle mode (`tetdeg`).
+    pub const fn emission_mode(&self) -> i32 {
+        self.raw[18] as i32
+    }
+    /// Index 20: Upper energy window threshold (keV, or `%` if negative).
+    pub const fn upper_energy_window_raw(&self) -> f64 {
+        self.raw[19]
+    }
+    /// Index 21: Lower energy window threshold (keV, or `%` if negative).
+    pub const fn lower_energy_window_raw(&self) -> f64 {
+        self.raw[20]
+    }
+    /// Index 22: Energy resolution FWHM (%) at `abs(hvinit)`.
+    pub const fn energy_resolution_fwhm_pct(&self) -> f64 {
+        self.raw[21]
+    }
+    /// Index 23: Intrinsic spatial resolution FWHM (cm).
+    pub const fn intrinsic_spatial_fwhm_cm(&self) -> f64 {
+        self.raw[22]
+    }
+    /// Index 24: Photons emitted per decay (`gamma`).
+    pub const fn photons_per_decay(&self) -> f64 {
+        self.raw[23]
+    }
+    /// Index 25: Source activity in `MBq` (`aktiv`).
+    pub const fn activity_mbq(&self) -> f64 {
+        self.raw[24]
+    }
+    /// Index 26: Photon histories scaling factor (`photon1`).
+    pub const fn histories_factor(&self) -> f64 {
+        self.raw[25]
+    }
+    /// Index 27: Energy spectrum bin width in keV/channel (`chanel`).
+    pub const fn kev_per_channel(&self) -> f64 {
+        self.raw[26]
+    }
+    /// Index 28: Projection pixel size (cm).
+    pub const fn pixel_size_cm(&self) -> f64 {
+        self.raw[27]
+    }
+    /// Index 29: Number of SPECT projections.
+    pub const fn num_projections(&self) -> usize {
+        let n = self.raw[28] as usize;
+        if n == 0 { 1 } else { n }
+    }
+    /// Index 30: SPECT rotation mode.
+    pub const fn rotation_mode(&self) -> i32 {
+        self.raw[29] as i32
+    }
+    /// Index 41: Starting SPECT angle (degrees).
+    pub const fn start_angle_deg(&self) -> f64 {
+        self.raw[40]
+    }
+    /// Index 43–44: Camera head offset X, Y (cm).
+    pub const fn camera_offset_cm(&self) -> [f64; 2] {
+        [self.raw[42], self.raw[43]]
+    }
+    /// Indices 46–52: Collimator hole X/Y, septa X/Y, center shift X/Y, thickness Z (cm).
+    pub const fn collimator_hole_x_cm(&self) -> f64 {
+        self.raw[45]
+    }
+    pub const fn collimator_hole_y_cm(&self) -> f64 {
+        self.raw[46]
+    }
+    pub const fn collimator_septa_x_cm(&self) -> f64 {
+        self.raw[47]
+    }
+    pub const fn collimator_septa_y_cm(&self) -> f64 {
+        self.raw[48]
+    }
+    pub const fn collimator_shift_x_cm(&self) -> f64 {
+        self.raw[49]
+    }
+    pub const fn collimator_shift_y_cm(&self) -> f64 {
+        self.raw[50]
+    }
+    pub const fn collimator_thickness_cm(&self) -> f64 {
+        self.raw[51]
+    }
+    /// Index 53: Collimator routine selector.
+    pub fn collimator_routine(&self) -> CollimatorRoutine {
+        CollimatorRoutine::from_code(self.raw[52].round() as i32)
+    }
+    /// Index 54: Collimator hole shape selector.
+    pub fn hole_shape(&self) -> HoleShape {
+        HoleShape::from_code(self.raw[53].round() as i32)
+    }
+    /// Index 55: Collimator type selector.
+    pub fn collimator_type(&self) -> CollimatorType {
+        CollimatorType::from_code(self.raw[54].round() as i32)
+    }
+    /// Index 56: Space between collimator and detector (cm).
+    pub const fn collimator_to_detector_gap_cm(&self) -> f64 {
+        self.raw[55]
+    }
+    /// Indices 76–77: Projection image matrix size (I, J).
+    pub const fn matrix_size_i(&self) -> usize {
+        let n = self.raw[75] as usize;
+        if n == 0 { 64 } else { n }
+    }
+    pub const fn matrix_size_j(&self) -> usize {
+        let n = self.raw[76] as usize;
+        if n == 0 { 64 } else { n }
+    }
+    /// Index 80: Number of energy spectrum channels (`nrchan`).
+    pub const fn num_energy_channels(&self) -> usize {
+        let n = self.raw[79] as usize;
+        if n == 0 { 512 } else { n }
+    }
+    /// Index 83: Photon cutoff energy (keV).
+    pub const fn cutoff_energy_kev(&self) -> f64 {
+        self.raw[82]
+    }
+    /// Index 84: Scoring routine selector (`iscore_routine`).
+    pub fn scorer_kind(&self) -> ScorerKind {
+        ScorerKind::from_code(self.raw[83].round() as i32)
+    }
+
+    /// Resolve effective `(lower_kev, upper_kev)` photopeak energy window.
+    /// Negative values in indices 20/21 are interpreted as percentages around `abs(hvinit)`.
+    pub fn resolved_energy_window_kev(&self) -> (f64, f64) {
+        let e0 = self.photon_energy_kev().abs();
+        let u_raw = self.upper_energy_window_raw();
+        let l_raw = self.lower_energy_window_raw();
+        let upper = if u_raw < 0.0 {
+            e0 * (1.0 + u_raw.abs() / 200.0)
+        } else {
+            u_raw
+        };
+        let lower = if l_raw < 0.0 {
+            e0 * (1.0 - l_raw.abs() / 200.0)
+        } else {
+            l_raw
+        };
+        (lower, upper)
+    }
+}
+
+/// 30 boolean simulation flags (`flag(1:30)` in `COMMON /c_smc_/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmcFlags {
+    raw: [bool; SMC_FLAG_COUNT],
+}
+
+impl Default for SmcFlags {
+    fn default() -> Self {
+        Self {
+            raw: [false; SMC_FLAG_COUNT],
+        }
+    }
+}
+
+impl SmcFlags {
+    pub const fn new(raw: [bool; SMC_FLAG_COUNT]) -> Self {
+        Self { raw }
+    }
+
+    pub const fn as_slice(&self) -> &[bool; SMC_FLAG_COUNT] {
+        &self.raw
+    }
+
+    pub fn get(&self, index_1based: usize) -> Result<bool> {
+        if !(1..=SMC_FLAG_COUNT).contains(&index_1based) {
+            return Err(CoreError::InvalidSmcFlag {
+                index: index_1based,
+            });
+        }
+        Ok(self.raw[index_1based - 1])
+    }
+
+    pub fn set(&mut self, index_1based: usize, value: bool) -> Result<()> {
+        if !(1..=SMC_FLAG_COUNT).contains(&index_1based) {
+            return Err(CoreError::InvalidSmcFlag {
+                index: index_1based,
+            });
+        }
+        self.raw[index_1based - 1] = value;
+        Ok(())
+    }
+
+    pub const fn terminal_output(&self) -> bool {
+        self.raw[0]
+    }
+    pub const fn write_image(&self) -> bool {
+        self.raw[1]
+    }
+    pub const fn write_spectrum(&self) -> bool {
+        self.raw[2]
+    }
+    pub const fn use_collimator(&self) -> bool {
+        self.raw[3]
+    }
+    pub const fn spect_mode(&self) -> bool {
+        self.raw[4]
+    }
+    pub const fn simulate_xrays(&self) -> bool {
+        self.raw[5]
+    }
+    pub const fn simulate_backscatter(&self) -> bool {
+        self.raw[6]
+    }
+    pub const fn random_seed_mode(&self) -> bool {
+        self.raw[7]
+    }
+    pub const fn transmission_spect(&self) -> bool {
+        self.raw[8]
+    }
+    pub const fn simulate_cover(&self) -> bool {
+        self.raw[9]
+    }
+    pub const fn simulate_phantom_scatter(&self) -> bool {
+        self.raw[10]
+    }
+    pub const fn simulate_resolution(&self) -> bool {
+        self.raw[11]
+    }
+    pub const fn forced_crystal_interaction(&self) -> bool {
+        self.raw[12]
+    }
+    pub const fn interfile_output(&self) -> bool {
+        self.raw[13]
+    }
+    pub const fn save_aligned_phantom(&self) -> bool {
+        self.raw[14]
+    }
+}
+
+/// Complete `.smc` simulation configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimConfig {
+    pub title: String,
+    pub params: SmcParams,
+    pub flags: SmcFlags,
+    /// 8 text variables: `[0]` collimator code, `[1]` source routine, `[2]` score routine,
+    /// `[3]` isotope file, `[4..8]` auxiliary files.
+    pub text_vars: [String; SMC_TEXT_COUNT],
+    /// 12 data file names: `[0]` phantom mat 1, `[1]` phantom mat 2, `[2]` cover, `[3]` crystal,
+    /// `[4]` density map, `[5]` source map, `[6]` backscatter, `[7..12]` extra.
+    pub data_files: [String; SMC_DATAFILE_COUNT],
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            params: SmcParams::default(),
+            flags: SmcFlags::default(),
+            text_vars: std::array::from_fn(|_| "none".to_owned()),
+            data_files: std::array::from_fn(|_| "none".to_owned()),
+        }
+    }
+}
+
+impl SimConfig {
+    pub fn collimator_code(&self) -> &str {
+        self.text_vars[0].trim()
+    }
+    pub fn phantom_material_primary(&self) -> &str {
+        self.data_files[0].trim()
+    }
+    pub fn phantom_material_secondary(&self) -> &str {
+        self.data_files[1].trim()
+    }
+    pub fn cover_material(&self) -> &str {
+        self.data_files[2].trim()
+    }
+    pub fn crystal_material(&self) -> &str {
+        self.data_files[3].trim()
+    }
+    pub fn density_map_name(&self) -> &str {
+        self.data_files[4].trim()
+    }
+    pub fn source_map_name(&self) -> &str {
+        self.data_files[5].trim()
+    }
+    pub fn backscatter_material(&self) -> &str {
+        self.data_files[6].trim()
+    }
+}
+
+/// Global defaults parsed from `smc_dir/simind.ini`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IniConfig {
+    pub print_interval_k: u64,
+    pub max_scatter_phantom: u32,
+    pub max_scatter_cutoff: u32,
+    pub max_scatter_backscatter: u32,
+    pub create_standard_spect_file: bool,
+    pub linear_theta_sampling: bool,
+    pub dual_collimator_penetration_pct: f64,
+    pub pixel_size_i_override: f64,
+    pub pixel_size_j_override: f64,
+    pub scattwin_mode: i32,
+    pub write_res_file: bool,
+    pub czt_module_matrix_size: usize,
+    pub ct_unit_number: i32,
+    /// Per-compartment interaction exclusions (0=none, 1=Coherent, 2=Compton, 3=Pair, 4=All):
+    /// `[0]` phantom1, `[1]` phantom2, `[2]` layer, `[3]` crystal, `[4]` backscatter,
+    /// `[5]` collimator, `[6]` collimator shield.
+    pub exclude_interactions: [u8; 7],
+    pub bone_density_threshold_mg_cm3: i32,
+    pub aligned_map_unit: i32,
+    pub aligned_map_interp_mode: i32,
+    pub aligned_map_slice_divider: i32,
+    pub auto_contour_threshold_mg_cm3: i32,
+    pub xrays_collimator: bool,
+    pub xrays_layer: bool,
+    pub xrays_crystal: bool,
+    pub default_collimator_material: String,
+    pub default_pinhole_material: String,
+    pub normalize_to_1mbq: bool,
+    pub ncat_average_attmap: bool,
+    pub center_shifts: [f64; 8],
+    pub tumor_type: i32,
+    pub restrict_initial_scatter_polar: f64,
+    pub study_date: String,
+    pub study_time: String,
+    pub ene_a: f64,
+    pub ene_b: f64,
+    pub ene_c: f64,
+    pub ranlux_level: u8,
+    /// Delimiter for `.spe` CSV files; `'N'` means legacy binary `.bis` format.
+    pub spe_delimiter: char,
+    pub flag15_scout: bool,
+    pub flag15_filename_mode: i32,
+    pub czt_cloud_samples: usize,
+    pub source_code_map_resample: i32,
+    pub write_mhd_header: bool,
+}
+
+impl Default for IniConfig {
+    fn default() -> Self {
+        Self {
+            print_interval_k: 1000,
+            max_scatter_phantom: 3,
+            max_scatter_cutoff: 10,
+            max_scatter_backscatter: 10,
+            create_standard_spect_file: true,
+            linear_theta_sampling: true,
+            dual_collimator_penetration_pct: 2.0,
+            pixel_size_i_override: -1.0,
+            pixel_size_j_override: -1.0,
+            scattwin_mode: 0,
+            write_res_file: true,
+            czt_module_matrix_size: 16,
+            ct_unit_number: 4,
+            exclude_interactions: [0; 7],
+            bone_density_threshold_mg_cm3: 1170,
+            aligned_map_unit: 1,
+            aligned_map_interp_mode: 0,
+            aligned_map_slice_divider: 1,
+            auto_contour_threshold_mg_cm3: 100,
+            xrays_collimator: true,
+            xrays_layer: false,
+            xrays_crystal: true,
+            default_collimator_material: "pb_sb2".to_owned(),
+            default_pinhole_material: "w".to_owned(),
+            normalize_to_1mbq: true,
+            ncat_average_attmap: false,
+            center_shifts: [0.0; 8],
+            tumor_type: 1,
+            restrict_initial_scatter_polar: -1.0,
+            study_date: "2023:01:01".to_owned(),
+            study_time: "08:00:00".to_owned(),
+            ene_a: 0.0,
+            ene_b: 0.0,
+            ene_c: 0.0,
+            ranlux_level: 2,
+            spe_delimiter: ';',
+            flag15_scout: false,
+            flag15_filename_mode: 2,
+            czt_cloud_samples: 20,
+            source_code_map_resample: 0,
+            write_mhd_header: true,
+        }
+    }
+}
+
+/// Phantom geometry type (`.smc` Index 14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhantomType {
+    Ellipsoid,
+    RectangularBox,
+    VerticalCylinder,
+    HorizontalCylinder,
+    VoxelMap,
+    ZubalOrCodeMap,
+    Other(i32),
+}
+
+impl PhantomType {
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            0 | 1 => Self::Ellipsoid,
+            2 => Self::RectangularBox,
+            3 => Self::VerticalCylinder,
+            4 => Self::HorizontalCylinder,
+            5..=8 => Self::VoxelMap,
+            9..=12 => Self::ZubalOrCodeMap,
+            other => Self::Other(other),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ellipsoid => "Ellipsoid",
+            Self::RectangularBox => "Box",
+            Self::VerticalCylinder => "VerCylinder",
+            Self::HorizontalCylinder => "HorCylinder",
+            Self::VoxelMap => "VoxelMap",
+            Self::ZubalOrCodeMap => "CodeMap",
+            Self::Other(_) => "Custom",
+        }
+    }
+}
+
+/// Source geometry type (`.smc` Index 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceType {
+    Ellipsoid,
+    RectangularBox,
+    VerticalCylinder,
+    HorizontalCylinder,
+    Point,
+    VoxelMap,
+    Jaszczak,
+    Myocardium,
+    Other(i32),
+}
+
+impl SourceType {
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            0 | 1 => Self::Ellipsoid,
+            2 => Self::RectangularBox,
+            3 => Self::VerticalCylinder,
+            4 => Self::HorizontalCylinder,
+            5 => Self::Point,
+            6..=8 => Self::VoxelMap,
+            9 => Self::Jaszczak,
+            10 => Self::Myocardium,
+            other => Self::Other(other),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ellipsoid => "Ellipsoid",
+            Self::RectangularBox => "Box",
+            Self::VerticalCylinder => "VerCylinder",
+            Self::HorizontalCylinder => "HorCylinder",
+            Self::Point => "PointSrc",
+            Self::VoxelMap => "VoxelSrc",
+            Self::Jaszczak => "Jaszczak",
+            Self::Myocardium => "Myocard",
+            Self::Other(_) => "Custom",
+        }
+    }
+}
+
+/// Collimator simulation routine (`icollim_routine`, Index 53).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollimatorRoutine {
+    Analytical,
+    MonteCarlo,
+    Dual,
+    PinholeOrExternal(i32),
+}
+
+impl CollimatorRoutine {
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Analytical,
+            1 => Self::MonteCarlo,
+            2 => Self::Dual,
+            other => Self::PinholeOrExternal(other),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Analytical => "Analytical",
+            Self::MonteCarlo => "MonteCarlo",
+            Self::Dual => "Dual",
+            Self::PinholeOrExternal(_) => "External",
+        }
+    }
+}
+
+/// Collimator hole shape (Index 54).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoleShape {
+    Circular,
+    Square,
+    Hexagonal,
+    HexagonalRotated,
+    Other(i32),
+}
+
+impl HoleShape {
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::Circular,
+            2 => Self::Square,
+            3 => Self::Hexagonal,
+            -3 => Self::HexagonalRotated,
+            other => Self::Other(other),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Circular => "Circular",
+            Self::Square => "Square",
+            Self::Hexagonal | Self::HexagonalRotated => "Hexagonal",
+            Self::Other(_) => "Custom",
+        }
+    }
+}
+
+/// Collimator geometry type (Index 55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollimatorType {
+    Parallel,
+    Converging,
+    Diverging,
+    FanBeam,
+    Pinhole,
+    SlitSlat,
+    Other(i32),
+}
+
+impl CollimatorType {
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Parallel,
+            1 => Self::Converging,
+            2 => Self::Diverging,
+            3 => Self::FanBeam,
+            4 => Self::Pinhole,
+            5 => Self::SlitSlat,
+            other => Self::Other(other),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Parallel => "Parallel",
+            Self::Converging => "Converging",
+            Self::Diverging => "Diverging",
+            Self::FanBeam => "FanBeam",
+            Self::Pinhole => "Pinhole",
+            Self::SlitSlat => "SlitSlat",
+            Self::Other(_) => "Custom",
+        }
+    }
+}
+
+/// Scoring plugin selector (`iscore_routine`, Index 84).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScorerKind {
+    None,
+    ScattWin,
+    Listmode,
+    CollimForced,
+    Penetrate,
+    StdError,
+    Pileup,
+    PixSpectra,
+    Luke,
+}
+
+impl ScorerKind {
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::ScattWin,
+            2 => Self::Listmode,
+            3 => Self::CollimForced,
+            4 => Self::Penetrate,
+            5 => Self::StdError,
+            6 => Self::Pileup,
+            7 => Self::PixSpectra,
+            11 => Self::Luke,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Isotope decay routine selector (`isotope_routine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsotopeRoutine {
+    TableIsd,
+    I123,
+    I131,
+    In111,
+    Monoenergetic,
+}

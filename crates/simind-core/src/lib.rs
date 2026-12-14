@@ -1,0 +1,19 @@
+//! Core domain types, configuration, physics tables, photon state, and RNG for `simind-rs`.
+
+pub mod config;
+pub mod error;
+pub mod photon;
+pub mod rng;
+pub mod tables;
+
+pub use config::{
+    CollimatorRoutine, CollimatorType, HoleShape, IniConfig, IsotopeRoutine, PhantomType,
+    ScorerKind, SimConfig, SmcFlags, SmcParams, SourceType,
+};
+pub use error::{CoreError, Result};
+pub use photon::{InteractionKind, Photon};
+pub use rng::{RanmarRng, RngKind, SimRng, XoshiroRng};
+pub use tables::{
+    CollimatorRecord, CrossSectionSample, CrossSectionTable, CtUnit, EnergyResModel, EnergyWindow,
+    IsotopeLine, IsotopeTable, JaszczakSphere, ZubalOrgan,
+};

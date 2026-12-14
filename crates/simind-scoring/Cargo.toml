@@ -1,0 +1,14 @@
+[package]
+name = "simind-scoring"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+simind-core.workspace = true
+simind-io.workspace = true
+ndarray.workspace = true
+rustfft.workspace = true
+thiserror.workspace = true

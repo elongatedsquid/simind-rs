@@ -1,0 +1,14 @@
+[package]
+name = "simind-detector"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+simind-core.workspace = true
+simind-physics.workspace = true
+glam.workspace = true
+ndarray.workspace = true
+thiserror.workspace = true

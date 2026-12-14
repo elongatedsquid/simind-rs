@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/simind-core",
+    "crates/simind-io",
+    "crates/simind-physics",
+    "crates/simind-detector",
+    "crates/simind-scoring",
+    "crates/simind-engine",
+    "crates/simind-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+# Physics & scientific computing often uses short math names and explicit float casts
+many_single_char_names = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+module_name_repetitions = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+struct_excessive_bools = "allow"
+
+[workspace.dependencies]
+simind-core = { path = "crates/simind-core" }
+simind-io = { path = "crates/simind-io" }
+simind-physics = { path = "crates/simind-physics" }
+simind-detector = { path = "crates/simind-detector" }
+simind-scoring = { path = "crates/simind-scoring" }
+simind-engine = { path = "crates/simind-engine" }
+
+anyhow = "1"
+byteorder = "1"
+clap = { version = "4", features = ["derive"] }
+glam = "0.29"
+ndarray = "0.16"
+rand = "0.9"
+rand_distr = "0.5"
+rand_xoshiro = "0.7"
+rayon = "1"
+rustfft = "6"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

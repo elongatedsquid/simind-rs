@@ -1,0 +1,13 @@
+[package]
+name = "simind-physics"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+simind-core.workspace = true
+glam.workspace = true
+ndarray.workspace = true
+thiserror.workspace = true
