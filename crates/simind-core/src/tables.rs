@@ -84,7 +84,8 @@ impl CrossSectionTable {
         let i1 = (i0 + 1).min(max_idx);
         let frac = pos - (i0 as f64);
 
-        let lerp = |a: f64, b: f64| a + frac * (b - a);
+        let rho = self.density_g_cm3;
+        let lerp = |a: f64, b: f64| (a + frac * (b - a)) * rho;
         let photo = lerp(self.photo[i0], self.photo[i1]);
         let mut compton = lerp(self.compton[i0], self.compton[i1]);
         let mut coherent = lerp(self.coherent[i0], self.coherent[i1]);

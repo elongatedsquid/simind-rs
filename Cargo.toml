@@ -47,7 +47,7 @@ simind-engine = { path = "crates/simind-engine" }
 
 anyhow = "1"
 byteorder = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 glam = "0.29"
 ndarray = "0.16"
 rand = "0.9"
