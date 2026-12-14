@@ -102,6 +102,11 @@ struct SimUniforms {
     vox_src_len: u32,
     angles_off: u32,
 
+    ff_off: u32,
+    ray_off: u32,
+    _pad_u1: u32,
+    _pad_u2: u32,
+
     // Emission & transport scalars (160 bytes)
     hv0: f32,
     initial_weight: f32,
@@ -411,6 +416,22 @@ impl GpuEngine {
             aux_f32.push(sin_a as f32);
             aux_f32.push(cos_a as f32);
         }
+
+        let ff_off = aux_f32.len() as u32;
+        push_ff(&mut aux_f32, Some(&ctx.phantom_table));
+        push_ff(&mut aux_f32, ctx.phantom_secondary_table.as_ref());
+        push_ff(&mut aux_f32, Some(&ctx.crystal_table));
+        push_ff(&mut aux_f32, ctx.backscatter_table.as_ref());
+        push_ff(&mut aux_f32, ctx.collimator_table.as_ref());
+        push_ff(&mut aux_f32, ctx.cover_table.as_ref());
+
+        let ray_off = aux_f32.len() as u32;
+        push_rayleigh_cdf(&mut aux_f32, Some(&ctx.phantom_table));
+        push_rayleigh_cdf(&mut aux_f32, ctx.phantom_secondary_table.as_ref());
+        push_rayleigh_cdf(&mut aux_f32, Some(&ctx.crystal_table));
+        push_rayleigh_cdf(&mut aux_f32, ctx.backscatter_table.as_ref());
+        push_rayleigh_cdf(&mut aux_f32, ctx.collimator_table.as_ref());
+        push_rayleigh_cdf(&mut aux_f32, ctx.cover_table.as_ref());
 
         // 3. Pack `voxel_f32`: [density_flat | macro_max_density | voxel_src (x0, y0, z0, cdf)]
         let mut voxel_f32: Vec<f32> = Vec::new();
@@ -832,6 +853,11 @@ impl GpuEngine {
             vox_src_len,
             angles_off,
 
+            ff_off,
+            ray_off,
+            _pad_u1: 0,
+            _pad_u2: 0,
+
             hv0,
             initial_weight: initial_weight as f32,
             cutoff_kev: det.cutoff_kev as f32,
@@ -1095,6 +1121,55 @@ fn push_sf(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
         aux.extend(t.scatter_ratio_fast.iter().map(|&v| v as f32));
     } else {
         aux.extend(std::iter::repeat_n(1.0_f32, 401));
+    }
+}
+
+fn push_ff(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
+    if let Some(t) = table {
+        let f0 = t
+            .form_factors
+            .first()
+            .copied()
+            .unwrap_or(t.effective_z.max(1.0))
+            .max(1.0);
+        for i in 0..401_u32 {
+            let x = f64::from(i) * 0.01;
+            let r = (t.form_factor(x) / f0).clamp(0.0, 1.0);
+            aux.push(r as f32);
+        }
+    } else {
+        aux.extend(std::iter::repeat_n(1.0_f32, 401));
+    }
+}
+
+/// Pack a 64-entry `(q, cdf)` Rayleigh table per material (128 floats/material).
+fn push_rayleigh_cdf(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
+    const N: usize = 64;
+    if let Some(t) = table
+        && t.rayleigh_q_grid.len() >= 2
+        && t.rayleigh_cdf.len() == t.rayleigh_q_grid.len()
+    {
+        let src_n = t.rayleigh_q_grid.len();
+        if src_n <= N {
+            for i in 0..N {
+                let idx = i.min(src_n - 1);
+                aux.push(t.rayleigh_q_grid[idx] as f32);
+                aux.push(t.rayleigh_cdf[idx] as f32);
+            }
+        } else {
+            // Downsample endpoints-preserving across N slots
+            for i in 0..N {
+                let idx = (i * (src_n - 1)) / (N - 1);
+                aux.push(t.rayleigh_q_grid[idx] as f32);
+                aux.push(t.rayleigh_cdf[idx] as f32);
+            }
+        }
+    } else {
+        for i in 0..N {
+            let q = (i as f32) * 0.1;
+            aux.push(q);
+            aux.push(q);
+        }
     }
 }
 

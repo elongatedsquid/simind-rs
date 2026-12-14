@@ -68,6 +68,11 @@ struct SimUniforms {
     vox_src_len: u32,
     angles_off: u32,
 
+    ff_off: u32,
+    ray_off: u32,
+    _pad_u1: u32,
+    _pad_u2: u32,
+
     // Emission & transport scalars (160 bytes)
     hv0: f32,
     initial_weight: f32,
@@ -304,6 +309,92 @@ fn lookup_scatter_sf(x_mom: f32, mat_idx: u32) -> f32 {
     let i1 = min(i0 + 1u, 400u);
     let frac = pos - f32(i0);
     return aux_f32[base + i0] + frac * (aux_f32[base + i1] - aux_f32[base + i0]);
+}
+
+fn lookup_form_factor_ratio(x_mom: f32, mat_idx: u32) -> f32 {
+    let base = cfg.ff_off + mat_idx * 401u;
+    if x_mom >= 4.0 {
+        return aux_f32[base + 400u];
+    }
+    let pos = max(x_mom * 100.0, 0.0);
+    let i0 = u32(pos);
+    let i1 = min(i0 + 1u, 400u);
+    let frac = pos - f32(i0);
+    return aux_f32[base + i0] + frac * (aux_f32[base + i1] - aux_f32[base + i0]);
+}
+
+fn forced_rayleigh_pdf(energy_kev: f32, cos_theta: f32, mat_idx: u32) -> f32 {
+    let cos_t = clamp(cos_theta, -1.0, 1.0);
+    let x_mom = energy_kev * sqrt(max(0.5 * (1.0 - cos_t), 0.0)) * INV_HC_ANGSTROM;
+    let f_r = lookup_form_factor_ratio(x_mom, mat_idx);
+    return 0.75 * (1.0 + cos_t * cos_t) * f_r * f_r;
+}
+
+// Exact q = x^2 CDF inversion of [F(x, Z)/F(0)]^2 + Thomson (1 + cos^2)/2 rejection
+fn rayleigh_scatter(energy_kev: f32, mat_idx: u32, rng: ptr<function, vec4<u32>>) -> f32 {
+    if energy_kev <= 0.0 {
+        return 1.0;
+    }
+    let base = cfg.ray_off + mat_idx * 128u;
+    let e_over_hc = energy_kev * INV_HC_ANGSTROM;
+    let q_max = e_over_hc * e_over_hc;
+    let q_last = aux_f32[base + 63u * 2u];
+    var a_max = aux_f32[base + 63u * 2u + 1u];
+    if q_max < q_last {
+        var lo = 0u;
+        var hi = 63u;
+        while lo < hi {
+            let mid = (lo + hi) >> 1u;
+            if aux_f32[base + mid * 2u] < q_max {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0u {
+            a_max = 0.0;
+        } else {
+            let i0 = lo - 1u;
+            let q0 = aux_f32[base + i0 * 2u];
+            let q1 = aux_f32[base + lo * 2u];
+            let a0 = aux_f32[base + i0 * 2u + 1u];
+            let a1 = aux_f32[base + lo * 2u + 1u];
+            let frac = (q_max - q0) / max(q1 - q0, 1.0e-30);
+            a_max = a0 + frac * (a1 - a0);
+        }
+    }
+    if a_max <= 0.0 {
+        return 1.0;
+    }
+    let inv_q_max = 1.0 / q_max;
+    for (var iter = 0u; iter < 64u; iter = iter + 1u) {
+        let a_tgt = rng_f32(rng) * a_max;
+        var lo = 0u;
+        var hi = 63u;
+        while lo < hi {
+            let mid = (lo + hi) >> 1u;
+            if aux_f32[base + mid * 2u + 1u] < a_tgt {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        var q = aux_f32[base];
+        if lo > 0u {
+            let i0 = lo - 1u;
+            let a0 = aux_f32[base + i0 * 2u + 1u];
+            let a1 = aux_f32[base + lo * 2u + 1u];
+            let q0 = aux_f32[base + i0 * 2u];
+            let q1 = aux_f32[base + lo * 2u];
+            let frac = (a_tgt - a0) / max(a1 - a0, 1.0e-30);
+            q = q0 + frac * (q1 - q0);
+        }
+        let cos_t = clamp(1.0 - 2.0 * q * inv_q_max, -1.0, 1.0);
+        if rng_f32(rng) <= 0.5 * (1.0 + cos_t * cos_t) {
+            return cos_t;
+        }
+    }
+    return 1.0;
 }
 
 fn sample_kn_cos(energy_kev: f32, u: f32) -> f32 {
@@ -943,7 +1034,7 @@ fn transport_mc_collimator(
             e = ce.y;
             d = rotate_dir(d, ce.x, TAU * rng_f32(rng));
         } else if r < cs.photo + cs.compton + cs.rayleigh {
-            let cos_t = 1.0 - 0.04 * rng_f32(rng);
+            let cos_t = rayleigh_scatter(e, 4u, rng);
             d = rotate_dir(d, cos_t, TAU * rng_f32(rng));
         } else {
             return false;
@@ -1013,7 +1104,7 @@ fn transport_cover(
             e = ce.y;
             d = rotate_dir(d, ce.x, TAU * rng_f32(rng));
         } else if r < cs.photo + cs.compton + cs.rayleigh {
-            let cos_t = 1.0 - 0.04 * rng_f32(rng);
+            let cos_t = rayleigh_scatter(e, 5u, rng);
             d = rotate_dir(d, cos_t, TAU * rng_f32(rng));
         } else {
             return false;
@@ -1066,7 +1157,7 @@ fn transport_backscatter(
             d = rotate_dir(d, ce.x, TAU * rng_f32(rng));
             scatters += 1u;
         } else if r < cs.photo + cs.compton + cs.rayleigh {
-            let cos_t = 1.0 - 0.04 * rng_f32(rng);
+            let cos_t = rayleigh_scatter(e, 3u, rng);
             d = rotate_dir(d, cos_t, TAU * rng_f32(rng));
             scatters += 1u;
         } else {
@@ -1224,7 +1315,7 @@ fn transport_crystal(
             energy = ce.y;
             dir = rotate_dir(dir, ce.x, TAU * rng_f32(rng));
         } else if r < cs.photo + cs.compton + cs.rayleigh {
-            let cos_t = 1.0 - 0.04 * rng_f32(rng);
+            let cos_t = rayleigh_scatter(energy, 2u, rng);
             dir = rotate_dir(dir, cos_t, TAU * rng_f32(rng));
         } else {
             let dep = max(energy - 2.0 * ELECTRON_REST_MASS_KEV, 0.0);
@@ -1608,10 +1699,8 @@ fn main(
                                 forced_e = fc.x;
                                 pdf_4pi = fc.y;
                             } else {
-                                let omc = max(1.0 - cos_sc, 0.0);
-                                let x_mom = a_e * sqrt(0.5 * omc) * INV_HC_ANGSTROM;
-                                let f_approx = exp(-1.6 * x_mom);
-                                pdf_4pi = 0.75 * (1.0 + cos_sc * cos_sc) * f_approx * f_approx;
+                                let mat_sf = select(0u, 1u, is_bone);
+                                pdf_4pi = forced_rayleigh_pdf(a_e, cos_sc, mat_sf);
                             }
                             let forced_w = a_w * w_cone * eval_gtf(t) * pdf_4pi;
                             if forced_e > cfg.cutoff_kev && forced_w > 0.0 {
@@ -1681,7 +1770,8 @@ fn main(
                     a_e = ce.y;
                     a_dir = rotate_dir(a_dir, ce.x, TAU * rng_f32(&rng));
                 } else {
-                    let cos_t_r = 1.0 - 0.04 * rng_f32(&rng);
+                    let mat_sf = select(0u, 1u, is_bone);
+                    let cos_t_r = rayleigh_scatter(a_e, mat_sf, &rng);
                     a_dir = rotate_dir(a_dir, cos_t_r, TAU * rng_f32(&rng));
                 }
             }
