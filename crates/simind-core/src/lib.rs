@@ -14,8 +14,8 @@ pub use config::{
 pub use error::{CoreError, Result};
 pub use fast_math::{fast_exp, fast_ln};
 pub use photon::{InteractionKind, Photon};
-pub use rng::{RanmarRng, RngKind, SimRng, XoshiroRng};
+pub use rng::{SimRng, XoshiroRng};
 pub use tables::{
     CollimatorRecord, CrossSectionSample, CrossSectionTable, CtUnit, EnergyResModel, EnergyWindow,
-    IsotopeLine, IsotopeTable, JaszczakSphere, ZubalOrgan,
+    IsotopeLine, IsotopeTable, JaszczakSphere, MaterialRecord, PhysicsPack,
 };

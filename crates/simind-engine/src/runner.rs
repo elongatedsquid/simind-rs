@@ -7,7 +7,7 @@ use ndarray::Array3;
 use rayon::prelude::*;
 use simind_core::{
     fast_exp, fast_ln, CrossSectionTable, EnergyResModel, EnergyWindow, IniConfig, Photon,
-    RanmarRng, RngKind, SimConfig, SimRng, SourceType, XoshiroRng,
+    SimConfig, SimRng, SourceType, XoshiroRng,
 };
 use simind_detector::{
     layer::transport_cover_layer, AnalyticalCollimator, Collimator, ScintillationDetector,
@@ -152,7 +152,6 @@ impl SimulationContext {
 /// Execution options (CLI overrides).
 #[derive(Debug, Clone)]
 pub struct RunOptions {
-    pub rng_kind: RngKind,
     pub seed: u64,
     pub histories_override: Option<u64>,
     pub input_name: String,
@@ -217,11 +216,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
     };
 
     let num_threads = rayon::current_num_threads().max(1);
-    let num_chunks = if opts.rng_kind == RngKind::Ranmar && num_threads == 1 {
-        1
-    } else {
-        (num_threads * 8).min(total_histories_per_proj.max(1) as usize)
-    };
+    let num_chunks = (num_threads * 8).min(total_histories_per_proj.max(1) as usize);
     let base_chunk = total_histories_per_proj / (num_chunks as u64);
     let rem = total_histories_per_proj % (num_chunks as u64);
 
@@ -240,47 +235,21 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
                     Some(ScattWinScorer::new(ctx.energy_windows.clone(), cfg))
                 };
 
-                match opts.rng_kind {
-                    RngKind::Xoshiro => {
-                        let mut rng = master_rng.split_for_chunk(chunk_idx as u64);
-                        simulate_chunk(
-                            ctx,
-                            angle_rad,
-                            n_hist,
-                            initial_weight,
-                            max_scatter,
-                            ewin_low,
-                            ewin_high,
-                            inv_kev_per_ch,
-                            inv_pixsiz,
-                            &mut rng,
-                            &mut tally,
-                            sw.as_mut(),
-                        );
-                    }
-                    RngKind::Ranmar => {
-                        let ij = ((proj_seed + chunk_idx as u64 * 17) % 31_328) as i32;
-                        let kl = ((proj_seed.wrapping_mul(31) + 9373 + chunk_idx as u64 * 29)
-                            % 30_081) as i32;
-                        let mut rng = RanmarRng::from_seeds(ij, kl).unwrap_or_else(|_| {
-                            RanmarRng::from_seeds(1802, 9373).unwrap_or_else(|_| unreachable!())
-                        });
-                        simulate_chunk(
-                            ctx,
-                            angle_rad,
-                            n_hist,
-                            initial_weight,
-                            max_scatter,
-                            ewin_low,
-                            ewin_high,
-                            inv_kev_per_ch,
-                            inv_pixsiz,
-                            &mut rng,
-                            &mut tally,
-                            sw.as_mut(),
-                        );
-                    }
-                }
+                let mut rng = master_rng.split_for_chunk(chunk_idx as u64);
+                simulate_chunk(
+                    ctx,
+                    angle_rad,
+                    n_hist,
+                    initial_weight,
+                    max_scatter,
+                    ewin_low,
+                    ewin_high,
+                    inv_kev_per_ch,
+                    inv_pixsiz,
+                    &mut rng,
+                    &mut tally,
+                    sw.as_mut(),
+                );
                 (tally, sw)
             })
             .reduce(
@@ -390,10 +359,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
         efficiency_spectrum,
         sensitivity_cps_mbq,
         sensitivity_cpm_uci,
-        rng_name: match opts.rng_kind {
-            RngKind::Xoshiro => "xoshiro256++".to_owned(),
-            RngKind::Ranmar => "ranmar".to_owned(),
-        },
+        rng_name: "xoshiro256++".to_owned(),
         command_line: opts.command_line.clone(),
     };
 

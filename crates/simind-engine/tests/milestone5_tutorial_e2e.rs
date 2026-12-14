@@ -1,108 +1,78 @@
-//! Milestone 5 end-to-end verification across `tutorial/*.smc` configs and both RNG backends.
+//! End-to-end determinism and multi-collimator preset suite using `SimSpec` + embedded `physics.pack`.
 
-use simind_core::{EnergyResModel, RngKind};
 use simind_engine::{run_simulation, RunOptions, SimulationContext};
-use simind_io::{cr4, ini, smc};
-use std::path::Path;
+use simind_io::{PhysicsDatabase, SimSpec};
 use std::sync::Arc;
 
-const ROOT: &str = "/home/malte/Archive/simind";
-
 #[test]
-fn xoshiro_and_ranmar_agree_statistically_on_simind_smc() {
-    let root = Path::new(ROOT);
-    let smc_dir = root.join("smc_dir");
-    let cfg = smc::read_smc_file(root.join("simind.smc")).expect("simind.smc");
-    let ini_cfg = ini::read_ini_file(smc_dir.join("simind.ini")).expect("simind.ini");
-    let h2o = cr4::read_cr4_file(smc_dir.join("h2o.cr4")).expect("h2o.cr4");
-    let nai = cr4::read_cr4_file(smc_dir.join("nai.cr4")).expect("nai.cr4");
-    let pmt = cr4::read_cr4_file(smc_dir.join("pmt.cr4")).expect("pmt.cr4");
+fn deterministic_seed_reproducibility_on_benchmark() {
+    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+    let spec = SimSpec::default();
+    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
 
     let ctx = Arc::new(SimulationContext::new(
         cfg,
-        ini_cfg,
-        h2o,
-        nai,
+        ini,
+        db.material("h2o").expect("h2o"),
+        db.material("nai").expect("nai"),
         None,
-        Some(pmt),
-        EnergyResModel::default(),
+        Some(db.material("pmt").expect("pmt")),
+        erf,
     ));
 
-    let out_x = run_simulation(
-        &ctx,
-        &RunOptions {
-            rng_kind: RngKind::Xoshiro,
-            seed: 1234,
-            histories_override: Some(150_000),
-            input_name: "simind".to_owned(),
-            output_name: "x".to_owned(),
-            command_line: String::new(),
-        },
-    );
-    let out_r = run_simulation(
-        &ctx,
-        &RunOptions {
-            rng_kind: RngKind::Ranmar,
-            seed: 1234,
-            histories_override: Some(150_000),
-            input_name: "simind".to_owned(),
-            output_name: "r".to_owned(),
-            command_line: String::new(),
-        },
-    );
+    let opts = RunOptions {
+        seed: 2026,
+        histories_override: Some(100_000),
+        input_name: "det_test".to_owned(),
+        output_name: "det_out".to_owned(),
+        command_line: "cargo test".to_owned(),
+    };
 
-    let rel_diff = (out_x.summary.sensitivity_cps_mbq - out_r.summary.sensitivity_cps_mbq).abs()
-        / out_x.summary.sensitivity_cps_mbq;
+    let out1 = run_simulation(&ctx, &opts);
+    let out2 = run_simulation(&ctx, &opts);
+    assert_eq!(out1.summary.detector_hits, out2.summary.detector_hits);
     assert!(
-        rel_diff < 0.02,
-        "Xoshiro ({}) vs Ranmar ({}) differed by {:.2}%",
-        out_x.summary.sensitivity_cps_mbq,
-        out_r.summary.sensitivity_cps_mbq,
-        rel_diff * 100.0
+        (out1.summary.sensitivity_cps_mbq - out2.summary.sensitivity_cps_mbq).abs() < 1e-12,
+        "non-deterministic sensitivity"
     );
 }
 
 #[test]
-fn tutorial_collimator_suite_runs_cleanly() {
-    let root = Path::new(ROOT);
-    let smc_dir = root.join("smc_dir");
-    let tut = root.join("tutorial");
-    let ini_cfg = ini::read_ini_file(smc_dir.join("simind.ini")).expect("simind.ini");
-    let h2o = cr4::read_cr4_file(smc_dir.join("h2o.cr4")).expect("h2o.cr4");
-    let nai = cr4::read_cr4_file(smc_dir.join("nai.cr4")).expect("nai.cr4");
-    let al = cr4::read_cr4_file(smc_dir.join("al.cr4")).expect("al.cr4");
+fn collimator_preset_suite_runs_cleanly() {
+    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+    let h2o = db.material("h2o").expect("h2o");
+    let nai = db.material("nai").expect("nai");
+    let pmt = db.material("pmt").expect("pmt");
 
-    for name in ["point.smc", "lehr.smc", "legp.smc", "megp.smc", "hegp.smc", "nema.smc"] {
-        let mut cfg = smc::read_smc_file(tut.join(name)).expect(name);
-        // Disable SPECT multi-projection for quick E2E sweep
-        let _ = cfg.flags.set(5, false);
+    for preset in ["ge-lehr", "ge-legp", "ge-megp", "ge-hegp"] {
+        let mut spec = SimSpec::default();
+        spec.collimator.preset = Some(preset.to_owned());
+        spec.simulation.histories = 15_000;
+        let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+
         let ctx = Arc::new(SimulationContext::new(
             cfg,
-            ini_cfg.clone(),
+            ini,
             h2o.clone(),
             nai.clone(),
-            Some(al.clone()),
             None,
-            EnergyResModel::default(),
+            Some(pmt.clone()),
+            erf,
         ));
         let out = run_simulation(
             &ctx,
             &RunOptions {
-                rng_kind: RngKind::Xoshiro,
-                seed: 7,
-                histories_override: Some(10_000),
-                input_name: name.to_owned(),
-                output_name: "e2e".to_owned(),
-                command_line: String::new(),
+                seed: 42,
+                histories_override: Some(15_000),
+                input_name: preset.to_owned(),
+                output_name: preset.to_owned(),
+                command_line: "cargo test".to_owned(),
             },
         );
         assert!(
-            out.summary.detector_hits > 0,
-            "{name} produced zero detector hits"
-        );
-        assert!(
-            out.summary.sensitivity_cps_mbq > 0.0,
-            "{name} produced zero sensitivity"
+            out.summary.detector_hits > 500 && out.summary.sensitivity_cps_mbq > 0.0,
+            "preset {preset} produced insufficient hits ({})",
+            out.summary.detector_hits
         );
     }
 }

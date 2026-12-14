@@ -1,11 +1,10 @@
-//! Binary listmode event scoring (`output_listmode_fsc_`, `.lmf` format).
+//! Event-by-event listmode scoring with structured CSV output.
 
-use byteorder::{LittleEndian, WriteBytesExt};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-/// Single listmode event record with bit-packed interaction flags (`ibits_set_`).
+/// Single listmode detection event.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ListmodeEvent {
     pub x_cm: f32,
@@ -13,21 +12,12 @@ pub struct ListmodeEvent {
     pub energy_kev: f32,
     pub weight: f32,
     pub proj_index: u16,
-    /// Bit-packed flags: bits 0..3 = `scatter_order`, bits 4..5 = `collimator_flag`, bit 6 = `is_xray`.
-    pub flags: u16,
+    pub scatter_order: u8,
+    pub collimator_flag: i8,
+    pub is_xray: bool,
 }
 
-impl ListmodeEvent {
-    #[inline]
-    pub fn pack_flags(scatter_order: u32, collimator_flag: i32, is_xray: bool) -> u16 {
-        let sc = (scatter_order.min(15) as u16) & 0x0F;
-        let col = ((collimator_flag.clamp(0, 3) as u16) & 0x03) << 4;
-        let xr = u16::from(is_xray) << 6;
-        sc | col | xr
-    }
-}
-
-/// Thread-local listmode event buffer (`iscore_routine == 2`).
+/// Thread-local listmode event buffer.
 #[derive(Debug, Clone, Default)]
 pub struct ListmodeScorer {
     pub events: Vec<ListmodeEvent>,
@@ -57,7 +47,9 @@ impl ListmodeScorer {
             energy_kev: energy_kev as f32,
             weight: weight as f32,
             proj_index: proj_index as u16,
-            flags: ListmodeEvent::pack_flags(scatter_order, collimator_flag, is_xray),
+            scatter_order: scatter_order.min(255) as u8,
+            collimator_flag: collimator_flag.clamp(-128, 127) as i8,
+            is_xray,
         });
     }
 
@@ -65,27 +57,38 @@ impl ListmodeScorer {
         self.events.append(&mut other.events);
     }
 
-    /// Write events as a compact little-endian binary `.lmf` stream (20 bytes/event).
-    pub fn write_lmf(&self, path: impl AsRef<Path>) -> simind_io::Result<()> {
+    /// Write events as standard self-describing CSV (`listmode.csv`).
+    pub fn write_csv(&self, path: impl AsRef<Path>) -> simind_io::Result<()> {
         let path = path.as_ref();
-        let file = File::create(path).map_err(|source| simind_io::IoError::Io {
+        let file = File::create(path).map_err(|source| simind_io::IoError::WriteFile {
             path: path.to_path_buf(),
             source,
         })?;
         let mut w = BufWriter::new(file);
-        for ev in &self.events {
-            let map_err = |source| simind_io::IoError::Io {
+        writeln!(w, "x_cm,y_cm,energy_kev,weight,proj_index,scatter_order,collimator_flag,is_xray")
+            .map_err(|source| simind_io::IoError::WriteFile {
                 path: path.to_path_buf(),
                 source,
-            };
-            w.write_f32::<LittleEndian>(ev.x_cm).map_err(map_err)?;
-            w.write_f32::<LittleEndian>(ev.y_cm).map_err(map_err)?;
-            w.write_f32::<LittleEndian>(ev.energy_kev).map_err(map_err)?;
-            w.write_f32::<LittleEndian>(ev.weight).map_err(map_err)?;
-            w.write_u16::<LittleEndian>(ev.proj_index).map_err(map_err)?;
-            w.write_u16::<LittleEndian>(ev.flags).map_err(map_err)?;
+            })?;
+        for ev in &self.events {
+            writeln!(
+                w,
+                "{:.5},{:.5},{:.3},{:.6e},{},{},{},{}",
+                ev.x_cm,
+                ev.y_cm,
+                ev.energy_kev,
+                ev.weight,
+                ev.proj_index,
+                ev.scatter_order,
+                ev.collimator_flag,
+                u8::from(ev.is_xray),
+            )
+            .map_err(|source| simind_io::IoError::WriteFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
         }
-        w.flush().map_err(|source| simind_io::IoError::Io {
+        w.flush().map_err(|source| simind_io::IoError::WriteFile {
             path: path.to_path_buf(),
             source,
         })

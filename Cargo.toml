@@ -49,13 +49,18 @@ simind-engine = { path = "crates/simind-engine" }
 anyhow = "1"
 byteorder = "1"
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
 glam = "0.29"
 ndarray = "0.16"
+postcard = { version = "1", features = ["use-std"] }
 rand = "0.9"
 rand_xoshiro = "0.7"
 rayon = "1"
 rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

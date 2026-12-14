@@ -17,9 +17,6 @@ pub enum CoreError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
-    #[error("invalid RANMAR seed (ij={ij}, kl={kl}); valid ranges are 0..=31328 and 0..=30081")]
-    InvalidRanmarSeed { ij: i32, kl: i32 },
-
     #[error("invalid cross-section table: {0}")]
     InvalidCrossSectionTable(String),
 }

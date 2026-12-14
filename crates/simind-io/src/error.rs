@@ -9,6 +9,20 @@ pub type Result<T> = std::result::Result<T, IoError>;
 /// I/O and file-format parsing errors.
 #[derive(Debug, Error)]
 pub enum IoError {
+    #[error("failed to read '{path}': {source}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("failed to write '{path}': {source}")]
+    WriteFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("I/O error on '{path}': {source}")]
     Io {
         path: PathBuf,
@@ -16,9 +30,9 @@ pub enum IoError {
         source: std::io::Error,
     },
 
-    #[error("parse error in '{path}' at line {line}: {message}")]
+    #[error("parse error in '{file}' at line {line}: {message}")]
     Parse {
-        path: PathBuf,
+        file: String,
         line: usize,
         message: String,
     },

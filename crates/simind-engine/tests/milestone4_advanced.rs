@@ -2,32 +2,40 @@
 //! hardcoded isotopes (I-123/I-131/In-111), and scoring backends.
 
 use glam::DVec3;
-use simind_core::{EnergyResModel, Photon, RngKind, XoshiroRng};
+use simind_core::{EnergyResModel, JaszczakSphere, Photon, XoshiroRng};
 use simind_detector::{
     Collimator, CztDetector, FanBeamCollimator, PinholeCollimator, ScintillationDetector,
     SlitSlatCollimator,
 };
 use simind_engine::{PhantomModel, RunOptions, SimulationContext, SourceModel, run_simulation};
-use simind_io::{aux, cr4, ini, smc};
+use simind_io::{PhysicsDatabase, SimSpec};
 use simind_physics::{AnalyticalPhantom, IsotopeSampler, JaszczakSource, SpectOrbit};
 use simind_scoring::{ListmodeScorer, LukeScorer, PenetrateScorer, PixSpectraScorer, StdErrorScorer};
-use std::path::Path;
 use std::sync::Arc;
-
-const ROOT: &str = "/home/malte/Archive/simind";
 
 #[test]
 fn jaszczak_spheres_simulation_runs_and_scores() {
-    let root = Path::new(ROOT);
-    let smc_dir = root.join("smc_dir");
-    let tut = root.join("tutorial");
-
-    let mut cfg = smc::read_smc_file(tut.join("jaszak.smc")).expect("jaszak.smc");
-    cfg.params.set(29, 2.0).expect("2 projections");
-    let ini_cfg = ini::read_ini_file(smc_dir.join("simind.ini")).expect("simind.ini");
-    let spheres = aux::read_jaszak_inp(tut.join("jaszak.inp")).expect("jaszak.inp");
-    let h2o = cr4::read_cr4_file(smc_dir.join("h2o.cr4")).expect("h2o.cr4");
-    let nai = cr4::read_cr4_file(smc_dir.join("nai.cr4")).expect("nai.cr4");
+    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+    let mut spec = SimSpec::default();
+    spec.orbit.spect_mode = true;
+    spec.orbit.num_projections = 2;
+    let (cfg, ini_cfg, _erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+    let spheres = vec![
+        JaszczakSphere {
+            radii_cm: [1.5, 1.5, 1.5],
+            center_cm: [0.0, 3.0, 0.0],
+            wall_or_param: 0.0,
+            activity_rel: 4.0,
+        },
+        JaszczakSphere {
+            radii_cm: [1.0, 1.0, 1.0],
+            center_cm: [0.0, -3.0, 0.0],
+            wall_or_param: 0.0,
+            activity_rel: 1.0,
+        },
+    ];
+    let h2o = db.material("h2o").expect("h2o");
+    let nai = db.material("nai").expect("nai");
 
     let ctx = Arc::new(SimulationContext {
         collimator: Collimator::from_config(&cfg, &ini_cfg, 100.0),
@@ -50,7 +58,6 @@ fn jaszczak_spheres_simulation_runs_and_scores() {
     let out = run_simulation(
         &ctx,
         &RunOptions {
-            rng_kind: RngKind::Xoshiro,
             seed: 42,
             histories_override: Some(20_000),
             input_name: "jaszak".to_owned(),
@@ -63,8 +70,8 @@ fn jaszczak_spheres_simulation_runs_and_scores() {
 
 #[test]
 fn czt_detector_and_special_collimators_and_scorers() {
-    let smc_dir = Path::new(ROOT).join("smc_dir");
-    let czt_tbl = cr4::read_cr4_file(smc_dir.join("cdte.cr4")).expect("cdte.cr4");
+    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+    let czt_tbl = db.material("cdte").expect("cdte");
 
     let czt = CztDetector {
         z_front_cm: 20.0,

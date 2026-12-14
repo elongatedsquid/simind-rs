@@ -9,7 +9,5 @@ workspace = true
 [dependencies]
 simind-core.workspace = true
 simind-io.workspace = true
-byteorder.workspace = true
 ndarray.workspace = true
 rustfft.workspace = true
-thiserror.workspace = true

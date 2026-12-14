@@ -1,11 +1,11 @@
-//! Multi-energy-window / scatter-window scoring (`scattwin_fsc_`, `.win` files).
+//! Multi-energy-window / scatter-window scoring with NIfTI-1 output.
 
 use ndarray::Array3;
 use simind_core::{EnergyWindow, SimConfig};
-use simind_io::output::{self, SimulationSummary};
+use simind_io::write_nifti_f32;
 use std::path::Path;
 
-/// Multi-window projection accumulator (`scattwin_fsc_`).
+/// Multi-window projection accumulator.
 #[derive(Debug, Clone)]
 pub struct ScattWinScorer {
     pub windows: Vec<EnergyWindow>,
@@ -63,14 +63,11 @@ impl ScattWinScorer {
         self.scatter_proj += &other.scatter_proj;
     }
 
-    /// Write per-window `.a00`/`.h00` Interfile pairs (`<base>_tot_wN` and `<base>_sca_wN`).
-    pub fn write_window_files(
-        &self,
-        output_base: &str,
-        cfg: &SimConfig,
-        summary: &SimulationSummary,
-    ) -> simind_io::Result<()> {
+    /// Write per-window NIfTI-1 volumes (`<out_dir>/window_N_total.nii.gz` and `window_N_scatter.nii.gz`).
+    pub fn write_window_nifti(&self, out_dir: impl AsRef<Path>) -> simind_io::Result<()> {
+        let out_dir = out_dir.as_ref();
         let (nw, nj, ni) = self.total_proj.dim();
+        let spacing = [self.pixel_size_cm, self.pixel_size_cm, self.pixel_size_cm];
         for w in 0..nw {
             let mut tot = Array3::<f32>::zeros((1, nj, ni));
             let mut sca = Array3::<f32>::zeros((1, nj, ni));
@@ -80,15 +77,12 @@ impl ScattWinScorer {
                     sca[[0, j, i]] = self.scatter_proj[[w, j, i]] as f32;
                 }
             }
-            let tot_data = format!("{output_base}_tot_w{}.a00", w + 1);
-            let tot_hdr = format!("{output_base}_tot_w{}.h00", w + 1);
-            output::write_projection_f32(Path::new(&tot_data), &tot)?;
-            output::write_interfile_header(Path::new(&tot_hdr), &tot_data, cfg, summary)?;
-
-            let sca_data = format!("{output_base}_sca_w{}.a00", w + 1);
-            let sca_hdr = format!("{output_base}_sca_w{}.h00", w + 1);
-            output::write_projection_f32(Path::new(&sca_data), &sca)?;
-            output::write_interfile_header(Path::new(&sca_hdr), &sca_data, cfg, summary)?;
+            write_nifti_f32(out_dir.join(format!("window_{}_total.nii.gz", w + 1)), &tot, spacing)?;
+            write_nifti_f32(
+                out_dir.join(format!("window_{}_scatter.nii.gz", w + 1)),
+                &sca,
+                spacing,
+            )?;
         }
         Ok(())
     }

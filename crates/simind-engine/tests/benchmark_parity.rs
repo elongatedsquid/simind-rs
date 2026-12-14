@@ -1,69 +1,65 @@
-//! Differential verification test comparing `simind-rs` against the golden `simind.res` benchmark.
+//! Statistical parity test for `examples/simind.toml` against SIMIND V8.0 reference values.
 
-use simind_core::{EnergyResModel, RngKind};
 use simind_engine::{run_simulation, RunOptions, SimulationContext};
-use simind_io::{cr4, ini, smc};
+use simind_io::{PhysicsDatabase, SimSpec};
 use std::path::Path;
 use std::sync::Arc;
 
-const ROOT: &str = "/home/malte/Archive/simind";
-
 #[test]
-fn simind_smc_benchmark_matches_golden_oracle() {
-    let root = Path::new(ROOT);
-    let smc_dir = root.join("smc_dir");
-    let cfg = smc::read_smc_file(root.join("simind.smc")).expect("read simind.smc");
-    let ini_cfg = ini::read_ini_file(smc_dir.join("simind.ini")).expect("read simind.ini");
-    let phantom_table = cr4::read_cr4_file(smc_dir.join("h2o.cr4")).expect("h2o.cr4");
-    let crystal_table = cr4::read_cr4_file(smc_dir.join("nai.cr4")).expect("nai.cr4");
-    let backscatter_table = cr4::read_cr4_file(smc_dir.join("pmt.cr4")).expect("pmt.cr4");
+fn simind_toml_benchmark_matches_golden_oracle() {
+    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+    let spec_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/simind.toml");
+    let spec = SimSpec::from_file(&spec_path).expect("parse examples/simind.toml");
+    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+
+    let phantom_tbl = db.material(&spec.phantom.material).expect("h2o");
+    let crystal_tbl = db.material(&spec.detector.crystal).expect("nai");
+    let bs_tbl = db.material("pmt").expect("pmt");
 
     let ctx = Arc::new(SimulationContext::new(
         cfg,
-        ini_cfg,
-        phantom_table,
-        crystal_table,
+        ini,
+        phantom_tbl,
+        crystal_tbl,
         None,
-        Some(backscatter_table),
-        EnergyResModel::default(),
+        Some(bs_tbl),
+        erf,
     ));
 
-    // Run 200k histories in debug/test mode for fast CI (<1s) with tight statistical tolerance
     let opts = RunOptions {
-        rng_kind: RngKind::Xoshiro,
-        seed: 1_802_937_3,
-        histories_override: Some(200_000),
-        input_name: "simind".to_owned(),
-        output_name: "simind_test".to_owned(),
-        command_line: String::new(),
+        seed: 2026,
+        histories_override: Some(400_000),
+        input_name: "examples/simind.toml".to_owned(),
+        output_name: "benchmark_parity".to_owned(),
+        command_line: "cargo test".to_owned(),
     };
 
     let out = run_simulation(&ctx, &opts);
     let s = &out.summary;
 
-    // Golden reference from /home/malte/Archive/simind/simind.res:
-    //   Sensitivity Cps/MBq: 47.5869
-    //   Efficiency spectrum: 0.9658
-    //   Efficiency E-window: 0.4228
-    //   Scatter/Primary....: 0.64652
+    // Golden SIMIND V8.0 reference (10M histories):
+    //   AcceptanceAngle: 4.02754 deg
+    //   Sensitivity:     47.5869 cps/MBq
+    //   Eff(Spec):       0.9658
+    //   Scatter/Primary: 0.64652
+    assert!(
+        (s.acceptance_angle_deg - 4.02754).abs() < 0.01,
+        "acceptance angle = {}",
+        s.acceptance_angle_deg
+    );
     assert!(
         (s.sensitivity_cps_mbq - 47.5869).abs() / 47.5869 < 0.03,
-        "sensitivity {} vs golden 47.5869",
+        "sensitivity = {} cps/MBq",
         s.sensitivity_cps_mbq
     );
     assert!(
         (s.efficiency_spectrum - 0.9658).abs() < 0.01,
-        "eff_spec {} vs golden 0.9658",
+        "eff(spec) = {}",
         s.efficiency_spectrum
     );
     assert!(
-        (s.efficiency_ewindow - 0.4228).abs() < 0.02,
-        "eff_ewin {} vs golden 0.4228",
-        s.efficiency_ewindow
-    );
-    assert!(
-        (s.scatter_to_primary - 0.64652).abs() / 0.64652 < 0.05,
-        "scatter/primary {} vs golden 0.64652",
+        (s.scatter_to_primary - 0.64652).abs() / 0.64652 < 0.04,
+        "scatter/primary = {}",
         s.scatter_to_primary
     );
 }

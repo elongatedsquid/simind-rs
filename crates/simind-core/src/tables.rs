@@ -1,6 +1,7 @@
 //! Static physics tables loaded from `smc_dir/`.
 
 use crate::error::{CoreError, Result};
+use serde::{Deserialize, Serialize};
 
 /// Energy grid step in `.cr4` cross-section tables (0.5 keV).
 pub const CR4_ENERGY_STEP_KEV: f64 = 0.5;
@@ -213,8 +214,8 @@ fn interp_monotonic(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     }
 }
 
-/// Single gamma/X-ray emission line in an `.isd` isotope file.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Single gamma/X-ray emission line in an isotope decay table.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct IsotopeLine {
     pub energy_kev: f64,
     pub abundance: f64,
@@ -223,8 +224,8 @@ pub struct IsotopeLine {
     pub is_primary_peak: bool,
 }
 
-/// Isotope decay table loaded from `smc_dir/*.isd`.
-#[derive(Debug, Clone, PartialEq)]
+/// Isotope decay table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IsotopeTable {
     pub name: String,
     pub halflife_hours: f64,
@@ -232,8 +233,8 @@ pub struct IsotopeTable {
     pub lines: Vec<IsotopeLine>,
 }
 
-/// Collimator database entry from `smc_dir/collim.col`.
-#[derive(Debug, Clone, PartialEq)]
+/// Collimator preset record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CollimatorRecord {
     pub code: String,
     pub hole_diam_cm: f64,
@@ -249,8 +250,8 @@ pub struct CollimatorRecord {
     pub comment: String,
 }
 
-/// CT scanner effective energy entry from `smc_dir/ctunits.ini`.
-#[derive(Debug, Clone, PartialEq)]
+/// CT scanner effective energy entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CtUnit {
     pub id: i32,
     pub kvp: i32,
@@ -258,10 +259,10 @@ pub struct CtUnit {
     pub manufacturer: String,
 }
 
-/// Detector energy resolution model from `.erf` or `simind.ini`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Detector energy resolution model.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EnergyResModel {
-    /// 0 = 1/sqrt(E), 1..=5 = parametric keV models from `simind.erf`.
+    /// 0 = 1/sqrt(E), 1..=5 = parametric keV models.
     pub model_id: i32,
     pub a: f64,
     pub b: f64,
@@ -302,16 +303,16 @@ impl EnergyResModel {
     }
 }
 
-/// Single energy window entry from a `.win` file.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Single energy window entry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EnergyWindow {
     pub lower_kev: f64,
     pub upper_kev: f64,
     pub scatter_flag: i32,
 }
 
-/// Jaszczak sphere/insert definition from a `.inp` file.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Jaszczak sphere/insert definition.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct JaszczakSphere {
     pub radii_cm: [f64; 3],
     pub center_cm: [f64; 3],
@@ -319,11 +320,88 @@ pub struct JaszczakSphere {
     pub activity_rel: f64,
 }
 
-/// Organ density/activity mapping from a `.zub` file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ZubalOrgan {
-    pub name: String,
-    pub code: i32,
-    pub density_mg_cm3: i32,
-    pub activity_rel: f64,
+/// Compact `f32`-backed material cross-section record for binary `physics.pack` serialization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterialRecord {
+    pub material: String,
+    pub density_g_cm3: f32,
+    pub effective_z: f32,
+    pub fluorescence_yield: [f32; 3],
+    pub k_xray_energy_kev: [f32; 6],
+    pub k_xray_rel_prob: [f32; 3],
+    pub max_energy_kev: f32,
+    pub is_solid_state: bool,
+    pub rel_mass: [f32; 3],
+    pub k_binding_energy_kev: [f32; 3],
+    pub x_momentum: Vec<f32>,
+    pub scatter_functions: Vec<f32>,
+    pub form_factors: Vec<f32>,
+    pub photo: Vec<f32>,
+    pub compton: Vec<f32>,
+    pub coherent: Vec<f32>,
+    pub pair: Vec<f32>,
+}
+
+impl MaterialRecord {
+    /// Convert a runtime `CrossSectionTable` into a compact `f32` `MaterialRecord`.
+    pub fn from_table(t: &CrossSectionTable) -> Self {
+        Self {
+            material: t.material.clone(),
+            density_g_cm3: t.density_g_cm3 as f32,
+            effective_z: t.effective_z as f32,
+            fluorescence_yield: t.fluorescence_yield.map(|v| v as f32),
+            k_xray_energy_kev: t.k_xray_energy_kev.map(|v| v as f32),
+            k_xray_rel_prob: t.k_xray_rel_prob.map(|v| v as f32),
+            max_energy_kev: t.max_energy_kev as f32,
+            is_solid_state: t.is_solid_state,
+            rel_mass: t.rel_mass.map(|v| v as f32),
+            k_binding_energy_kev: t.k_binding_energy_kev.map(|v| v as f32),
+            x_momentum: t.x_momentum.iter().map(|&v| v as f32).collect(),
+            scatter_functions: t.scatter_functions.iter().map(|&v| v as f32).collect(),
+            form_factors: t.form_factors.iter().map(|&v| v as f32).collect(),
+            photo: t.photo.iter().map(|&v| v as f32).collect(),
+            compton: t.compton.iter().map(|&v| v as f32).collect(),
+            coherent: t.coherent.iter().map(|&v| v as f32).collect(),
+            pair: t.pair.iter().map(|&v| v as f32).collect(),
+        }
+    }
+
+    /// Hydrate into a runtime `CrossSectionTable` with all fast LUTs precomputed.
+    pub fn to_table(&self) -> CrossSectionTable {
+        let mut t = CrossSectionTable {
+            material: self.material.clone(),
+            density_g_cm3: f64::from(self.density_g_cm3),
+            effective_z: f64::from(self.effective_z),
+            fluorescence_yield: self.fluorescence_yield.map(f64::from),
+            k_xray_energy_kev: self.k_xray_energy_kev.map(f64::from),
+            k_xray_rel_prob: self.k_xray_rel_prob.map(f64::from),
+            max_energy_kev: f64::from(self.max_energy_kev),
+            is_solid_state: self.is_solid_state,
+            rel_mass: self.rel_mass.map(f64::from),
+            k_binding_energy_kev: self.k_binding_energy_kev.map(f64::from),
+            x_momentum: self.x_momentum.iter().copied().map(f64::from).collect(),
+            scatter_functions: self.scatter_functions.iter().copied().map(f64::from).collect(),
+            form_factors: self.form_factors.iter().copied().map(f64::from).collect(),
+            photo: self.photo.iter().copied().map(f64::from).collect(),
+            compton: self.compton.iter().copied().map(f64::from).collect(),
+            coherent: self.coherent.iter().copied().map(f64::from).collect(),
+            pair: self.pair.iter().copied().map(f64::from).collect(),
+            linear_lut: Vec::new(),
+            scatter_ratio_fast: Vec::new(),
+            rayleigh_q_grid: Vec::new(),
+            rayleigh_cdf: Vec::new(),
+        };
+        t.rebuild_lut();
+        t
+    }
+}
+
+/// Unified, versioned physics reference bundle replacing loose legacy tables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhysicsPack {
+    pub format_version: u32,
+    pub materials: Vec<MaterialRecord>,
+    pub isotopes: Vec<IsotopeTable>,
+    pub collimators: Vec<CollimatorRecord>,
+    pub ct_units: Vec<CtUnit>,
 }

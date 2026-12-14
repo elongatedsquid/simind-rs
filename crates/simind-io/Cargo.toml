@@ -9,5 +9,10 @@ workspace = true
 [dependencies]
 simind-core.workspace = true
 byteorder.workspace = true
+flate2.workspace = true
 ndarray.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+toml.workspace = true
