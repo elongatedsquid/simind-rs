@@ -97,6 +97,7 @@ fn voxel_nifti_spect_and_scattwin_run_cleanly() {
         detector,
         czt_detector: None,
         energy_windows: wins,
+        extra_scoring: simind_engine::ExtraScoringConfig::default(),
     });
 
     let opts = RunOptions {

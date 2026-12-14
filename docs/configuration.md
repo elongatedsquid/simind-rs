@@ -50,7 +50,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `kind` | `string` | `"point"` | Source geometry: `"point"`, `"ellipsoid"`, `"box"` (or `"rectangular_box"`), `"horizontal_cylinder"`, `"vertical_cylinder"`, or `"voxel"`. |
+| `kind` | `string` | `"point"` | Source geometry: `"point"`, `"ellipsoid"`, `"box"`, `"horizontal_cylinder"`, `"vertical_cylinder"`, `"voxel"`, `"jaszczak"`, `"myocardium"`, or `"transmission"`. |
 | `energy_kev` | `f64` | `140.0` | Monoenergetic emission energy in keV (used when `isotope` is omitted). |
 | `isotope` | `string?` | *(none)* | Optional isotope name resolved from `physics.pack` (case-insensitive, e.g. `"tc99m"`, `"i131"`, `"i123"`, `"in111"`, `"lu177"`). When set, energies and abundances are sampled from the isotope decay table. |
 | `activity_mbq` | `f64` | `1.0` | Total source activity in MBq (used to normalize count rates and sensitivity in `cps/MBq`). |
@@ -58,6 +58,9 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `half_dims_cm` | `[f64; 3]` | `[0.0, 0.0, 0.0]` | Half-dimensions `[hx, hy, hz]` in cm for analytical extended sources (`ellipsoid`, `box`, cylinders). |
 | `position_cm` | `[f64; 3]` | `[0.0, 0.0, 0.0]` | Source center translation `[x, y, z]` in cm in the phantom frame. |
 | `file` | `string?` | *(none)* | Path to a 3D NIfTI activity volume (`.nii` / `.nii.gz`), resolved relative to `sim.toml`. Required when `kind = "voxel"`. |
+| `spheres` | `Array<Table>` | `[]` | Jaszczak spheres (`{ center_cm, radii_cm, activity_rel }`) when `kind = "jaszczak"`. |
+| `myocard_wall_thickness_cm` | `f64` | `1.0` | Left-ventricle wall thickness (cm) when `kind = "myocardium"`. |
+| `myocard_defect_deg` | `[f64; 2]?` | *(none)* | Optional perfusion defect wedge `[phi_min_deg, phi_max_deg]` when `kind = "myocardium"`. |
 
 ---
 
@@ -78,7 +81,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `preset` | `string?` | `"ge-legp"` | Collimator preset code from `physics.pack` (case-insensitive, e.g. `"ge-legp"`, `"ge-lehr"`, `"ge-megp"`, `"ge-hegp"`). Populates hole size, septa, length, and hole shape; any explicit field below overrides the preset. |
-| `mode` | `string` | `"analytical"` | Transport model: `"analytical"` (Frey Geometric Transfer Function), `"monte_carlo"` (or `"mc"`, Woodcock delta-tracking with septal penetration, scatter, and K-X-rays), `"dual"` (analytical below cutoff, MC above), or `"none"` (no collimator). |
+| `mode` | `string` | `"analytical"` | Transport model: `"analytical"`, `"monte_carlo"` (Woodcock septa + penetration + K-X-rays), `"dual"`, `"pinhole"`, `"fan_beam"`, `"slit_slat"`, or `"none"`. |
 | `material` | `string` | `"pb_sb2"` | Septal material from `physics.pack` (used in `"monte_carlo"` and `"dual"` modes, e.g. `"pb_sb2"`, `"pb"`, `"w"`). |
 | `gap_cm` | `f64` | `0.0` | Air gap between collimator exit face and crystal entrance face (cm). |
 | `hole_x_cm` | `f64?` | *(from preset)* | Hole diameter / flat-to-flat size in X (cm). |
@@ -89,6 +92,10 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `shift_y_cm` | `f64?` | *(from preset)* | Lattice half-pitch shift in Y (cm). |
 | `thickness_cm` | `f64?` | *(from preset)* | Collimator bore length $L$ along Z (cm). |
 | `hole_shape` | `string?` | *(from preset)* | Hole cross-section: `"circular"`, `"square"`, `"hexagonal"`, or `"hexagonal_rotated"`. |
+| `focal_length_cm` | `f64` | `20.0` | Focal length (cm) for `pinhole` (aperture-to-detector) or `fan_beam` collimators. |
+| `aperture_radius_cm` | `f64` | `0.25` | Pinhole aperture radius (cm) when `mode = "pinhole"`. |
+| `half_cone_deg` | `f64` | `30.0` | Pinhole acceptance half-cone angle (degrees) when `mode = "pinhole"`. |
+| `slit_width_cm`, `slat_height_cm`, `slat_gap_cm`, `slat_septa_cm` | `f64` | `0.3`, `3.0`, `0.2`, `0.05` | Slit-slat geometry (cm) when `mode = "slit_slat"`. |
 
 ---
 
@@ -96,6 +103,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 
 | Field | Type | Default | Description |
 |---|---|---|---|
+| `model` | `string` | `"scintillation"` | Detector physics model: `"scintillation"` (NaI/BGO/LaBr3) or `"czt"` (solid-state CZT with Hecht charge trapping & anode pixel pitch). |
 | `crystal` | `string` | `"nai"` | Crystal material from `physics.pack` (e.g. `"nai"`, `"bgo"`, `"labr3"`, `"cdte"`, `"czt"`). |
 | `thickness_cm` | `f64` | `0.953` | Crystal thickness along Z (cm). |
 | `half_length_x_cm` | `f64` | `25.0` | Half-length along X (cm), or crystal radius when `half_width_y_cm == 0.0`. |
@@ -129,6 +137,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `num_projections` | `usize` | `1` | Number of angular projections around the X axis. |
 | `start_angle_deg` | `f64` | `0.0` | Initial camera angle in degrees. |
 | `rotation_mode` | `i32` | `0` | `0`: 360° CCW; `1`: 360° CW; `2`: 180° CCW; `3`: 180° CW. |
+| `radii_cm` | `Vec<f64>?` | *(none)* | Optional per-projection radius of rotation (cm) for non-circular body-contouring SPECT orbits (supported on both CPU and GPU). |
 
 ---
 
@@ -144,6 +153,10 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `energy_window_low_kev` | `f64` | `126.0` | Primary photopeak window lower bound (keV). |
 | `energy_window_high_kev` | `f64` | `154.0` | Primary photopeak window upper bound (keV). |
 | `extra_windows` | `Array<Table>` | `[]` | Optional list of additional energy windows (`{ lower_kev, upper_kev, scatter_flag }`) for multi-window scatter scoring. Each window writes `window_N_total.nii.gz` and `window_N_scatter.nii.gz`. |
+| `listmode` | `bool` | `false` | Write event-by-event list-mode output (`listmode.csv`). |
+| `std_error` | `bool` | `false` | Write pixel-wise Monte Carlo standard error volume (`std_error.nii.gz`). |
+| `penetrate` | `bool` | `false` | Write geometric / septal-penetration / septal-scatter split volumes (`penetrate_geom.nii.gz`, `penetrate_pen.nii.gz`, `penetrate_scat.nii.gz`). |
+| `pileup_dead_time_us` | `f64` | `0.0` | Paralyzable dead-time resolving time in microseconds (`> 0.0` reports dead-time survival fraction). |
 
 ---
 

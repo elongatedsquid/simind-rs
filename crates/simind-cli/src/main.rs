@@ -8,7 +8,9 @@ use simind_detector::{
     Collimator, CztDetector, FanBeamCollimator, PinholeCollimator, ScintillationDetector,
     SlitSlatCollimator,
 };
-use simind_engine::{run_simulation, PhantomModel, RunOptions, SimulationContext, SourceModel};
+use simind_engine::{
+    run_simulation, ExtraScoringConfig, PhantomModel, RunOptions, SimulationContext, SourceModel,
+};
 use simind_io::{
     read_nifti_f32, write_mhd_f32, write_nifti_f32, write_spectrum_csv, write_summary_json,
     PhysicsDatabase, SimSpec,
@@ -272,6 +274,12 @@ fn main() -> Result<()> {
         detector,
         czt_detector,
         energy_windows,
+        extra_scoring: ExtraScoringConfig {
+            listmode: spec.scoring.listmode,
+            std_error: spec.scoring.std_error,
+            penetrate: spec.scoring.penetrate,
+            pileup_dead_time_us: spec.scoring.pileup_dead_time_us,
+        },
     });
 
     let opts = RunOptions {
@@ -314,6 +322,24 @@ fn main() -> Result<()> {
     }
     if let Some(sw) = &out.scattwin {
         sw.write_window_nifti(&cli.output)?;
+    }
+    if let Some(lm) = &out.listmode {
+        lm.write_csv(cli.output.join("listmode.csv"))?;
+    }
+    if let Some(se) = &out.std_error {
+        write_nifti_f32(cli.output.join("std_error.nii.gz"), se, spacing)?;
+    }
+    if let (Some(pg), Some(pp), Some(ps)) = (
+        &out.penetrate_geom,
+        &out.penetrate_pen,
+        &out.penetrate_scat,
+    ) {
+        write_nifti_f32(cli.output.join("penetrate_geom.nii.gz"), pg, spacing)?;
+        write_nifti_f32(cli.output.join("penetrate_pen.nii.gz"), pp, spacing)?;
+        write_nifti_f32(cli.output.join("penetrate_scat.nii.gz"), ps, spacing)?;
+    }
+    if let Some(surv) = out.pileup_survival_fraction {
+        println!("  Pileup survival fraction (paralyzable): {surv:.5}");
     }
 
     let s = &out.summary;

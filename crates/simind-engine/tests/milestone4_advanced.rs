@@ -54,6 +54,7 @@ fn jaszczak_spheres_simulation_runs_and_scores() {
         backscatter_table: None,
         czt_detector: None,
         energy_windows: Vec::new(),
+        extra_scoring: simind_engine::ExtraScoringConfig::default(),
     });
 
     let out = run_simulation(

@@ -24,7 +24,7 @@ use simind_physics::{
     sample_isotropic, sample_isotropic_f32, AnalyticalPhantom, AnalyticalSource, IsotopeSampler,
     JaszczakSource, MyocardSource, SpectOrbit, TransmissionSource, VoxelPhantom, VoxelSource,
 };
-use simind_scoring::ScattWinScorer;
+use simind_scoring::{ListmodeScorer, PenetrateScorer, PileupScorer, ScattWinScorer, StdErrorScorer};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -97,6 +97,22 @@ impl SourceModel {
     }
 }
 
+/// Optional SIMIND V8.0 extra scoring backends toggled via `[scoring]` in `sim.toml`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExtraScoringConfig {
+    pub listmode: bool,
+    pub std_error: bool,
+    pub penetrate: bool,
+    pub pileup_dead_time_us: f64,
+}
+
+impl ExtraScoringConfig {
+    #[inline]
+    pub const fn needs_per_event_hooks(&self) -> bool {
+        self.listmode || self.std_error || self.penetrate
+    }
+}
+
 /// Immutable simulation context shared read-only across all `rayon` worker threads.
 #[derive(Debug)]
 pub struct SimulationContext {
@@ -116,6 +132,7 @@ pub struct SimulationContext {
     pub detector: ScintillationDetector,
     pub czt_detector: Option<CztDetector>,
     pub energy_windows: Vec<EnergyWindow>,
+    pub extra_scoring: ExtraScoringConfig,
 }
 
 impl SimulationContext {
@@ -152,6 +169,7 @@ impl SimulationContext {
             detector,
             czt_detector: None,
             energy_windows: Vec::new(),
+            extra_scoring: ExtraScoringConfig::default(),
         }
     }
 }
@@ -173,6 +191,53 @@ pub struct SimulationOutput {
     pub spectrum: Vec<f64>,
     pub projections: Array3<f32>,
     pub scattwin: Option<ScattWinScorer>,
+    pub listmode: Option<ListmodeScorer>,
+    pub std_error: Option<Array3<f32>>,
+    pub penetrate_geom: Option<Array3<f32>>,
+    pub penetrate_pen: Option<Array3<f32>>,
+    pub penetrate_scat: Option<Array3<f32>>,
+    pub pileup_survival_fraction: Option<f64>,
+}
+
+/// Per-chunk optional extra scorers (only allocated when enabled).
+struct ChunkExtras {
+    scattwin: Option<ScattWinScorer>,
+    listmode: Option<ListmodeScorer>,
+    std_error: Option<StdErrorScorer>,
+    penetrate: Option<PenetrateScorer>,
+}
+
+impl ChunkExtras {
+    fn new(ctx: &SimulationContext, nj: usize, ni: usize) -> Self {
+        Self {
+            scattwin: (!ctx.energy_windows.is_empty())
+                .then(|| ScattWinScorer::new(ctx.energy_windows.clone(), &ctx.config)),
+            listmode: ctx.extra_scoring.listmode.then(ListmodeScorer::new),
+            std_error: ctx
+                .extra_scoring
+                .std_error
+                .then(|| StdErrorScorer::new(nj, ni)),
+            penetrate: ctx
+                .extra_scoring
+                .penetrate
+                .then(|| PenetrateScorer::new(nj, ni)),
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if let (Some(a), Some(b)) = (self.scattwin.as_mut(), other.scattwin.as_ref()) {
+            a.merge(b);
+        }
+        if let (Some(a), Some(b)) = (self.listmode.as_mut(), other.listmode) {
+            a.merge(b);
+        }
+        if let (Some(a), Some(b)) = (self.std_error.as_mut(), other.std_error.as_ref()) {
+            a.merge(b);
+        }
+        if let (Some(a), Some(b)) = (self.penetrate.as_mut(), other.penetrate.as_ref()) {
+            a.merge(b);
+        }
+    }
 }
 
 /// Execute the Monte Carlo simulation across all SPECT projections and `rayon` worker threads.
@@ -221,6 +286,23 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
     } else {
         Some(ScattWinScorer::new(ctx.energy_windows.clone(), cfg))
     };
+    let mut total_listmode = ctx.extra_scoring.listmode.then(ListmodeScorer::new);
+    let mut total_std_err = ctx
+        .extra_scoring
+        .std_error
+        .then(|| Array3::<f32>::zeros((nr_proj, nj, ni)));
+    let mut total_pen_geom = ctx
+        .extra_scoring
+        .penetrate
+        .then(|| Array3::<f32>::zeros((nr_proj, nj, ni)));
+    let mut total_pen_pen = ctx
+        .extra_scoring
+        .penetrate
+        .then(|| Array3::<f32>::zeros((nr_proj, nj, ni)));
+    let mut total_pen_scat = ctx
+        .extra_scoring
+        .penetrate
+        .then(|| Array3::<f32>::zeros((nr_proj, nj, ni)));
 
     let num_threads = rayon::current_num_threads().max(1);
     let num_chunks = (num_threads * 8).min(total_histories_per_proj.max(1) as usize);
@@ -233,20 +315,17 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
         let proj_seed = opts.seed.wrapping_add((proj_idx as u64).wrapping_mul(0x517c_c1b7));
         let master_rng = XoshiroRng::from_seed_u64(proj_seed);
 
-        let (proj_tally, proj_sw): (Tally, Option<ScattWinScorer>) = (0..num_chunks)
+        let (proj_tally, proj_extras): (Tally, ChunkExtras) = (0..num_chunks)
             .into_par_iter()
             .map(|chunk_idx| {
                 let n_hist = base_chunk + u64::from((chunk_idx as u64) < rem);
                 let mut tally = Tally::new(cfg, max_scatter);
-                let mut sw = if ctx.energy_windows.is_empty() {
-                    None
-                } else {
-                    Some(ScattWinScorer::new(ctx.energy_windows.clone(), cfg))
-                };
+                let mut extras = ChunkExtras::new(ctx, nj, ni);
 
                 let mut rng = master_rng.split_for_chunk(chunk_idx as u64);
                 simulate_chunk(
                     ctx,
+                    proj_idx,
                     angle_rad,
                     radius_delta_cm,
                     n_hist,
@@ -258,27 +337,16 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
                     inv_pixsiz,
                     &mut rng,
                     &mut tally,
-                    sw.as_mut(),
+                    &mut extras,
                 );
-                (tally, sw)
+                (tally, extras)
             })
             .reduce(
-                || {
-                    (
-                        Tally::new(cfg, max_scatter),
-                        if ctx.energy_windows.is_empty() {
-                            None
-                        } else {
-                            Some(ScattWinScorer::new(ctx.energy_windows.clone(), cfg))
-                        },
-                    )
-                },
-                |(mut acc_t, mut acc_sw), (part_t, part_sw)| {
+                || (Tally::new(cfg, max_scatter), ChunkExtras::new(ctx, nj, ni)),
+                |(mut acc_t, mut acc_e), (part_t, part_e)| {
                     acc_t.merge(&part_t);
-                    if let (Some(a), Some(b)) = (acc_sw.as_mut(), part_sw.as_ref()) {
-                        a.merge(b);
-                    }
-                    (acc_t, acc_sw)
+                    acc_e.merge(part_e);
+                    (acc_t, acc_e)
                 },
             );
 
@@ -288,8 +356,33 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
             }
         }
         total_tally.merge(&proj_tally);
-        if let (Some(a), Some(b)) = (total_scattwin.as_mut(), proj_sw.as_ref()) {
+        if let (Some(a), Some(b)) = (total_scattwin.as_mut(), proj_extras.scattwin.as_ref()) {
             a.merge(b);
+        }
+        if let (Some(a), Some(b)) = (total_listmode.as_mut(), proj_extras.listmode) {
+            a.merge(b);
+        }
+        if let (Some(dst), Some(se)) = (total_std_err.as_mut(), proj_extras.std_error.as_ref()) {
+            let map = se.std_error_map();
+            for j in 0..nj {
+                for i in 0..ni {
+                    dst[[proj_idx, j, i]] = map[[j, i]] as f32;
+                }
+            }
+        }
+        if let (Some(dg), Some(dp), Some(ds), Some(pen)) = (
+            total_pen_geom.as_mut(),
+            total_pen_pen.as_mut(),
+            total_pen_scat.as_mut(),
+            proj_extras.penetrate.as_ref(),
+        ) {
+            for j in 0..nj {
+                for i in 0..ni {
+                    dg[[proj_idx, j, i]] = pen.geometric[[j, i]] as f32;
+                    dp[[proj_idx, j, i]] = pen.penetrated[[j, i]] as f32;
+                    ds[[proj_idx, j, i]] = pen.scattered[[j, i]] as f32;
+                }
+            }
         }
     }
 
@@ -373,11 +466,27 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
         command_line: opts.command_line.clone(),
     };
 
+    let pileup_survival_fraction = if ctx.extra_scoring.pileup_dead_time_us > 0.0 {
+        let p = PileupScorer::new(
+            ctx.extra_scoring.pileup_dead_time_us * 1.0e-6,
+            total_spec_rate,
+        );
+        Some(p.survival_fraction())
+    } else {
+        None
+    };
+
     SimulationOutput {
         summary,
         spectrum,
         projections,
         scattwin: total_scattwin,
+        listmode: total_listmode,
+        std_error: total_std_err,
+        penetrate_geom: total_pen_geom,
+        penetrate_pen: total_pen_pen,
+        penetrate_scat: total_pen_scat,
+        pileup_survival_fraction,
     }
 }
 
@@ -385,6 +494,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
 #[inline(never)]
 fn simulate_chunk<R: SimRng>(
     ctx: &SimulationContext,
+    proj_idx: usize,
     angle_rad: f64,
     radius_delta_cm: f64,
     n_histories: u64,
@@ -396,7 +506,7 @@ fn simulate_chunk<R: SimRng>(
     pixsiz: f64,
     rng: &mut R,
     tally: &mut Tally,
-    mut scattwin: Option<&mut ScattWinScorer>,
+    extras: &mut ChunkExtras,
 ) {
     let cfg = &ctx.config;
     let ini = &ctx.ini;
@@ -415,7 +525,8 @@ fn simulate_chunk<R: SimRng>(
     if let (PhantomModel::Analytical(phantom), Collimator::Analytical(col)) =
         (&ctx.phantom, &ctx.collimator)
         && (!use_cover || cover_thick <= 0.0 || ctx.cover_table.is_none())
-        && scattwin.is_none()
+        && extras.scattwin.is_none()
+        && !ctx.extra_scoring.needs_per_event_hooks()
         && phantom_excl1 == 0
         && ctx.detector.crystal_exclude_mask == 0
         && ctx.czt_detector.is_none()
@@ -489,6 +600,7 @@ fn simulate_chunk<R: SimRng>(
                 );
                 trace_to_detector(
                     ctx,
+                    proj_idx,
                     &mut primary,
                     use_cover,
                     cover_thick,
@@ -501,7 +613,7 @@ fn simulate_chunk<R: SimRng>(
                     pixsiz,
                     rng,
                     tally,
-                    scattwin.as_deref_mut(),
+                    extras,
                 );
             }
         }
@@ -623,6 +735,7 @@ fn simulate_chunk<R: SimRng>(
                         forced.scatter_order = order;
                         trace_to_detector(
                             ctx,
+                            proj_idx,
                             &mut forced,
                             use_cover,
                             cover_thick,
@@ -635,7 +748,7 @@ fn simulate_chunk<R: SimRng>(
                             pixsiz,
                             rng,
                             tally,
-                            scattwin.as_deref_mut(),
+                            extras,
                         );
                     }
                 }
@@ -1177,6 +1290,7 @@ fn simulate_chunk_analytical<R: SimRng>(
 #[inline]
 fn trace_to_detector<R: SimRng>(
     ctx: &SimulationContext,
+    proj_idx: usize,
     photon: &mut Photon,
     use_cover: bool,
     cover_thick: f64,
@@ -1189,7 +1303,7 @@ fn trace_to_detector<R: SimRng>(
     pixsiz: f64,
     rng: &mut R,
     tally: &mut Tally,
-    scattwin: Option<&mut ScattWinScorer>,
+    extras: &mut ChunkExtras,
 ) {
     if photon.weight <= 0.0 {
         return;
@@ -1224,7 +1338,9 @@ fn trace_to_detector<R: SimRng>(
 
     tally.entering_crystal_weight += photon.weight;
 
-    let always_blur_xy = scattwin.is_some();
+    let always_blur_xy = extras.scattwin.is_some() || ctx.extra_scoring.needs_per_event_hooks();
+    let col_flag = photon.collimator_flag;
+    let is_xray = photon.is_xray;
     let outcome = if let Some(czt) = &ctx.czt_detector {
         czt.transport(photon, &ctx.crystal_table, rng)
     } else {
@@ -1240,13 +1356,44 @@ fn trace_to_detector<R: SimRng>(
     };
     if let Some(outcome) = outcome {
         tally.record_detection(&outcome, kev_per_ch, ewin_low, ewin_high, pixsiz);
-        if let Some(sw) = scattwin {
+        if let Some(sw) = extras.scattwin.as_mut() {
             sw.record_hit(
                 outcome.detected_energy_kev,
                 outcome.detected_xy_cm,
                 outcome.weight,
                 outcome.scatter_order,
             );
+        }
+        if outcome.detected_energy_kev >= ewin_low && outcome.detected_energy_kev <= ewin_high {
+            if let Some(lm) = extras.listmode.as_mut() {
+                lm.record(
+                    outcome.detected_xy_cm[0],
+                    outcome.detected_xy_cm[1],
+                    outcome.detected_energy_kev,
+                    outcome.weight,
+                    proj_idx,
+                    outcome.scatter_order,
+                    col_flag,
+                    is_xray,
+                );
+            }
+            if extras.std_error.is_some() || extras.penetrate.is_some() {
+                let (nj, ni) = tally.projection.dim();
+                let fx = outcome.detected_xy_cm[0] * pixsiz + (ni as f64) * 0.5;
+                let fy = outcome.detected_xy_cm[1] * pixsiz + (nj as f64) * 0.5;
+                if fx >= 0.0 && fy >= 0.0 {
+                    let i = fx as usize;
+                    let j = fy as usize;
+                    if i < ni && j < nj {
+                        if let Some(se) = extras.std_error.as_mut() {
+                            se.record(j, i, outcome.weight);
+                        }
+                        if let Some(pen) = extras.penetrate.as_mut() {
+                            pen.record(j, i, outcome.weight, col_flag);
+                        }
+                    }
+                }
+            }
         }
     }
 }

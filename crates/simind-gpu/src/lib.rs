@@ -285,6 +285,11 @@ impl GpuEngine {
                 "solid-state CZT detector is currently CPU-only".to_owned(),
             ));
         }
+        if ctx.extra_scoring.needs_per_event_hooks() {
+            return Err(GpuError::Unsupported(
+                "per-event listmode/std_error/penetrate scoring is currently CPU-only".to_owned(),
+            ));
+        }
 
         let cfg = &ctx.config;
         let ini = &ctx.ini;
@@ -1103,12 +1108,24 @@ impl GpuEngine {
             command_line: opts.command_line.clone(),
         };
 
+        let pileup_survival_fraction = if ctx.extra_scoring.pileup_dead_time_us > 0.0 {
+            Some((-total_spec_rate * ctx.extra_scoring.pileup_dead_time_us * 1.0e-6).exp())
+        } else {
+            None
+        };
+
         let spectrum_norm: Vec<f64> = total_spectrum.into_iter().map(|v| v / proj_norm).collect();
         Ok(SimulationOutput {
             summary,
             spectrum: spectrum_norm,
             projections,
             scattwin: total_scattwin,
+            listmode: None,
+            std_error: None,
+            penetrate_geom: None,
+            penetrate_pen: None,
+            penetrate_scat: None,
+            pileup_survival_fraction,
         })
     }
 }

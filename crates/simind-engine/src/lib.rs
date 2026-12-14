@@ -4,6 +4,7 @@ pub mod runner;
 pub mod tally;
 
 pub use runner::{
-    PhantomModel, RunOptions, SimulationContext, SimulationOutput, SourceModel, run_simulation,
+    ExtraScoringConfig, PhantomModel, RunOptions, SimulationContext, SimulationOutput, SourceModel,
+    run_simulation,
 };
 pub use tally::Tally;

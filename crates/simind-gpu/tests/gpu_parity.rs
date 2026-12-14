@@ -179,6 +179,7 @@ extra_windows = [
                 scatter_flag: 1,
             },
         ],
+        extra_scoring: simind_engine::ExtraScoringConfig::default(),
     });
 
     let opts = RunOptions {
@@ -293,6 +294,7 @@ energy_window_high_kev = 400.0
         detector,
         czt_detector: None,
         energy_windows: wins,
+        extra_scoring: simind_engine::ExtraScoringConfig::default(),
     });
 
     let opts = RunOptions {
