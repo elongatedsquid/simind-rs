@@ -15,8 +15,10 @@ pub use geometry::{
     rotate_direction, rotate_direction_trig, sample_cone_direction, sample_isotropic,
 };
 pub use interactions::{
-    compton_scatter, forced_compton_weight, forced_rayleigh_weight, pair_production_photon,
-    rayleigh_scatter, sample_interaction, sample_k_xray, ELECTRON_REST_MASS_KEV,
+    compton_scatter, compton_scatter_trig, compton_scatter_trig_lut, forced_compton_weight,
+    forced_compton_weight_lut, forced_rayleigh_weight, kn_inv_4pi_lut, kn_inv_cdf_lut,
+    pair_production_photon, rayleigh_scatter, sample_interaction, sample_k_xray,
+    ELECTRON_REST_MASS_KEV,
 };
 pub use isotope::IsotopeSampler;
 pub use phantom::AnalyticalPhantom;

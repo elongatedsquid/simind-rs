@@ -60,6 +60,10 @@ pub struct CrossSectionTable {
     pub linear_lut: Vec<CrossSectionSample>,
     /// Precomputed uniform-grid incoherent scatter ratio `S(x, Z) / Z` for `x in [0, 2.0]` (401 bins, dx=0.005).
     pub scatter_ratio_fast: Vec<f64>,
+    /// Precomputed cumulative integral `A(q) = integral_0^q [F(sqrt(t), Z)/F(0)]^2 dt` on `x_momentum^2`
+    /// for O(1)-iteration exact Rayleigh scattering angle sampling (accepts ~97% on first try).
+    pub rayleigh_q_grid: Vec<f64>,
+    pub rayleigh_cdf: Vec<f64>,
 }
 
 impl CrossSectionTable {
@@ -85,6 +89,31 @@ impl CrossSectionTable {
                     .clamp(0.0, 1.0)
             })
             .collect();
+
+        // Precompute cumulative integral A(q) = int_0^q [F(sqrt(t), Z) / F(0)]^2 dt where q = x^2.
+        let f0 = self.form_factors.first().copied().unwrap_or(z_eff).max(1.0);
+        let n_ff = self.x_momentum.len().min(self.form_factors.len());
+        self.rayleigh_q_grid.clear();
+        self.rayleigh_cdf.clear();
+        if n_ff >= 2 {
+            self.rayleigh_q_grid.reserve(n_ff);
+            self.rayleigh_cdf.reserve(n_ff);
+            let mut prev_q = self.x_momentum[0] * self.x_momentum[0];
+            let mut prev_f2 = (self.form_factors[0] / f0).clamp(0.0, 1.0).powi(2);
+            self.rayleigh_q_grid.push(prev_q);
+            self.rayleigh_cdf.push(0.0);
+            let mut acc = 0.0;
+            for i in 1..n_ff {
+                let q = self.x_momentum[i] * self.x_momentum[i];
+                let f2 = (self.form_factors[i] / f0).clamp(0.0, 1.0).powi(2);
+                let dq = (q - prev_q).max(0.0);
+                acc += f64::midpoint(prev_f2, f2) * dq;
+                self.rayleigh_q_grid.push(q);
+                self.rayleigh_cdf.push(acc);
+                prev_q = q;
+                prev_f2 = f2;
+            }
+        }
     }
 
     /// Validate internal table lengths.
@@ -106,13 +135,19 @@ impl CrossSectionTable {
         Ok(())
     }
 
-    /// Fast nearest-0.5-keV-bin lookup of linear attenuation cross-sections (cm^-1, matching `tsnitt_`).
-    #[inline]
-    pub fn lookup(&self, energy_kev: f64, exclude_mask: u8) -> CrossSectionSample {
+    /// Fast nearest-0.5-keV-bin lookup of linear attenuation cross-sections without interaction masking.
+    #[inline(always)]
+    pub fn lookup_unmasked(&self, energy_kev: f64) -> CrossSectionSample {
         let lut = &self.linear_lut;
         let max_idx = lut.len().saturating_sub(1);
         let idx = ((energy_kev * (1.0 / CR4_ENERGY_STEP_KEV) + 0.5) as usize).min(max_idx);
-        let mut s = lut[idx];
+        lut[idx]
+    }
+
+    /// Fast nearest-0.5-keV-bin lookup of linear attenuation cross-sections (cm^-1, matching `tsnitt_`).
+    #[inline]
+    pub fn lookup(&self, energy_kev: f64, exclude_mask: u8) -> CrossSectionSample {
+        let mut s = self.lookup_unmasked(energy_kev);
 
         if exclude_mask != 0 {
             match exclude_mask {
@@ -133,7 +168,7 @@ impl CrossSectionTable {
     }
 
     /// Fast $O(1)$ lookup of incoherent scatter ratio `S(x, Z) / Z` in `[0, 1]`.
-    #[inline]
+    #[inline(always)]
     pub fn scatter_ratio(&self, x: f64) -> f64 {
         if x >= 2.0 {
             return 1.0;

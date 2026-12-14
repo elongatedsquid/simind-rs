@@ -1,6 +1,6 @@
 //! Analytical phantom geometry (`phpath_` analytical branch).
 
-use crate::geometry::{path_to_box, path_to_ellipsoid, path_to_vert_cylinder};
+use crate::geometry::{path_to_box, path_to_vert_cylinder};
 use glam::DVec3;
 use simind_core::{PhantomType, SimConfig};
 
@@ -62,8 +62,27 @@ impl AnalyticalPhantom {
         if !self.contains(pos) {
             return 0.0;
         }
+        self.path_to_exit_interior(pos, dir)
+    }
+
+    /// Distance from a point `pos` already known to be inside the phantom along unit direction `dir`
+    /// to the phantom boundary (skips the redundant `contains` check).
+    #[inline(always)]
+    pub fn path_to_exit_interior(&self, pos: DVec3, dir: DVec3) -> f64 {
         match self.kind {
-            PhantomType::Ellipsoid => path_to_ellipsoid(pos, dir, self.half_dims_cm),
+            PhantomType::Ellipsoid => {
+                let p = pos * self.inv_half_dims_cm;
+                let d = dir * self.inv_half_dims_cm;
+                let a = d.length_squared();
+                if a <= 0.0 {
+                    0.0
+                } else {
+                    let b = p.dot(d);
+                    let c = p.length_squared() - 1.0;
+                    let disc = (b * b - a * c).max(0.0);
+                    ((-b + disc.sqrt()) / a).max(0.0)
+                }
+            }
             PhantomType::HorizontalCylinder => {
                 // Fast precomputed-inverse horizontal cylinder exit
                 let inv = self.inv_half_dims_cm;

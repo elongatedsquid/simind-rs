@@ -33,6 +33,12 @@ impl SpectOrbit {
         Self { angles_rad }
     }
 
+    /// Rotate a 3D vector around the X (axial) axis using precomputed `(sin_a, cos_a)`.
+    #[inline]
+    pub fn rotate_around_x_trig(v: DVec3, sin_a: f64, cos_a: f64) -> DVec3 {
+        DVec3::new(v.x, v.y * cos_a - v.z * sin_a, v.y * sin_a + v.z * cos_a)
+    }
+
     /// Rotate a 3D vector around the X (axial) axis by `angle_rad` (phantom <-> camera frame).
     #[inline]
     pub fn rotate_around_x(v: DVec3, angle_rad: f64) -> DVec3 {
@@ -40,6 +46,6 @@ impl SpectOrbit {
             return v;
         }
         let (s, c) = angle_rad.sin_cos();
-        DVec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
+        Self::rotate_around_x_trig(v, s, c)
     }
 }

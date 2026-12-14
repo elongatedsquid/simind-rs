@@ -4,12 +4,12 @@
 use glam::DVec3;
 use simind_core::SimRng;
 
-/// Sample an isotropic unit direction vector (`newdir_`) with zero trig calls.
-#[inline]
+/// Sample an isotropic unit direction vector (`newdir_`) with zero trig calls and a single RNG draw.
+#[inline(always)]
 pub fn sample_isotropic<R: SimRng>(rng: &mut R) -> DVec3 {
-    let cos_theta = 2.0 * rng.uniform() - 1.0;
+    let (u, cos_phi, sin_phi) = rng.uniform_and_unit_circle();
+    let cos_theta = 2.0 * u - 1.0;
     let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-    let (cos_phi, sin_phi) = rng.unit_circle();
     DVec3::new(sin_theta * cos_phi, sin_theta * sin_phi, cos_theta)
 }
 
@@ -25,9 +25,9 @@ pub fn sample_cone_direction<R: SimRng>(
     theta_max_rad: f64,
     linear_theta: bool,
 ) -> (DVec3, f64) {
-    let (cos_phi, sin_phi) = rng.unit_circle();
+    let (u, cos_phi, sin_phi) = rng.uniform_and_unit_circle();
     if linear_theta {
-        let theta = theta_max_rad * rng.uniform();
+        let theta = theta_max_rad * u;
         let (sin_t, cos_t) = if theta <= 0.25 {
             // Exact to <1e-11 for small collimator acceptance cones (avoids libm sincos)
             let t2 = theta * theta;
@@ -42,7 +42,7 @@ pub fn sample_cone_direction<R: SimRng>(
         (dir, weight)
     } else {
         let cos_max = theta_max_rad.cos();
-        let cos_t = 1.0 - rng.uniform() * (1.0 - cos_max);
+        let cos_t = 1.0 - u * (1.0 - cos_max);
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
         let dir = DVec3::new(sin_t * cos_phi, sin_t * sin_phi, cos_t);
         let weight = 0.5 * (1.0 - cos_max);
@@ -51,7 +51,7 @@ pub fn sample_cone_direction<R: SimRng>(
 }
 
 /// Rotate direction vector `dir` by polar deflection `cos_theta` and unit azimuth `(cos_phi, sin_phi)`.
-#[inline]
+#[inline(always)]
 pub fn rotate_direction_trig(dir: DVec3, cos_theta: f64, cos_phi: f64, sin_phi: f64) -> DVec3 {
     let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
     let u = dir.x;

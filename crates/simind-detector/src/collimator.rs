@@ -4,6 +4,51 @@ use glam::DVec3;
 use simind_core::{HoleShape, Photon, SimConfig};
 use std::f64::consts::PI;
 
+const GTF_LUT_N: usize = 256;
+
+/// Compile-time `sqrt(x)` via Newton-Raphson for `x >= 0`.
+const fn const_sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut y = if x > 1.0 { x * 0.5 } else { 1.0 };
+    let mut i = 0;
+    while i < 32 {
+        y = f64::midpoint(y, x / y);
+        i += 1;
+    }
+    y
+}
+
+/// Compile-time `acos(t) - t * sqrt(1 - t^2)` on `[0, 1]` using A&S 4.4.46 minimax polynomial.
+const fn const_gtf_overlap(t: f64) -> f64 {
+    if t >= 1.0 {
+        return 0.0;
+    }
+    let sqrt_1mt = const_sqrt(1.0 - t);
+    let acos_t = sqrt_1mt
+        * (1.570_796_305_0
+            + t * (-0.214_598_801_6
+                + t * (0.088_978_987_4
+                    + t * (-0.050_174_304_6
+                        + t * (0.030_891_881_0
+                            + t * (-0.017_088_125_6
+                                + t * (0.006_670_090_1 - 0.001_262_491_1 * t)))))));
+    acos_t - t * const_sqrt(1.0 - t * t)
+}
+
+/// Compile-time 257-entry L1d-resident LUT (2 KB) for `acos(t) - t * sqrt(1 - t^2)` on `[0, 1]`.
+const GTF_OVERLAP_LUT: [f64; GTF_LUT_N + 1] = {
+    let mut table = [0.0_f64; GTF_LUT_N + 1];
+    let mut i = 0usize;
+    while i <= GTF_LUT_N {
+        let t = (i as f64) / (GTF_LUT_N as f64);
+        table[i] = const_gtf_overlap(t);
+        i += 1;
+    }
+    table
+};
+
 /// Precomputed analytical Geometric Transfer Function (Frey / `collim_0_`) parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct AnalyticalCollimator {
@@ -97,6 +142,18 @@ impl AnalyticalCollimator {
         self.theta_max_rad.to_degrees()
     }
 
+    /// Evaluate Frey's analytical Geometric Transfer Function for `t in [0, 1)` via 2 KB `const` LUT
+    /// (zero `sqrt`, zero `acos`, `< 2e-6` max error).
+    #[inline(always)]
+    pub fn eval_gtf_from_t(&self, t: f64) -> f64 {
+        let pos = t * (GTF_LUT_N as f64);
+        let i = (pos as usize).min(GTF_LUT_N - 1);
+        let frac = pos - (i as f64);
+        let v0 = GTF_OVERLAP_LUT[i];
+        let v1 = GTF_OVERLAP_LUT[i + 1];
+        self.gtf_scale * (v0 + frac * (v1 - v0))
+    }
+
     /// Propagate `photon` analytically through the parallel-hole collimator (`collim_0_`).
     ///
     /// Projects `(x, y)` onto the detector face `z = z_detector_cm` and multiplies `photon.weight`
@@ -119,19 +176,7 @@ impl AnalyticalCollimator {
             return false;
         }
 
-        // Overlap area of two circles of radius R separated by 2*R*t:
-        // A_overlap = 2 * R^2 * (acos(t) - t * sqrt(1 - t^2))
-        // Using Abramowitz & Stegun 4.4.46 minimax acos(t) on [0, 1] (max err < 2e-8, avoids libm acos).
-        let sqrt_1mt = (1.0 - t).sqrt();
-        let acos_t = sqrt_1mt
-            * (1.570_796_305_0
-                + t * (-0.214_598_801_6
-                    + t * (0.088_978_987_4
-                        + t * (-0.050_174_304_6
-                            + t * (0.030_891_881_0
-                                + t * (-0.017_088_125_6
-                                    + t * (0.006_670_090_1 - 0.001_262_491_1 * t)))))));
-        let gtf = self.gtf_scale * (acos_t - t * (1.0 - t * t).max(0.0).sqrt());
+        let gtf = self.eval_gtf_from_t(t);
 
         // Project photon position onto detector front face (z = z_detector_cm)
         let dz = self.z_detector_cm - photon.pos.z;

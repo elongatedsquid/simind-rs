@@ -224,6 +224,8 @@ pub fn read_cr4_file(path: impl AsRef<Path>) -> Result<CrossSectionTable> {
         pair,
         linear_lut: Vec::new(),
         scatter_ratio_fast: Vec::new(),
+        rayleigh_q_grid: Vec::new(),
+        rayleigh_cdf: Vec::new(),
     };
     table.validate()?;
     table.rebuild_lut();

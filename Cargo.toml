@@ -36,6 +36,7 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
 struct_excessive_bools = "allow"
+inline_always = "allow"
 
 [workspace.dependencies]
 simind-core = { path = "crates/simind-core" }
@@ -51,7 +52,6 @@ clap = { version = "4", features = ["derive", "env"] }
 glam = "0.29"
 ndarray = "0.16"
 rand = "0.9"
-rand_distr = "0.5"
 rand_xoshiro = "0.7"
 rayon = "1"
 rustfft = "6"

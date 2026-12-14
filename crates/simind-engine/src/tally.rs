@@ -43,7 +43,7 @@ impl Tally {
     }
 
     /// Record a crystal detection event into the spectrum, projection matrix, and scatter counters.
-    #[inline]
+    #[inline(always)]
     pub fn record_detection(
         &mut self,
         outcome: &DetectionOutcome,
@@ -56,10 +56,10 @@ impl Tally {
         self.total_spectrum_weight += outcome.weight;
 
         // Bin energy spectrum
-        if inv_kev_per_channel > 0.0 {
-            let bin = (outcome.detected_energy_kev * inv_kev_per_channel) as isize;
-            if bin >= 0 && (bin as usize) < self.spectrum.len() {
-                self.spectrum[bin as usize] += outcome.weight;
+        if inv_kev_per_channel > 0.0 && outcome.detected_energy_kev >= 0.0 {
+            let bin = (outcome.detected_energy_kev * inv_kev_per_channel) as usize;
+            if let Some(slot) = self.spectrum.get_mut(bin) {
+                *slot += outcome.weight;
             }
         }
 
@@ -72,19 +72,25 @@ impl Tally {
             } else {
                 self.scatter_ewin_weight += outcome.weight;
                 let idx = (outcome.scatter_order as usize).saturating_sub(1);
-                if idx < self.scatter_order_ewin.len() {
-                    self.scatter_order_ewin[idx] += outcome.weight;
+                if let Some(slot) = self.scatter_order_ewin.get_mut(idx) {
+                    *slot += outcome.weight;
                 }
             }
 
-            // Bin 2D projection pixel
+            // Bin 2D projection pixel (contiguous row-major layout)
             let (nj, ni) = self.projection.dim();
-            let i = ((outcome.detected_xy_cm[0] * inv_pixel_size_cm) + (ni as f64) * 0.5).floor()
-                as isize;
-            let j = ((outcome.detected_xy_cm[1] * inv_pixel_size_cm) + (nj as f64) * 0.5).floor()
-                as isize;
-            if i >= 0 && (i as usize) < ni && j >= 0 && (j as usize) < nj {
-                self.projection[[j as usize, i as usize]] += outcome.weight;
+            let fx = (outcome.detected_xy_cm[0] * inv_pixel_size_cm) + (ni as f64) * 0.5;
+            let fy = (outcome.detected_xy_cm[1] * inv_pixel_size_cm) + (nj as f64) * 0.5;
+            if fx >= 0.0 && fy >= 0.0 {
+                let i = fx as usize;
+                let j = fy as usize;
+                if i < ni && j < nj {
+                    if let Some(slice) = self.projection.as_slice_mut() {
+                        slice[j * ni + i] += outcome.weight;
+                    } else {
+                        self.projection[[j, i]] += outcome.weight;
+                    }
+                }
             }
         }
     }

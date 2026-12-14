@@ -7,15 +7,18 @@ use ndarray::Array3;
 use rayon::prelude::*;
 use simind_core::{
     fast_exp, fast_ln, CrossSectionTable, EnergyResModel, EnergyWindow, IniConfig, Photon,
-    RanmarRng, RngKind, SimConfig, SimRng, XoshiroRng,
+    RanmarRng, RngKind, SimConfig, SimRng, SourceType, XoshiroRng,
 };
-use simind_detector::{layer::transport_cover_layer, Collimator, ScintillationDetector};
+use simind_detector::{
+    layer::transport_cover_layer, AnalyticalCollimator, Collimator, ScintillationDetector,
+};
 use simind_io::output::SimulationSummary;
 use simind_physics::{
-    compton_scatter, forced_compton_weight, forced_rayleigh_weight, rayleigh_scatter,
-    rotate_direction_trig, sample_cone_direction, sample_isotropic, AnalyticalPhantom,
-    AnalyticalSource, IsotopeSampler, JaszczakSource, MyocardSource, SpectOrbit,
-    TransmissionSource, VoxelPhantom, VoxelSource,
+    compton_scatter_trig, compton_scatter_trig_lut, forced_compton_weight,
+    forced_compton_weight_lut, forced_rayleigh_weight, kn_inv_4pi_lut, kn_inv_cdf_lut,
+    rayleigh_scatter, rotate_direction_trig, sample_cone_direction, sample_isotropic,
+    AnalyticalPhantom, AnalyticalSource, IsotopeSampler, JaszczakSource, MyocardSource,
+    SpectOrbit, TransmissionSource, VoxelPhantom, VoxelSource,
 };
 use simind_scoring::ScattWinScorer;
 use std::sync::Arc;
@@ -403,6 +406,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
 }
 
 #[expect(clippy::too_many_arguments, reason = "hot Monte Carlo inner loop")]
+#[inline(never)]
 fn simulate_chunk<R: SimRng>(
     ctx: &SimulationContext,
     angle_rad: f64,
@@ -429,6 +433,39 @@ fn simulate_chunk<R: SimRng>(
     let cover_excl = ini.exclude_interactions[2];
     let cover_xrays = cfg.flags.simulate_xrays() && ini.xrays_layer;
 
+    // Fast specialized analytical path (zero enum dispatch, zero Photon struct alloc,
+    // hoisted cross-section/source/orbit constants, zero-sqrt collimator GTF).
+    if let (PhantomModel::Analytical(phantom), Collimator::Analytical(col)) =
+        (&ctx.phantom, &ctx.collimator)
+        && (!use_cover || cover_thick <= 0.0 || ctx.cover_table.is_none())
+        && scattwin.is_none()
+        && phantom_excl1 == 0
+        && ctx.detector.crystal_exclude_mask == 0
+    {
+        simulate_chunk_analytical(
+            ctx,
+            phantom,
+            col,
+            angle_rad,
+            n_histories,
+            initial_weight,
+            max_scatter,
+            cutoff_kev,
+            theta_max,
+            linear_theta,
+            ewin_low,
+            ewin_high,
+            kev_per_ch,
+            pixsiz,
+            rng,
+            tally,
+        );
+        return;
+    }
+
+    let is_zero_angle = angle_rad == 0.0;
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+
     let analytical_cos_min = match &ctx.collimator {
         Collimator::Analytical(a) => {
             let max_tan = a.slope_to_t.recip();
@@ -445,7 +482,11 @@ fn simulate_chunk<R: SimRng>(
         {
             let (dir_cam, w_cone) = sample_cone_direction(rng, theta_max, linear_theta);
             if dir_cam.z > analytical_cos_min {
-                let dir_phant = SpectOrbit::rotate_around_x(dir_cam, -angle_rad);
+                let dir_phant = if is_zero_angle {
+                    dir_cam
+                } else {
+                    SpectOrbit::rotate_around_x_trig(dir_cam, -sin_a, cos_a)
+                };
                 let tau = ctx.phantom.optical_depth_to_exit(
                     origin_phant,
                     dir_phant,
@@ -455,7 +496,11 @@ fn simulate_chunk<R: SimRng>(
                     phantom_excl1,
                     phantom_excl2,
                 );
-                let pos_cam = SpectOrbit::rotate_around_x(origin_phant, angle_rad);
+                let pos_cam = if is_zero_angle {
+                    origin_phant
+                } else {
+                    SpectOrbit::rotate_around_x_trig(origin_phant, sin_a, cos_a)
+                };
                 let mut primary = Photon::new(
                     pos_cam,
                     dir_cam,
@@ -559,7 +604,11 @@ fn simulate_chunk<R: SimRng>(
             {
                 let (dir_cam, w_cone) = sample_cone_direction(rng, theta_max, linear_theta);
                 if dir_cam.z > analytical_cos_min {
-                    let dir_phant = SpectOrbit::rotate_around_x(dir_cam, -angle_rad);
+                    let dir_phant = if is_zero_angle {
+                        dir_cam
+                    } else {
+                        SpectOrbit::rotate_around_x_trig(dir_cam, -sin_a, cos_a)
+                    };
                     let cos_t = analog.dir.dot(dir_phant);
 
                     let (forced_e, pdf_4pi) = if is_compton {
@@ -582,7 +631,11 @@ fn simulate_chunk<R: SimRng>(
                             phantom_excl1,
                             phantom_excl2,
                         );
-                        let pos_cam = SpectOrbit::rotate_around_x(analog.pos, angle_rad);
+                        let pos_cam = if is_zero_angle {
+                            analog.pos
+                        } else {
+                            SpectOrbit::rotate_around_x_trig(analog.pos, sin_a, cos_a)
+                        };
                         let mut forced =
                             Photon::new(pos_cam, dir_cam, forced_e, forced_w * fast_exp(-tau_out));
                         forced.initial_energy_kev = hv0;
@@ -609,16 +662,274 @@ fn simulate_chunk<R: SimRng>(
 
             // 2b. Continue analog photon to next scatter order
             if order < max_scatter {
-                let (c_phi, s_phi) = rng.unit_circle();
                 if is_compton {
-                    let (cos_t, new_e) = compton_scatter(analog.energy_kev, active_tbl, rng);
+                    let (cos_t, new_e, c_phi, s_phi) =
+                        compton_scatter_trig(analog.energy_kev, active_tbl, rng);
                     analog.energy_kev = new_e;
                     analog.dir = rotate_direction_trig(analog.dir, cos_t, c_phi, s_phi);
                 } else {
                     let cos_t = rayleigh_scatter(analog.energy_kev, active_tbl, rng);
+                    let (c_phi, s_phi) = rng.unit_circle();
                     analog.dir = rotate_direction_trig(analog.dir, cos_t, c_phi, s_phi);
                 }
                 analog.scatter_order = order;
+            }
+        }
+    }
+}
+
+/// Sample a forced-detection cone direction and evaluate Frey's analytical collimator GTF without `sqrt`.
+#[inline(always)]
+fn sample_cone_and_gtf<R: SimRng>(
+    rng: &mut R,
+    theta_max: f64,
+    cos_max: f64,
+    linear_theta: bool,
+    col: &AnalyticalCollimator,
+) -> Option<(DVec3, f64, f64)> {
+    let (u, cos_phi, sin_phi) = rng.uniform_and_unit_circle();
+    let (sin_t, cos_t, inv_w, w_cone) = if linear_theta {
+        let theta = theta_max * u;
+        let (s, c, inv_c) = if theta <= 0.25 {
+            let t2 = theta * theta;
+            let s = theta * (1.0 - t2 * (1.0 / 6.0 - t2 * (1.0 / 120.0)));
+            let c = 1.0 - t2 * (0.5 - t2 * (1.0 / 24.0 - t2 * (1.0 / 720.0)));
+            let inv_c = 1.0 + t2 * (0.5 + t2 * (5.0 / 24.0));
+            (s, c, inv_c)
+        } else {
+            let (s, c) = theta.sin_cos();
+            (s, c, c.recip())
+        };
+        (s, c, inv_c, 0.5 * theta_max * s)
+    } else {
+        let c = 1.0 - u * (1.0 - cos_max);
+        let s = (1.0 - c * c).max(0.0).sqrt();
+        (s, c, c.recip(), 0.5 * (1.0 - cos_max))
+    };
+
+    let t = col.slope_to_t * sin_t * inv_w;
+    if t >= 1.0 {
+        return None;
+    }
+    let gtf = col.eval_gtf_from_t(t);
+    let dir_cam = DVec3::new(sin_t * cos_phi, sin_t * sin_phi, cos_t);
+    Some((dir_cam, inv_w, w_cone * gtf))
+}
+
+/// Specialized fast-path Monte Carlo loop for homogeneous analytical phantoms + analytical collimators.
+#[expect(clippy::too_many_arguments, reason = "specialized hot Monte Carlo inner loop")]
+#[inline(never)]
+fn simulate_chunk_analytical<R: SimRng>(
+    ctx: &SimulationContext,
+    phantom: &AnalyticalPhantom,
+    col: &AnalyticalCollimator,
+    angle_rad: f64,
+    n_histories: u64,
+    initial_weight: f64,
+    max_scatter: u32,
+    cutoff_kev: f64,
+    theta_max: f64,
+    linear_theta: bool,
+    ewin_low: f64,
+    ewin_high: f64,
+    inv_kev_per_ch: f64,
+    inv_pixsiz: f64,
+    rng: &mut R,
+    tally: &mut Tally,
+) {
+    let phantom_table = &ctx.phantom_table;
+    let crystal_table = &ctx.crystal_table;
+    let bs_table = ctx.backscatter_table.as_ref();
+    let detector = &ctx.detector;
+    let kn_4pi = kn_inv_4pi_lut();
+    let kn_cdf = kn_inv_cdf_lut();
+
+    let is_zero_angle = angle_rad == 0.0;
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let cos_max = theta_max.cos();
+
+    // Hoist loop-invariant point source & monoenergetic cross-section lookup
+    let fixed_origin = match &ctx.source {
+        SourceModel::Analytical(s) if s.kind == SourceType::Point => {
+            Some((s.shift_cm, phantom.contains(s.shift_cm)))
+        }
+        _ => None,
+    };
+    let fixed_energy = match &ctx.isotope {
+        IsotopeSampler::Monoenergetic(e) => Some((*e, phantom_table.lookup_unmasked(*e))),
+        IsotopeSampler::Table { .. } => None,
+    };
+
+    for _ in 0..n_histories {
+        let (origin_phant, origin_in_phantom) = if let Some(fixed) = fixed_origin {
+            fixed
+        } else {
+            let p = ctx.source.sample_position(rng);
+            (p, phantom.contains(p))
+        };
+        let (hv0, cs_hv0) = if let Some(fixed) = fixed_energy {
+            fixed
+        } else {
+            let e = ctx.isotope.sample_energy_kev(rng);
+            (e, phantom_table.lookup_unmasked(e))
+        };
+
+        // 1. Primary (unscattered) forced-detection branch
+        if let Some((dir_cam, inv_w, w_geom)) =
+            sample_cone_and_gtf(rng, theta_max, cos_max, linear_theta, col)
+        {
+            let pos_cam = if is_zero_angle {
+                origin_phant
+            } else {
+                SpectOrbit::rotate_around_x_trig(origin_phant, sin_a, cos_a)
+            };
+            let dz = col.z_detector_cm - pos_cam.z;
+            let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
+            let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
+            if detector.inside_aperture(det_x, det_y) {
+                let dir_phant = if is_zero_angle {
+                    dir_cam
+                } else {
+                    SpectOrbit::rotate_around_x_trig(dir_cam, -sin_a, cos_a)
+                };
+                let tau = if origin_in_phantom {
+                    cs_hv0.total * phantom.path_to_exit_interior(origin_phant, dir_phant)
+                } else {
+                    0.0
+                };
+                let w_enter = initial_weight * w_geom * fast_exp(-tau);
+                if w_enter > 0.0 {
+                    tally.entering_crystal_weight += w_enter;
+                    if let Some(outcome) = detector.transport_fast(
+                        DVec3::new(det_x, det_y, col.z_detector_cm),
+                        dir_cam,
+                        inv_w,
+                        hv0,
+                        w_enter,
+                        0,
+                        crystal_table,
+                        bs_table,
+                        kn_cdf,
+                        ewin_low,
+                        ewin_high,
+                        rng,
+                    ) {
+                        tally.record_detection(&outcome, inv_kev_per_ch, ewin_low, ewin_high, inv_pixsiz);
+                    }
+                }
+            }
+        }
+
+        // 2. Phantom scatter loop (orders 1..=max_scatter)
+        if max_scatter == 0 || !origin_in_phantom {
+            continue;
+        }
+
+        let mut analog_pos = origin_phant;
+        let mut analog_dir = sample_isotropic(rng);
+        let mut analog_e = hv0;
+        let mut analog_w = initial_weight;
+        let mut cs = cs_hv0;
+
+        for order in 1..=max_scatter {
+            if order > 1 {
+                if analog_e <= cutoff_kev || analog_w <= 0.0 {
+                    break;
+                }
+                cs = phantom_table.lookup_unmasked(analog_e);
+            }
+            if cs.total <= 0.0 {
+                break;
+            }
+            let d_exit = phantom.path_to_exit_interior(analog_pos, analog_dir);
+            let tau_exit = cs.total * d_exit;
+            if tau_exit <= 1.0e-12 {
+                break;
+            }
+            let p_interact = 1.0 - fast_exp(-tau_exit);
+            if p_interact <= 0.0 {
+                break;
+            }
+            let step = -fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30)) * cs.inv_total;
+            analog_pos += analog_dir * step;
+
+            let mu_scatter = cs.compton + cs.coherent;
+            if mu_scatter <= 0.0 {
+                break;
+            }
+            analog_w *= p_interact * (mu_scatter * cs.inv_total);
+            let is_compton = rng.uniform() * mu_scatter < cs.compton;
+
+            // 2a. Forced-detection photon toward collimator/detector
+            if let Some((dir_cam, inv_w, w_geom)) =
+                sample_cone_and_gtf(rng, theta_max, cos_max, linear_theta, col)
+            {
+                let pos_cam = if is_zero_angle {
+                    analog_pos
+                } else {
+                    SpectOrbit::rotate_around_x_trig(analog_pos, sin_a, cos_a)
+                };
+                let dz = col.z_detector_cm - pos_cam.z;
+                let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
+                let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
+                if detector.inside_aperture(det_x, det_y) {
+                    let dir_phant = if is_zero_angle {
+                        dir_cam
+                    } else {
+                        SpectOrbit::rotate_around_x_trig(dir_cam, -sin_a, cos_a)
+                    };
+                    let cos_t = analog_dir.dot(dir_phant);
+                    let (forced_e, pdf_4pi) = if is_compton {
+                        forced_compton_weight_lut(analog_e, cos_t, kn_4pi)
+                    } else {
+                        (analog_e, forced_rayleigh_weight(analog_e, cos_t, phantom_table))
+                    };
+                    let forced_w = analog_w * w_geom * pdf_4pi;
+                    if forced_e > cutoff_kev && forced_w > 0.0 {
+                        let d_out = phantom.path_to_exit_interior(analog_pos, dir_phant);
+                        let tau_out = phantom_table.lookup_unmasked(forced_e).total * d_out;
+                        let w_enter = forced_w * fast_exp(-tau_out);
+                        if w_enter > 0.0 {
+                            tally.entering_crystal_weight += w_enter;
+                            if let Some(outcome) = detector.transport_fast(
+                                DVec3::new(det_x, det_y, col.z_detector_cm),
+                                dir_cam,
+                                inv_w,
+                                forced_e,
+                                w_enter,
+                                order,
+                                crystal_table,
+                                bs_table,
+                                kn_cdf,
+                                ewin_low,
+                                ewin_high,
+                                rng,
+                            ) {
+                                tally.record_detection(
+                                    &outcome,
+                                    inv_kev_per_ch,
+                                    ewin_low,
+                                    ewin_high,
+                                    inv_pixsiz,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2b. Continue analog photon to next scatter order
+            if order < max_scatter {
+                if is_compton {
+                    let (cos_t, new_e, c_phi, s_phi) =
+                        compton_scatter_trig_lut(analog_e, phantom_table, kn_cdf, rng);
+                    analog_e = new_e;
+                    analog_dir = rotate_direction_trig(analog_dir, cos_t, c_phi, s_phi);
+                } else {
+                    let cos_t = rayleigh_scatter(analog_e, phantom_table, rng);
+                    let (c_phi, s_phi) = rng.unit_circle();
+                    analog_dir = rotate_direction_trig(analog_dir, cos_t, c_phi, s_phi);
+                }
             }
         }
     }

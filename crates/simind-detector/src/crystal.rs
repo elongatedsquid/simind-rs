@@ -7,8 +7,9 @@ use simind_core::{
     SimConfig, SimRng,
 };
 use simind_physics::{
-    compton_scatter, pair_production_photon, rayleigh_scatter, rotate_direction_trig,
-    sample_interaction, sample_isotropic, sample_k_xray, ELECTRON_REST_MASS_KEV,
+    compton_scatter_trig, compton_scatter_trig_lut, pair_production_photon, rayleigh_scatter,
+    rotate_direction_trig, sample_interaction, sample_isotropic, sample_k_xray,
+    ELECTRON_REST_MASS_KEV,
 };
 
 /// Conversion factor from FWHM to Gaussian standard deviation: $1 / (2 \sqrt{2 \ln 2})$.
@@ -43,6 +44,10 @@ pub struct ScintillationDetector {
     pub fwhm_energy_pct: f64,
     pub ref_energy_kev: f64,
     pub fwhm_spatial_cm: f64,
+    /// Precomputed `(fwhm_energy_pct / 100) * sqrt(ref_energy_kev) * FWHM_TO_SIGMA` for model 0.
+    pub energy_sigma_coeff: f64,
+    /// Precomputed `fwhm_spatial_cm * FWHM_TO_SIGMA`.
+    pub spatial_sigma_cm: f64,
     pub cutoff_kev: f64,
     pub energy_res_model: EnergyResModel,
     pub crystal_exclude_mask: u8,
@@ -54,6 +59,15 @@ impl ScintillationDetector {
     pub fn from_config(cfg: &SimConfig, ini: &IniConfig, energy_res_model: EnergyResModel) -> Self {
         let p = &cfg.params;
         let dety = p.detector_width_y_cm();
+        let fwhm_energy_pct = p.energy_resolution_fwhm_pct();
+        let ref_energy_kev = p.photon_energy_kev().abs();
+        let fwhm_spatial_cm = p.intrinsic_spatial_fwhm_cm();
+        let energy_sigma_coeff = if ref_energy_kev > 0.0 {
+            (fwhm_energy_pct / 100.0) * ref_energy_kev.sqrt() * FWHM_TO_SIGMA
+        } else {
+            0.0
+        };
+        let spatial_sigma_cm = fwhm_spatial_cm * FWHM_TO_SIGMA;
         Self {
             z_front_cm: p.distance_to_detector_cm(),
             thickness_z_cm: p.detector_thickness_z_cm(),
@@ -64,9 +78,11 @@ impl ScintillationDetector {
             simulate_xrays: cfg.flags.simulate_xrays() && ini.xrays_crystal,
             simulate_resolution: cfg.flags.simulate_resolution(),
             forced_interaction: cfg.flags.forced_crystal_interaction(),
-            fwhm_energy_pct: p.energy_resolution_fwhm_pct(),
-            ref_energy_kev: p.photon_energy_kev().abs(),
-            fwhm_spatial_cm: p.intrinsic_spatial_fwhm_cm(),
+            fwhm_energy_pct,
+            ref_energy_kev,
+            fwhm_spatial_cm,
+            energy_sigma_coeff,
+            spatial_sigma_cm,
             cutoff_kev: p.cutoff_energy_kev(),
             energy_res_model,
             crystal_exclude_mask: ini.exclude_interactions[3],
@@ -76,7 +92,7 @@ impl ScintillationDetector {
     }
 
     /// Check if `(x, y)` lies inside the active crystal aperture.
-    #[inline]
+    #[inline(always)]
     pub fn inside_aperture(&self, x: f64, y: f64) -> bool {
         if let Some(hy) = self.half_width_y_cm {
             x.abs() <= self.half_length_x_cm && y.abs() <= hy
@@ -189,8 +205,8 @@ impl ScintillationDetector {
                     break;
                 }
                 InteractionKind::Compton => {
-                    let (cos_t, new_e) = compton_scatter(photon.energy_kev, crystal_table, rng);
-                    let (c_phi, s_phi) = rng.unit_circle();
+                    let (cos_t, new_e, c_phi, s_phi) =
+                        compton_scatter_trig(photon.energy_kev, crystal_table, rng);
                     photon.deposit_energy(photon.energy_kev - new_e);
                     photon.energy_kev = new_e;
                     photon.dir = rotate_direction_trig(photon.dir, cos_t, c_phi, s_phi);
@@ -241,5 +257,230 @@ impl ScintillationDetector {
             weight: photon.weight,
             scatter_order: photon.scatter_order,
         })
+    }
+
+    /// Register-only, compact crystal transport for unmasked analytical runs.
+    ///
+    /// Eliminates 168-byte `Photon` struct construction, skips redundant aperture/direction checks
+    /// (caller guarantees `(pos.x, pos.y)` is inside the aperture and `dir.z > 0`), and keeps the
+    /// hot loop small enough to stay L1i-resident with all RNG/LUT helpers fully inlined.
+    #[expect(clippy::too_many_arguments, reason = "specialized hot crystal transport kernel")]
+    #[inline]
+    pub fn transport_fast<R: SimRng>(
+        &self,
+        mut pos: DVec3,
+        mut dir: DVec3,
+        inv_dir_z: f64,
+        mut energy_kev: f64,
+        mut weight: f64,
+        scatter_order: u32,
+        crystal_table: &CrossSectionTable,
+        backscatter_table: Option<&CrossSectionTable>,
+        kn_cdf_lut: &[f32],
+        ewin_low_kev: f64,
+        ewin_high_kev: f64,
+        rng: &mut R,
+    ) -> Option<DetectionOutcome> {
+        let z_front = self.z_front_cm;
+        let z_back = z_front + self.thickness_z_cm;
+        let use_bs = self.simulate_backscatter && backscatter_table.is_some();
+
+        let mut forced_first = self.forced_interaction;
+        let mut deposited = 0.0;
+        let mut centroid_sum = DVec3::ZERO;
+        let mut interactions = 0_u32;
+
+        for _ in 0..64 {
+            if energy_kev <= self.cutoff_kev || weight <= 0.0 {
+                break;
+            }
+            let cs = crystal_table.lookup_unmasked(energy_kev);
+            if cs.total <= 0.0 {
+                break;
+            }
+
+            let step = if forced_first {
+                forced_first = false;
+                let max_path = self.thickness_z_cm * inv_dir_z;
+                let p_interact = 1.0 - fast_exp(-cs.total * max_path);
+                if p_interact <= 0.0 {
+                    break;
+                }
+                weight *= p_interact;
+                -fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30)) * cs.inv_total
+            } else {
+                -fast_ln(rng.uniform().max(1.0e-30)) * cs.inv_total
+            };
+
+            let next_pos = pos + dir * step;
+            if next_pos.z < z_front {
+                break;
+            }
+            if next_pos.z > z_back {
+                if use_bs
+                    && let Some(bs_table) = backscatter_table
+                    && dir.z > 0.0
+                    && self.try_backscatter(
+                        &mut pos,
+                        &mut dir,
+                        &mut energy_kev,
+                        &mut weight,
+                        z_back,
+                        bs_table,
+                        rng,
+                    )
+                {
+                    continue;
+                }
+                break;
+            }
+            if !self.inside_aperture(next_pos.x, next_pos.y) {
+                break;
+            }
+            pos = next_pos;
+
+            let r = rng.uniform() * cs.total;
+            if r < cs.photo {
+                if self.simulate_xrays
+                    && let Some(e_xray) = sample_k_xray(energy_kev, crystal_table, rng)
+                {
+                    let dep = energy_kev - e_xray;
+                    deposited += dep;
+                    centroid_sum += pos * dep;
+                    interactions += 1;
+                    energy_kev = e_xray;
+                    dir = sample_isotropic(rng);
+                    continue;
+                }
+                deposited += energy_kev;
+                centroid_sum += pos * energy_kev;
+                interactions += 1;
+                break;
+            } else if r < cs.photo + cs.compton {
+                let (cos_t, new_e, c_phi, s_phi) =
+                    compton_scatter_trig_lut(energy_kev, crystal_table, kn_cdf_lut, rng);
+                let dep = energy_kev - new_e;
+                deposited += dep;
+                centroid_sum += pos * dep;
+                interactions += 1;
+                energy_kev = new_e;
+                dir = rotate_direction_trig(dir, cos_t, c_phi, s_phi);
+            } else if r < cs.photo + cs.compton + cs.coherent {
+                let cos_t = rayleigh_scatter(energy_kev, crystal_table, rng);
+                let (c_phi, s_phi) = rng.unit_circle();
+                dir = rotate_direction_trig(dir, cos_t, c_phi, s_phi);
+            } else {
+                let (dep, new_dir) = pair_production_photon(energy_kev, rng);
+                deposited += dep;
+                centroid_sum += pos * dep;
+                interactions += 1;
+                energy_kev = ELECTRON_REST_MASS_KEV;
+                dir = new_dir;
+            }
+        }
+
+        if deposited <= 0.0 {
+            return None;
+        }
+        let centroid = if interactions <= 1 {
+            pos
+        } else {
+            centroid_sum / deposited
+        };
+        Some(self.finalize_outcome(
+            deposited,
+            centroid,
+            weight,
+            scatter_order,
+            ewin_low_kev,
+            ewin_high_kev,
+            rng,
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments, reason = "cold backscatter compartment helper")]
+    fn try_backscatter<R: SimRng>(
+        &self,
+        pos: &mut DVec3,
+        dir: &mut DVec3,
+        energy_kev: &mut f64,
+        weight: &mut f64,
+        z_back: f64,
+        bs_table: &CrossSectionTable,
+        rng: &mut R,
+    ) -> bool {
+        let mut tmp = Photon::new(*pos, *dir, *energy_kev, *weight);
+        let dz = z_back - tmp.pos.z;
+        tmp.advance(dz / tmp.dir.z);
+        if self.inside_aperture(tmp.pos.x, tmp.pos.y)
+            && transport_backscatter(
+                &mut tmp,
+                z_back,
+                self.backscatter_thickness_cm,
+                bs_table,
+                self.backscatter_exclude_mask,
+                self.max_scatter_backscatter,
+                self.cutoff_kev,
+                rng,
+            )
+            && self.inside_aperture(tmp.pos.x, tmp.pos.y)
+        {
+            *pos = tmp.pos;
+            *dir = tmp.dir;
+            *energy_kev = tmp.energy_kev;
+            *weight = tmp.weight;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sigma_e_parametric(&self, deposited_kev: f64) -> f64 {
+        self.energy_res_model
+            .fwhm_kev(deposited_kev, self.fwhm_energy_pct, self.ref_energy_kev)
+            * FWHM_TO_SIGMA
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "energy/spatial resolution finalizer")]
+    #[inline(always)]
+    fn finalize_outcome<R: SimRng>(
+        &self,
+        deposited_kev: f64,
+        centroid: DVec3,
+        weight: f64,
+        scatter_order: u32,
+        ewin_low_kev: f64,
+        ewin_high_kev: f64,
+        rng: &mut R,
+    ) -> DetectionOutcome {
+        let (det_e, det_x, det_y) = if self.simulate_resolution {
+            let sigma_e = if self.energy_res_model.model_id == 0 {
+                deposited_kev.max(0.0).sqrt() * self.energy_sigma_coeff
+            } else {
+                self.sigma_e_parametric(deposited_kev)
+            };
+            let e_blur = (deposited_kev + rng.normal() * sigma_e).max(0.0);
+            if e_blur >= ewin_low_kev && e_blur <= ewin_high_kev {
+                let (nx, ny) = rng.normal_pair();
+                let x_blur = centroid.x + nx * self.spatial_sigma_cm;
+                let y_blur = centroid.y + ny * self.spatial_sigma_cm;
+                (e_blur, x_blur, y_blur)
+            } else {
+                (e_blur, centroid.x, centroid.y)
+            }
+        } else {
+            (deposited_kev, centroid.x, centroid.y)
+        };
+
+        DetectionOutcome {
+            detected_energy_kev: det_e,
+            detected_xy_cm: [det_x, det_y],
+            weight,
+            scatter_order,
+        }
     }
 }

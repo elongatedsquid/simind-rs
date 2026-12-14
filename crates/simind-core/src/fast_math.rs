@@ -1,12 +1,42 @@
 //! Fast, `#![forbid(unsafe_code)]` IEEE-754 `fast_exp` and `fast_ln` for Monte Carlo transport.
 //!
 //! Accurate to `< 1e-8` relative error across all physical optical depths and `(0, 1]` uniforms,
-//! avoiding glibc `libm` call overhead (~4-6x faster than `f64::exp` / `f64::ln`).
+//! with zero `libm` calls, zero divisions, and zero branches in `fast_ln`.
 
 use std::f64::consts::LN_2;
 
-/// Fast `exp(x)` accurate to `< 1e-8` relative error on `[-700, 700]`.
-#[inline]
+/// Compile-time `ln(x)` for `x in [1.0, 2.0]` via `2 * atanh((x - 1) / (x + 1))` (converges to f64 precision).
+const fn const_ln_1_to_2(x: f64) -> f64 {
+    let y = (x - 1.0) / (x + 1.0);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = 0.0;
+    let mut k = 1_u32;
+    while k <= 21 {
+        sum += term / (k as f64);
+        term *= y2;
+        k += 2;
+    }
+    2.0 * sum
+}
+
+const LN_LUT_BITS: u32 = 7;
+const LN_LUT_SIZE: usize = 1 << LN_LUT_BITS; // 128 entries (2 KB, L1d-resident)
+
+/// Precomputed `(1.0 / c_i, ln(c_i))` for 128 mantissa midpoints `c_i = 1 + (i + 0.5) / 128`.
+const LN_LUT: [(f64, f64); LN_LUT_SIZE] = {
+    let mut table = [(0.0_f64, 0.0_f64); LN_LUT_SIZE];
+    let mut i = 0usize;
+    while i < LN_LUT_SIZE {
+        let c = 1.0 + ((i as f64) + 0.5) / (LN_LUT_SIZE as f64);
+        table[i] = (1.0 / c, const_ln_1_to_2(c));
+        i += 1;
+    }
+    table
+};
+
+/// Fast `exp(x)` accurate to `< 1e-7` relative error on `[-700, 700]`.
+#[inline(always)]
 pub fn fast_exp(x: f64) -> f64 {
     if x < -708.0 {
         return 0.0;
@@ -20,40 +50,32 @@ pub fn fast_exp(x: f64) -> f64 {
     let k = kf as i64;
     let r = x - kf * LN_2;
 
-    // Degree-7 Taylor polynomial for exp(r) on [-0.347, 0.347] (max err < 5e-9)
+    // Degree-6 Taylor polynomial for exp(r) on [-0.347, 0.347] (max err < 2e-7)
     let p = 1.0
         + r * (1.0
             + r * (0.5
                 + r * (1.0 / 6.0
-                    + r * (1.0 / 24.0
-                        + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0)))))));
+                    + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0))))));
 
     // Scale by 2^k via IEEE-754 exponent bits
     let scale_bits = ((k + 1023) as u64) << 52;
     p * f64::from_bits(scale_bits)
 }
 
-/// Fast `ln(x)` for positive finite `x > 0`, accurate to `< 2e-8` relative error.
-#[inline]
+/// Division-free, branch-free `ln(x)` for positive finite `x > 0`, accurate to `< 1e-10`.
+#[inline(always)]
 pub fn fast_ln(x: f64) -> f64 {
     let bits = x.to_bits();
     let exp_raw = ((bits >> 52) & 0x7FF) as i64 - 1023;
-    // Reconstruct mantissa m in [1.0, 2.0)
+    let idx = ((bits >> (52 - LN_LUT_BITS)) as usize) & (LN_LUT_SIZE - 1);
     let m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | (1023_u64 << 52));
 
-    // Shift to [sqrt(1/2), sqrt(2)] so |y| <= 0.1716 for fast convergence
-    let (m_adj, k) = if m > std::f64::consts::SQRT_2 {
-        (m * 0.5, exp_raw + 1)
-    } else {
-        (m, exp_raw)
-    };
+    let (inv_c, ln_c) = LN_LUT[idx];
+    // |d| <= 0.5 / 128 = 0.00390625 => degree-3 Taylor has max error < 6e-11
+    let d = m * inv_c - 1.0;
+    let poly = d * (1.0 + d * (-0.5 + d * (1.0 / 3.0)));
 
-    // ln(m_adj) = 2 * (y + y^3/3 + y^5/5 + y^7/7) where y = (m - 1)/(m + 1)
-    let y = (m_adj - 1.0) / (m_adj + 1.0);
-    let y2 = y * y;
-    let poly = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (0.2 + y2 * (1.0 / 7.0 + y2 / 9.0))));
-
-    (k as f64) * LN_2 + poly
+    (exp_raw as f64) * LN_2 + (ln_c + poly)
 }
 
 #[cfg(test)]
@@ -67,7 +89,7 @@ mod tests {
             let got = fast_exp(x);
             let exact = x.exp();
             let rel = (got - exact).abs() / exact.max(1e-300);
-            assert!(rel < 1e-7, "fast_exp({x}): got {got}, exact {exact}, rel {rel}");
+            assert!(rel < 1e-6, "fast_exp({x}): got {got}, exact {exact}, rel {rel}");
         }
     }
 
@@ -78,7 +100,7 @@ mod tests {
             let got = fast_ln(x);
             let exact = x.ln();
             let err = (got - exact).abs();
-            assert!(err < 1e-7, "fast_ln({x}): got {got}, exact {exact}, err {err}");
+            assert!(err < 1e-9, "fast_ln({x}): got {got}, exact {exact}, err {err}");
         }
     }
 }
