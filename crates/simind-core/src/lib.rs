@@ -5,6 +5,7 @@ pub mod error;
 pub mod fast_math;
 pub mod photon;
 pub mod rng;
+pub mod simd_math;
 pub mod tables;
 
 pub use config::{
@@ -13,6 +14,7 @@ pub use config::{
 };
 pub use error::{CoreError, Result};
 pub use fast_math::{fast_exp, fast_ln};
+pub use simd_math::{eval_gtf_f32x8, fast_exp_f32x8, horiz_cylinder_exit_f32x8};
 pub use photon::{InteractionKind, Photon};
 pub use rng::{SimRng, XoshiroRng};
 pub use tables::{

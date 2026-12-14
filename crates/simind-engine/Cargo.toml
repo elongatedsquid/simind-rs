@@ -15,4 +15,5 @@ simind-scoring.workspace = true
 glam.workspace = true
 ndarray.workspace = true
 rayon.workspace = true
+wide.workspace = true
 thiserror.workspace = true
