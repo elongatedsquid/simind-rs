@@ -396,6 +396,24 @@ impl MaterialRecord {
     }
 }
 
+/// Index entry in a `physics.pack` v2 table of contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackEntry {
+    pub name: String,
+    pub offset: u32,
+    pub len: u32,
+}
+
+/// Compact table of contents for lazy-loaded `physics.pack` v2 bundles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhysicsPackToc {
+    pub format_version: u32,
+    pub materials: Vec<PackEntry>,
+    pub isotopes: Vec<PackEntry>,
+    pub collimators: Vec<CollimatorRecord>,
+    pub ct_units: Vec<CtUnit>,
+}
+
 /// Unified, versioned physics reference bundle replacing loose legacy tables.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PhysicsPack {

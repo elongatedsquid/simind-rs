@@ -101,7 +101,7 @@ fn main() -> Result<()> {
     };
 
     let isotope = match &spec.source.isotope {
-        Some(name) => IsotopeSampler::from_table(db.isotope(name)?),
+        Some(name) => IsotopeSampler::from_table(&db.isotope(name)?),
         None => IsotopeSampler::Monoenergetic(spec.source.energy_kev.abs()),
     };
 

@@ -17,5 +17,6 @@ pub use photon::{InteractionKind, Photon};
 pub use rng::{SimRng, XoshiroRng};
 pub use tables::{
     CollimatorRecord, CrossSectionSample, CrossSectionTable, CtUnit, EnergyResModel, EnergyWindow,
-    IsotopeLine, IsotopeTable, JaszczakSphere, MaterialRecord, PhysicsPack,
+    IsotopeLine, IsotopeTable, JaszczakSphere, MaterialRecord, PackEntry, PhysicsPack,
+    PhysicsPackToc,
 };

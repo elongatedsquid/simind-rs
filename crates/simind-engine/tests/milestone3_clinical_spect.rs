@@ -91,7 +91,7 @@ fn voxel_nifti_spect_and_scattwin_run_cleanly() {
             1.17,
             0.5,
         )),
-        isotope: IsotopeSampler::from_table(tc99m),
+        isotope: IsotopeSampler::from_table(&tc99m),
         orbit,
         collimator,
         detector,

@@ -8,10 +8,11 @@ use std::path::Path;
 #[test]
 fn embedded_physics_pack_loads_all_tables() {
     let db = PhysicsDatabase::embedded().expect("load embedded physics.pack");
-    assert_eq!(db.pack().materials.len(), 90);
-    assert_eq!(db.pack().isotopes.len(), 223);
-    assert_eq!(db.pack().collimators.len(), 113);
-    assert_eq!(db.pack().ct_units.len(), 8);
+    assert_eq!(db.toc().format_version, 2);
+    assert_eq!(db.toc().materials.len(), 90);
+    assert_eq!(db.toc().isotopes.len(), 223);
+    assert_eq!(db.toc().collimators.len(), 113);
+    assert_eq!(db.toc().ct_units.len(), 8);
 
     let h2o = db.material("h2o").expect("h2o");
     assert!((h2o.density_g_cm3 - 1.0).abs() < 1e-3);

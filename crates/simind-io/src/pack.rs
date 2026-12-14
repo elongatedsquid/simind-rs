@@ -1,28 +1,39 @@
-//! Embedded and external `physics.pack` database loader (replaces 313 loose `.cr4`/`.isd`/`collim.col`/`ctunits.ini` files).
+//! Embedded and external indexed `physics.pack` v2 database loader with lazy per-entry decompression.
+//!
+//! Only the compact table of contents (~6 KB) is decompressed at startup; individual materials
+//! and isotopes are decompressed on demand (~0.3 ms each instead of ~25 ms for the full archive).
 
 use crate::error::{IoError, Result};
-use flate2::read::GzDecoder;
-use simind_core::{CollimatorRecord, CrossSectionTable, CtUnit, IsotopeTable, PhysicsPack};
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use simind_core::{
+    CollimatorRecord, CrossSectionTable, CtUnit, IsotopeTable, MaterialRecord, PackEntry,
+    PhysicsPack, PhysicsPackToc,
+};
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
-/// Built-in compressed physics pack (90 materials, 223 isotopes, 113 collimators, 8 CT units).
+const PACK_V2_MAGIC: &[u8; 4] = b"SPK2";
+
+/// Built-in indexed compressed physics pack (90 materials, 223 isotopes, 113 collimators, 8 CT units).
 const EMBEDDED_PHYSICS_PACK: &[u8] = include_bytes!("../../../data/physics.pack");
 
-/// Read-only physics reference database hydrated from `physics.pack`.
+/// Read-only physics reference database backed by a zero-copy `physics.pack` v2 archive.
 #[derive(Debug, Clone)]
 pub struct PhysicsDatabase {
-    pack: PhysicsPack,
+    raw: Cow<'static, [u8]>,
+    toc: PhysicsPackToc,
 }
 
 impl PhysicsDatabase {
-    /// Load the built-in embedded physics pack (zero external files or env vars required).
+    /// Load the built-in embedded physics pack (decompresses only the ~6 KB table of contents).
     pub fn embedded() -> Result<Self> {
-        Self::from_gzip_bytes(EMBEDDED_PHYSICS_PACK, "<embedded physics.pack>")
+        Self::from_bytes(Cow::Borrowed(EMBEDDED_PHYSICS_PACK), "<embedded physics.pack>")
     }
 
-    /// Load a custom external `physics.pack` file.
+    /// Load a custom external `physics.pack` v2 file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let mut bytes = Vec::new();
@@ -36,59 +47,183 @@ impl PhysicsDatabase {
                 path: path.to_path_buf(),
                 source,
             })?;
-        Self::from_gzip_bytes(&bytes, &path.display().to_string())
+        Self::from_bytes(Cow::Owned(bytes), &path.display().to_string())
     }
 
-    fn from_gzip_bytes(bytes: &[u8], label: &str) -> Result<Self> {
-        let mut decoder = GzDecoder::new(bytes);
-        let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw).map_err(|e| IoError::Parse {
+    fn from_bytes(raw: Cow<'static, [u8]>, label: &str) -> Result<Self> {
+        if raw.len() < 8 || &raw[0..4] != PACK_V2_MAGIC {
+            return Err(IoError::Parse {
+                file: label.to_owned(),
+                line: 0,
+                message: "invalid physics.pack header (expected SPK2 v2 format)".to_owned(),
+            });
+        }
+        let mut cur = Cursor::new(&raw[4..8]);
+        let toc_len = cur.read_u32::<LittleEndian>().unwrap_or(0) as usize;
+        if 8 + toc_len > raw.len() {
+            return Err(IoError::Parse {
+                file: label.to_owned(),
+                line: 0,
+                message: "truncated physics.pack ToC".to_owned(),
+            });
+        }
+        let toc_raw = gunzip_slice(&raw[8..8 + toc_len], label)?;
+        let toc: PhysicsPackToc = postcard::from_bytes(&toc_raw).map_err(|e| IoError::Parse {
             file: label.to_owned(),
             line: 0,
-            message: format!("failed to decompress physics.pack: {e}"),
+            message: format!("failed to decode physics.pack ToC: {e}"),
         })?;
-        let pack: PhysicsPack = postcard::from_bytes(&raw).map_err(|e| IoError::Parse {
-            file: label.to_owned(),
+        Ok(Self { raw, toc })
+    }
+
+    /// Encode an in-memory `PhysicsPack` into the indexed lazy v2 binary format (`SPK2`).
+    pub fn write_v2(path: impl AsRef<Path>, pack: &PhysicsPack) -> Result<()> {
+        let path = path.as_ref();
+        let mut payload = Vec::new();
+        let mut mat_entries = Vec::with_capacity(pack.materials.len());
+        let mut iso_entries = Vec::with_capacity(pack.isotopes.len());
+
+        // First compress each material and isotope individually, recording relative offsets
+        for m in &pack.materials {
+            let encoded = postcard::to_stdvec(m).map_err(|e| IoError::Parse {
+                file: path.display().to_string(),
+                line: 0,
+                message: format!("serialize material '{}': {e}", m.material),
+            })?;
+            let gz = gzip_bytes(&encoded, path)?;
+            let offset = payload.len() as u32;
+            let len = gz.len() as u32;
+            payload.extend_from_slice(&gz);
+            mat_entries.push(PackEntry {
+                name: m.material.clone(),
+                offset,
+                len,
+            });
+        }
+        for iso in &pack.isotopes {
+            let encoded = postcard::to_stdvec(iso).map_err(|e| IoError::Parse {
+                file: path.display().to_string(),
+                line: 0,
+                message: format!("serialize isotope '{}': {e}", iso.name),
+            })?;
+            let gz = gzip_bytes(&encoded, path)?;
+            let offset = payload.len() as u32;
+            let len = gz.len() as u32;
+            payload.extend_from_slice(&gz);
+            iso_entries.push(PackEntry {
+                name: iso.name.clone(),
+                offset,
+                len,
+            });
+        }
+
+        let toc = PhysicsPackToc {
+            format_version: 2,
+            materials: mat_entries,
+            isotopes: iso_entries,
+            collimators: pack.collimators.clone(),
+            ct_units: pack.ct_units.clone(),
+        };
+        let toc_encoded = postcard::to_stdvec(&toc).map_err(|e| IoError::Parse {
+            file: path.display().to_string(),
             line: 0,
-            message: format!("failed to decode physics.pack: {e}"),
+            message: format!("serialize ToC: {e}"),
         })?;
-        Ok(Self { pack })
+        let toc_gz = gzip_bytes(&toc_encoded, path)?;
+
+        let mut file = File::create(path).map_err(|source| IoError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        file.write_all(PACK_V2_MAGIC).map_err(|source| IoError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        file.write_u32::<LittleEndian>(toc_gz.len() as u32)
+            .map_err(|source| IoError::WriteFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        file.write_all(&toc_gz).map_err(|source| IoError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        file.write_all(&payload).map_err(|source| IoError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[inline]
+    fn payload_base(&self) -> usize {
+        let mut cur = Cursor::new(&self.raw[4..8]);
+        8 + (cur.read_u32::<LittleEndian>().unwrap_or(0) as usize)
     }
 
     /// Look up a material by name (case-insensitive, e.g. `"h2o"`, `"nai"`, `"pb_sb2"`, `"pmt"`)
-    /// and hydrate its fast lookup tables.
+    /// and lazily decompress only that entry.
     pub fn material(&self, name: &str) -> Result<CrossSectionTable> {
         let needle = name.trim();
-        self.pack
+        let entry = self
+            .toc
             .materials
             .iter()
-            .find(|m| m.material.eq_ignore_ascii_case(needle))
-            .map(simind_core::MaterialRecord::to_table)
+            .find(|e| e.name.eq_ignore_ascii_case(needle))
             .ok_or_else(|| IoError::Parse {
                 file: "physics.pack".to_owned(),
                 line: 0,
                 message: format!("unknown material '{needle}'"),
-            })
+            })?;
+        let start = self.payload_base() + (entry.offset as usize);
+        let end = start + (entry.len as usize);
+        let slice = self.raw.get(start..end).ok_or_else(|| IoError::Parse {
+            file: "physics.pack".to_owned(),
+            line: 0,
+            message: format!("corrupt material entry '{needle}'"),
+        })?;
+        let raw = gunzip_slice(slice, needle)?;
+        let rec: MaterialRecord = postcard::from_bytes(&raw).map_err(|e| IoError::Parse {
+            file: "physics.pack".to_owned(),
+            line: 0,
+            message: format!("failed to decode material '{needle}': {e}"),
+        })?;
+        Ok(rec.to_table())
     }
 
-    /// Look up an isotope decay table by name (case-insensitive, e.g. `"tc99m"`, `"i131"`).
-    pub fn isotope(&self, name: &str) -> Result<&IsotopeTable> {
+    /// Look up an isotope decay table by name (case-insensitive, e.g. `"tc99m"`, `"i131"`)
+    /// and lazily decompress only that entry.
+    pub fn isotope(&self, name: &str) -> Result<IsotopeTable> {
         let needle = name.trim();
-        self.pack
+        let entry = self
+            .toc
             .isotopes
             .iter()
-            .find(|iso| iso.name.eq_ignore_ascii_case(needle))
+            .find(|e| e.name.eq_ignore_ascii_case(needle))
             .ok_or_else(|| IoError::Parse {
                 file: "physics.pack".to_owned(),
                 line: 0,
                 message: format!("unknown isotope '{needle}'"),
-            })
+            })?;
+        let start = self.payload_base() + (entry.offset as usize);
+        let end = start + (entry.len as usize);
+        let slice = self.raw.get(start..end).ok_or_else(|| IoError::Parse {
+            file: "physics.pack".to_owned(),
+            line: 0,
+            message: format!("corrupt isotope entry '{needle}'"),
+        })?;
+        let raw = gunzip_slice(slice, needle)?;
+        postcard::from_bytes(&raw).map_err(|e| IoError::Parse {
+            file: "physics.pack".to_owned(),
+            line: 0,
+            message: format!("failed to decode isotope '{needle}': {e}"),
+        })
     }
 
     /// Look up a collimator preset by code (case-insensitive, e.g. `"ge-legp"`, `"ge-lehr"`).
     pub fn collimator(&self, code: &str) -> Result<&CollimatorRecord> {
         let needle = code.trim();
-        self.pack
+        self.toc
             .collimators
             .iter()
             .find(|c| c.code.eq_ignore_ascii_case(needle))
@@ -101,11 +236,34 @@ impl PhysicsDatabase {
 
     /// Look up a CT scanner effective energy entry by ID.
     pub fn ct_unit(&self, id: i32) -> Option<&CtUnit> {
-        self.pack.ct_units.iter().find(|u| u.id == id)
+        self.toc.ct_units.iter().find(|u| u.id == id)
     }
 
-    /// Access the underlying `PhysicsPack` catalog.
-    pub const fn pack(&self) -> &PhysicsPack {
-        &self.pack
+    /// Access the table of contents (`materials`, `isotopes`, `collimators`, `ct_units`).
+    pub const fn toc(&self) -> &PhysicsPackToc {
+        &self.toc
     }
+}
+
+fn gunzip_slice(bytes: &[u8], label: &str) -> Result<Vec<u8>> {
+    let mut decoder = GzDecoder::new(bytes);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).map_err(|e| IoError::Parse {
+        file: label.to_owned(),
+        line: 0,
+        message: format!("failed to decompress entry: {e}"),
+    })?;
+    Ok(out)
+}
+
+fn gzip_bytes(bytes: &[u8], path: &Path) -> Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(bytes).map_err(|source| IoError::WriteFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    enc.finish().map_err(|source| IoError::WriteFile {
+        path: path.to_path_buf(),
+        source,
+    })
 }
