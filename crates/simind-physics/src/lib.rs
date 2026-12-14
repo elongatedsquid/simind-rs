@@ -6,6 +6,7 @@ pub mod interactions;
 pub mod isotope;
 pub mod phantom;
 pub mod source;
+pub mod special_sources;
 pub mod spect;
 pub mod voxel;
 
@@ -20,5 +21,6 @@ pub use interactions::{
 pub use isotope::IsotopeSampler;
 pub use phantom::AnalyticalPhantom;
 pub use source::AnalyticalSource;
+pub use special_sources::{DynamicTac, JaszczakSource, MyocardSource, TransmissionSource};
 pub use spect::SpectOrbit;
 pub use voxel::{hu_to_density_g_cm3, VoxelPhantom, VoxelSource};

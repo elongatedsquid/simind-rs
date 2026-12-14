@@ -3,9 +3,13 @@
 pub mod backscatter;
 pub mod collimator;
 pub mod crystal;
+pub mod czt;
 pub mod layer;
 pub mod mc_collimator;
+pub mod special_collimators;
 
 pub use collimator::AnalyticalCollimator;
 pub use crystal::{DetectionOutcome, ScintillationDetector};
+pub use czt::{CieGrid, CztDetector};
 pub use mc_collimator::{Collimator, MonteCarloCollimator};
+pub use special_collimators::{FanBeamCollimator, PinholeCollimator, SlitSlatCollimator};

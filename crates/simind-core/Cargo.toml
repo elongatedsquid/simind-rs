@@ -8,8 +8,6 @@ workspace = true
 
 [dependencies]
 glam.workspace = true
-ndarray.workspace = true
 rand.workspace = true
-rand_distr.workspace = true
 rand_xoshiro.workspace = true
 thiserror.workspace = true

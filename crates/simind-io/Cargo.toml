@@ -11,4 +11,3 @@ simind-core.workspace = true
 byteorder.workspace = true
 ndarray.workspace = true
 thiserror.workspace = true
-tracing.workspace = true

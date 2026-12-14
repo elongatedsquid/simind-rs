@@ -14,7 +14,8 @@ use simind_io::output::SimulationSummary;
 use simind_physics::{
     compton_scatter, forced_compton_weight, forced_rayleigh_weight, rayleigh_scatter,
     rotate_direction, sample_cone_direction, sample_isotropic, AnalyticalPhantom, AnalyticalSource,
-    IsotopeSampler, SpectOrbit, VoxelPhantom, VoxelSource,
+    IsotopeSampler, JaszczakSource, MyocardSource, SpectOrbit, TransmissionSource, VoxelPhantom,
+    VoxelSource,
 };
 use simind_scoring::ScattWinScorer;
 use std::f64::consts::TAU;
@@ -66,11 +67,14 @@ impl PhantomModel {
     }
 }
 
-/// Unified source distribution (analytical or 3D voxel activity CDF).
+/// Unified source distribution (analytical, voxel CDF, Jaszczak, myocardium, or transmission).
 #[derive(Debug, Clone)]
 pub enum SourceModel {
     Analytical(AnalyticalSource),
     Voxel(VoxelSource),
+    Jaszczak(JaszczakSource),
+    Myocard(MyocardSource),
+    Transmission(TransmissionSource),
 }
 
 impl SourceModel {
@@ -79,6 +83,9 @@ impl SourceModel {
         match self {
             Self::Analytical(s) => s.sample_position(rng),
             Self::Voxel(v) => v.sample_position(rng),
+            Self::Jaszczak(j) => j.sample_position(rng),
+            Self::Myocard(m) => m.sample_position(rng),
+            Self::Transmission(t) => t.sample_position(rng),
         }
     }
 }

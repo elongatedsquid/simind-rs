@@ -42,6 +42,69 @@ impl IsotopeSampler {
         }
     }
 
+    /// Hardcoded I-123 emission spectrum (`isotope_i123_`).
+    pub fn i123() -> Self {
+        Self::from_pairs(
+            "i123",
+            &[
+                (27.202, 0.247),
+                (27.472, 0.460),
+                (31.0, 0.160),
+                (158.97, 0.833),
+                (528.96, 0.0139),
+            ],
+        )
+    }
+
+    /// Hardcoded I-131 emission spectrum (`isotope_i131_`).
+    pub fn i131() -> Self {
+        Self::from_pairs(
+            "i131",
+            &[
+                (80.185, 0.0262),
+                (284.305, 0.0614),
+                (364.489, 0.817),
+                (636.989, 0.0717),
+                (722.911, 0.0177),
+            ],
+        )
+    }
+
+    /// Hardcoded In-111 emission spectrum (`isotope_in111_`).
+    pub fn in111() -> Self {
+        Self::from_pairs(
+            "in111",
+            &[
+                (23.17, 0.680),
+                (26.1, 0.145),
+                (171.28, 0.906),
+                (245.35, 0.941),
+            ],
+        )
+    }
+
+    fn from_pairs(name: &str, pairs: &[(f64, f64)]) -> Self {
+        let mut cdf = Vec::with_capacity(pairs.len());
+        let mut energies_kev = Vec::with_capacity(pairs.len());
+        let mut sum = 0.0_f64;
+        for &(e, a) in pairs {
+            sum += a;
+            cdf.push(sum);
+            energies_kev.push(e);
+        }
+        if sum > 0.0 {
+            for v in &mut cdf {
+                *v /= sum;
+            }
+        }
+        Self::Table {
+            name: name.to_owned(),
+            cdf,
+            energies_kev,
+            total_photons_per_decay: sum,
+        }
+    }
+
     /// Sample an emitted photon energy in keV.
     #[inline]
     pub fn sample_energy_kev<R: SimRng>(&self, rng: &mut R) -> f64 {

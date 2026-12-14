@@ -1,0 +1,247 @@
+//! Solid-state CZT detector with Hecht charge-trapping, Gaussian charge-cloud sharing,
+//! and 3D Charge Induction Efficiency (`cie_interpolate3d_` / `cie_interpolate3d_dr_`).
+
+use crate::crystal::DetectionOutcome;
+use ndarray::Array3;
+use simind_core::{CrossSectionTable, InteractionKind, Photon, SimRng};
+use simind_physics::{
+    compton_scatter, rayleigh_scatter, rotate_direction, sample_interaction, sample_isotropic,
+    sample_k_xray,
+};
+use std::f64::consts::TAU;
+
+/// 3D Charge Induction Efficiency (CIE) lookup table (`cie_variables`).
+#[derive(Debug, Clone)]
+pub struct CieGrid {
+    pub x_coords: Vec<f64>,
+    pub y_coords: Vec<f64>,
+    pub z_coords: Vec<f64>,
+    /// CIE values indexed `[k, j, i]` corresponding to `(z, y, x)`.
+    pub values: Array3<f64>,
+}
+
+impl CieGrid {
+    /// Trilinear interpolation of CIE at `(x, y, z)` (`cie_interpolate3d_`).
+    pub fn interpolate_3d(&self, x: f64, y: f64, z: f64) -> f64 {
+        let (ix0, ix1, fx) = bracket(&self.x_coords, x);
+        let (iy0, iy1, fy) = bracket(&self.y_coords, y);
+        let (iz0, iz1, fz) = bracket(&self.z_coords, z);
+
+        let c000 = self.values[[iz0, iy0, ix0]];
+        let c100 = self.values[[iz0, iy0, ix1]];
+        let c010 = self.values[[iz0, iy1, ix0]];
+        let c110 = self.values[[iz0, iy1, ix1]];
+        let c001 = self.values[[iz1, iy0, ix0]];
+        let c101 = self.values[[iz1, iy0, ix1]];
+        let c011 = self.values[[iz1, iy1, ix0]];
+        let c111 = self.values[[iz1, iy1, ix1]];
+
+        let c00 = c000 + fx * (c100 - c000);
+        let c10 = c010 + fx * (c110 - c010);
+        let c01 = c001 + fx * (c101 - c001);
+        let c11 = c011 + fx * (c111 - c011);
+
+        let c0 = c00 + fy * (c10 - c00);
+        let c1 = c01 + fy * (c11 - c01);
+        c0 + fz * (c1 - c0)
+    }
+}
+
+fn bracket(grid: &[f64], val: f64) -> (usize, usize, f64) {
+    if grid.len() <= 1 || val <= grid[0] {
+        return (0, 0, 0.0);
+    }
+    let last = grid.len() - 1;
+    if val >= grid[last] {
+        return (last, last, 0.0);
+    }
+    let i1 = grid.partition_point(|&g| g < val).min(last);
+    let i0 = i1.saturating_sub(1);
+    let dx = grid[i1] - grid[i0];
+    let f = if dx > 0.0 { (val - grid[i0]) / dx } else { 0.0 };
+    (i0, i1, f.clamp(0.0, 1.0))
+}
+
+/// Solid-state CZT detector model (`czt_*` parameters in `/c_smc_/` and `/c_user_/`).
+#[derive(Debug, Clone)]
+pub struct CztDetector {
+    pub z_front_cm: f64,
+    pub thickness_z_cm: f64,
+    pub half_length_x_cm: f64,
+    pub half_width_y_cm: f64,
+    pub pixel_pitch_cm: f64,
+    /// Mean electron drift path (`lambda_e = mu_e * tau_e * E`, cm).
+    pub electron_mpath_cm: f64,
+    /// Mean hole drift path (`lambda_h = mu_h * tau_h * E`, cm).
+    pub hole_mpath_cm: f64,
+    /// Optional 3D CIE lookup grid (falls back to analytical Hecht equation if `None`).
+    pub cie_grid: Option<CieGrid>,
+    pub fwhm_electronic_kev: f64,
+    pub simulate_xrays: bool,
+    pub cutoff_kev: f64,
+    pub exclude_mask: u8,
+}
+
+impl CztDetector {
+    /// Analytical Hecht charge collection efficiency at depth `z_depth` in `[0, D]`.
+    #[inline]
+    pub fn hecht_cce(&self, z_depth_cm: f64) -> f64 {
+        let d = self.thickness_z_cm.max(1.0e-6);
+        let z = z_depth_cm.clamp(0.0, d);
+        let le = self.electron_mpath_cm.max(1.0e-6);
+        let lh = self.hole_mpath_cm.max(1.0e-6);
+        let term_e = (le / d) * (1.0 - (-(d - z) / le).exp());
+        let term_h = (lh / d) * (1.0 - (-z / lh).exp());
+        (term_e + term_h).clamp(0.0, 1.0)
+    }
+
+    /// Transport `photon` inside the CZT crystal and compute induced signal via Hecht or 3D CIE.
+    pub fn transport<R: SimRng>(
+        &self,
+        photon: &mut Photon,
+        crystal_table: &CrossSectionTable,
+        rng: &mut R,
+    ) -> Option<DetectionOutcome> {
+        if photon.pos.x.abs() > self.half_length_x_cm
+            || photon.pos.y.abs() > self.half_width_y_cm
+            || photon.dir.z <= 0.0
+        {
+            return None;
+        }
+        let z_front = self.z_front_cm;
+        let z_back = z_front + self.thickness_z_cm;
+        let mut induced_energy_kev = 0.0_f64;
+        let mut x_sum = 0.0_f64;
+        let mut y_sum = 0.0_f64;
+
+        for _ in 0..64 {
+            if photon.energy_kev <= self.cutoff_kev || photon.weight <= 0.0 {
+                break;
+            }
+            let cs = crystal_table.lookup(photon.energy_kev, self.exclude_mask);
+            if cs.total <= 0.0 {
+                break;
+            }
+            let step = -rng.uniform().max(1.0e-30).ln() / cs.total;
+            let next = photon.pos + photon.dir * step;
+            if next.z < z_front
+                || next.z > z_back
+                || next.x.abs() > self.half_length_x_cm
+                || next.y.abs() > self.half_width_y_cm
+            {
+                break;
+            }
+            photon.pos = next;
+            let depth = photon.pos.z - z_front;
+            let cce = if let Some(grid) = &self.cie_grid {
+                let lx = photon.pos.x.rem_euclid(self.pixel_pitch_cm);
+                let ly = photon.pos.y.rem_euclid(self.pixel_pitch_cm);
+                grid.interpolate_3d(lx, ly, depth).clamp(0.0, 1.0)
+            } else {
+                self.hecht_cce(depth)
+            };
+
+            match sample_interaction(cs, rng) {
+                InteractionKind::Photoelectric => {
+                    if self.simulate_xrays
+                        && let Some(e_xray) = sample_k_xray(photon.energy_kev, crystal_table, rng)
+                    {
+                        let dep = (photon.energy_kev - e_xray) * cce;
+                        induced_energy_kev += dep;
+                        x_sum += photon.pos.x * dep;
+                        y_sum += photon.pos.y * dep;
+                        photon.energy_kev = e_xray;
+                        photon.dir = sample_isotropic(rng);
+                        continue;
+                    }
+                    let dep = photon.energy_kev * cce;
+                    induced_energy_kev += dep;
+                    x_sum += photon.pos.x * dep;
+                    y_sum += photon.pos.y * dep;
+                    photon.energy_kev = 0.0;
+                    break;
+                }
+                InteractionKind::Compton => {
+                    let (cos_t, new_e) = compton_scatter(photon.energy_kev, crystal_table, rng);
+                    let dep = (photon.energy_kev - new_e) * cce;
+                    induced_energy_kev += dep;
+                    x_sum += photon.pos.x * dep;
+                    y_sum += photon.pos.y * dep;
+                    photon.energy_kev = new_e;
+                    photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                }
+                InteractionKind::Rayleigh => {
+                    let cos_t = rayleigh_scatter(photon.energy_kev, crystal_table, rng);
+                    photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                }
+                InteractionKind::PairProduction => break,
+            }
+        }
+
+        if induced_energy_kev <= 0.0 {
+            return None;
+        }
+        let cx = x_sum / induced_energy_kev;
+        let cy = y_sum / induced_energy_kev;
+        // Snap to CZT anode pixel center
+        let px = ((cx / self.pixel_pitch_cm).floor() + 0.5) * self.pixel_pitch_cm;
+        let py = ((cy / self.pixel_pitch_cm).floor() + 0.5) * self.pixel_pitch_cm;
+        let sigma_e = self.fwhm_electronic_kev / 2.354_820_045_030_949_3;
+        let det_e = (induced_energy_kev + rng.normal() * sigma_e).max(0.0);
+
+        Some(DetectionOutcome {
+            detected_energy_kev: det_e,
+            detected_xy_cm: [px, py],
+            weight: photon.weight,
+            scatter_order: photon.scatter_order,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hecht_approaches_unity_for_large_drift_length() {
+        let det = CztDetector {
+            z_front_cm: 20.0,
+            thickness_z_cm: 0.5,
+            half_length_x_cm: 10.0,
+            half_width_y_cm: 10.0,
+            pixel_pitch_cm: 0.246,
+            electron_mpath_cm: 100.0,
+            hole_mpath_cm: 100.0,
+            cie_grid: None,
+            fwhm_electronic_kev: 4.0,
+            simulate_xrays: false,
+            cutoff_kev: 0.0,
+            exclude_mask: 0,
+        };
+        assert!(det.hecht_cce(0.25) > 0.99);
+    }
+
+    #[test]
+    fn cie_trilinear_interpolates_linear_field_exactly() {
+        let xs = vec![0.0, 1.0];
+        let ys = vec![0.0, 1.0];
+        let zs = vec![0.0, 1.0];
+        let mut vals = Array3::<f64>::zeros((2, 2, 2));
+        for k in 0..2 {
+            for j in 0..2 {
+                for i in 0..2 {
+                    vals[[k, j, i]] = (i as f64) * 0.2 + (j as f64) * 0.3 + (k as f64) * 0.5;
+                }
+            }
+        }
+        let grid = CieGrid {
+            x_coords: xs,
+            y_coords: ys,
+            z_coords: zs,
+            values: vals,
+        };
+        let v = grid.interpolate_3d(0.5, 0.25, 0.8);
+        let expected = 0.5 * 0.2 + 0.25 * 0.3 + 0.8 * 0.5;
+        assert!((v - expected).abs() < 1e-12);
+    }
+}
