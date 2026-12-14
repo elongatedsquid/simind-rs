@@ -411,10 +411,14 @@ impl GpuEngine {
         }
 
         let angles_off = aux_f32.len() as u32;
-        for &angle_rad in &ctx.orbit.angles_rad {
+        let base_distance_cm = cfg.params.distance_to_detector_cm();
+        for (proj_idx, &angle_rad) in ctx.orbit.angles_rad.iter().enumerate() {
             let (sin_a, cos_a) = angle_rad.sin_cos();
+            let radius_delta = ctx.orbit.radius_delta_cm(proj_idx, base_distance_cm);
             aux_f32.push(sin_a as f32);
             aux_f32.push(cos_a as f32);
+            aux_f32.push(radius_delta as f32);
+            aux_f32.push(0.0);
         }
 
         let ff_off = aux_f32.len() as u32;

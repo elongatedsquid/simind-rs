@@ -145,7 +145,10 @@ fn main() -> Result<()> {
         SourceModel::Analytical(AnalyticalSource::from_config(&cfg))
     };
 
-    let orbit = SpectOrbit::from_config(&cfg);
+    let mut orbit = SpectOrbit::from_config(&cfg);
+    if let Some(radii) = &spec.orbit.radii_cm {
+        orbit = orbit.with_radii_cm(radii.clone());
+    }
     let max_collim_mu = collimator_table
         .as_ref()
         .map_or(50.0, |t| t.lookup(spec.source.energy_kev.abs().max(20.0), 0).total);

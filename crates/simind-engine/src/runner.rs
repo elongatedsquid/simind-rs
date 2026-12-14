@@ -224,7 +224,9 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
     let base_chunk = total_histories_per_proj / (num_chunks as u64);
     let rem = total_histories_per_proj % (num_chunks as u64);
 
+    let base_distance_cm = cfg.params.distance_to_detector_cm();
     for (proj_idx, &angle_rad) in ctx.orbit.angles_rad.iter().enumerate() {
+        let radius_delta_cm = ctx.orbit.radius_delta_cm(proj_idx, base_distance_cm);
         let proj_seed = opts.seed.wrapping_add((proj_idx as u64).wrapping_mul(0x517c_c1b7));
         let master_rng = XoshiroRng::from_seed_u64(proj_seed);
 
@@ -243,6 +245,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
                 simulate_chunk(
                     ctx,
                     angle_rad,
+                    radius_delta_cm,
                     n_hist,
                     initial_weight,
                     max_scatter,
@@ -380,6 +383,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
 fn simulate_chunk<R: SimRng>(
     ctx: &SimulationContext,
     angle_rad: f64,
+    radius_delta_cm: f64,
     n_histories: u64,
     initial_weight: f64,
     max_scatter: u32,
@@ -411,6 +415,7 @@ fn simulate_chunk<R: SimRng>(
         && scattwin.is_none()
         && phantom_excl1 == 0
         && ctx.detector.crystal_exclude_mask == 0
+        && radius_delta_cm == 0.0
     {
         simulate_chunk_analytical(
             ctx,
@@ -466,11 +471,12 @@ fn simulate_chunk<R: SimRng>(
                     phantom_excl1,
                     phantom_excl2,
                 );
-                let pos_cam = if is_zero_angle {
+                let mut pos_cam = if is_zero_angle {
                     origin_phant
                 } else {
                     SpectOrbit::rotate_around_x_trig(origin_phant, sin_a, cos_a)
                 };
+                pos_cam.z -= radius_delta_cm;
                 let mut primary = Photon::new(
                     pos_cam,
                     dir_cam,
@@ -601,11 +607,12 @@ fn simulate_chunk<R: SimRng>(
                             phantom_excl1,
                             phantom_excl2,
                         );
-                        let pos_cam = if is_zero_angle {
+                        let mut pos_cam = if is_zero_angle {
                             analog.pos
                         } else {
                             SpectOrbit::rotate_around_x_trig(analog.pos, sin_a, cos_a)
                         };
+                        pos_cam.z -= radius_delta_cm;
                         let mut forced =
                             Photon::new(pos_cam, dir_cam, forced_e, forced_w * fast_exp(-tau_out));
                         forced.initial_energy_kev = hv0;

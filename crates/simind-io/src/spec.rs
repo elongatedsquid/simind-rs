@@ -193,6 +193,8 @@ pub struct OrbitSection {
     pub num_projections: usize,
     pub start_angle_deg: f64,
     pub rotation_mode: i32,
+    /// Optional per-projection radius of rotation (cm) for non-circular body-contouring SPECT.
+    pub radii_cm: Option<Vec<f64>>,
 }
 
 impl Default for OrbitSection {
@@ -202,6 +204,7 @@ impl Default for OrbitSection {
             num_projections: 1,
             start_angle_deg: 0.0,
             rotation_mode: 0,
+            radii_cm: None,
         }
     }
 }

@@ -8,6 +8,8 @@ use simind_core::SimConfig;
 pub struct SpectOrbit {
     /// Projection angles in radians (`psi`).
     pub angles_rad: Vec<f64>,
+    /// Optional per-projection radius of rotation (cm) for non-circular (body-contouring) orbits.
+    pub radii_cm: Option<Vec<f64>>,
 }
 
 impl SpectOrbit {
@@ -16,6 +18,7 @@ impl SpectOrbit {
         if !cfg.flags.spect_mode() {
             return Self {
                 angles_rad: vec![cfg.params.start_angle_deg().to_radians()],
+                radii_cm: None,
             };
         }
         let n = cfg.params.num_projections().max(1);
@@ -30,7 +33,28 @@ impl SpectOrbit {
         let angles_rad = (0..n)
             .map(|i| (start_deg + (i as f64) * step_deg).to_radians())
             .collect();
-        Self { angles_rad }
+        Self {
+            angles_rad,
+            radii_cm: None,
+        }
+    }
+
+    /// Attach per-projection detector radii (cm) for a non-circular body-contouring orbit.
+    #[must_use]
+    pub fn with_radii_cm(mut self, radii_cm: Vec<f64>) -> Self {
+        if !radii_cm.is_empty() {
+            self.radii_cm = Some(radii_cm);
+        }
+        self
+    }
+
+    /// Radial offset `radius[proj_idx] - base_distance_cm` (cm) for non-circular orbits (`0.0` if circular).
+    #[inline]
+    pub fn radius_delta_cm(&self, proj_idx: usize, base_distance_cm: f64) -> f64 {
+        self.radii_cm
+            .as_ref()
+            .and_then(|r| r.get(proj_idx).copied())
+            .map_or(0.0, |r| r - base_distance_cm)
     }
 
     /// Rotate a 3D vector around the X (axial) axis using precomputed `(sin_a, cos_a)`.

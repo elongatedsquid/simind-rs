@@ -1485,8 +1485,9 @@ fn main(
 
     let gid = gid_vec.x;
     let proj_idx = gid_vec.y;
-    let sin_angle = aux_f32[cfg.angles_off + proj_idx * 2u];
-    let cos_angle = aux_f32[cfg.angles_off + proj_idx * 2u + 1u];
+    let sin_angle = aux_f32[cfg.angles_off + proj_idx * 4u];
+    let cos_angle = aux_f32[cfg.angles_off + proj_idx * 4u + 1u];
+    let radius_delta = aux_f32[cfg.angles_off + proj_idx * 4u + 2u];
     let start_h = gid * cfg.histories_per_thread;
     let n_h = select(0u, min(cfg.histories_per_thread, cfg.total_histories - start_h), start_h < cfg.total_histories);
     var rng = rng_init(cfg.seed_lo, cfg.seed_hi, gid, proj_idx);
@@ -1544,7 +1545,7 @@ fn main(
                 let t = cfg.slope_to_t * sin_t * inv_w;
                 if t < 1.0 {
                     let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
-                    let pos_cam = select(rotate_x(origin, sin_angle, cos_angle), origin, is_zero_angle);
+                    var pos_cam = select(rotate_x(origin, sin_angle, cos_angle), origin, is_zero_angle); pos_cam.z -= radius_delta;
                     let dz = cfg.z_detector - pos_cam.z;
                     let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
                     let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
@@ -1576,7 +1577,7 @@ fn main(
                 }
             } else {
                 let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
-                let pos_cam = select(rotate_x(origin, sin_angle, cos_angle), origin, is_zero_angle);
+                var pos_cam = select(rotate_x(origin, sin_angle, cos_angle), origin, is_zero_angle); pos_cam.z -= radius_delta;
                 let dir_phant = select(rotate_x(dir_cam, -sin_angle, cos_angle), dir_cam, is_zero_angle);
                 var tau = 0.0;
                 if in_phant {
@@ -1685,7 +1686,7 @@ fn main(
                     let t = cfg.slope_to_t * sin_t * inv_w;
                     if t < 1.0 {
                         let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t_c);
-                        let pos_cam = select(rotate_x(a_pos, sin_angle, cos_angle), a_pos, is_zero_angle);
+                        var pos_cam = select(rotate_x(a_pos, sin_angle, cos_angle), a_pos, is_zero_angle); pos_cam.z -= radius_delta;
                         let dz = cfg.z_detector - pos_cam.z;
                         let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
                         let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
@@ -1730,7 +1731,7 @@ fn main(
                     }
                 } else {
                     let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t_c);
-                    let pos_cam = select(rotate_x(a_pos, sin_angle, cos_angle), a_pos, is_zero_angle);
+                    var pos_cam = select(rotate_x(a_pos, sin_angle, cos_angle), a_pos, is_zero_angle); pos_cam.z -= radius_delta;
                     let dir_phant = select(rotate_x(dir_cam, -sin_angle, cos_angle), dir_cam, is_zero_angle);
                     let cos_sc = dot(a_dir, dir_phant);
                     var forced_e = a_e;
