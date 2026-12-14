@@ -113,6 +113,30 @@ impl VoxelPhantom {
         }
     }
 
+    /// Flat row-major density buffer (`[k, j, i]`) for GPU upload.
+    #[inline]
+    pub fn density_flat(&self) -> &[f32] {
+        &self.density_flat
+    }
+
+    /// Grid dimensions `[nk, nj, ni]`.
+    #[inline]
+    pub fn dims(&self) -> [usize; 3] {
+        self.dims
+    }
+
+    /// Coarse `8×8×8` macro-voxel max-density buffer (`[mk, mj, mi]`) for GPU upload.
+    #[inline]
+    pub fn macro_max_density(&self) -> &[f32] {
+        &self.macro_max_density
+    }
+
+    /// Coarse macro-voxel grid dimensions `[mk, mj, mi]`.
+    #[inline]
+    pub fn macro_dims(&self) -> [usize; 3] {
+        self.macro_dims
+    }
+
     /// Density (g/cm^3) at `pos`, or `0.0` outside the volume.
     #[inline]
     pub fn density_at(&self, pos: DVec3) -> f64 {
@@ -508,6 +532,18 @@ impl VoxelSource {
             half_dims_cm,
             shift_cm,
         }
+    }
+
+    /// Normalized cumulative activity weights `[0, 1]` for GPU upload.
+    #[inline]
+    pub fn cdf(&self) -> &[f64] {
+        &self.cdf
+    }
+
+    /// Voxel coordinates `[k, j, i]` matching `cdf()`.
+    #[inline]
+    pub fn coords(&self) -> &[[usize; 3]] {
+        &self.coords
     }
 
     /// Sample an emission position uniformly inside a CDF-selected active voxel.

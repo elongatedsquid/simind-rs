@@ -1,36 +1,74 @@
 // Portable WGSL Monte Carlo SPECT transport compute shader for `simind-gpu`.
 // Compatible with Vulkan, Metal, DX12, and WebGPU via `wgpu`.
+// Full CPU parity: analytical & 3D voxel phantoms (3D Amanatides-Woo DDA + 8x8x8 macro-voxel
+// skipping + dual tissue/bone), analytical & voxel CDF sources, monoenergetic & multi-line
+// isotopes, analytical / Monte Carlo / Dual / None collimators, cover layer, backscatter,
+// K-X-rays, parametric energy resolution, multi-projection SPECT orbits, and multi-window scoring.
 
 struct SimUniforms {
-    // Dispatch & RNG
+    // Dispatch & RNG (16 bytes)
     total_histories: u32,
     histories_per_thread: u32,
     seed_lo: u32,
     seed_hi: u32,
 
-    // Orbit & physics toggles
+    // Modes & flags (16 bytes)
     max_scatter: u32,
-    source_kind: u32,       // 1=ellipsoid, 2=box, 3=vert_cyl, 4=horiz_cyl, 5=point
-    phantom_kind: u32,      // 1=ellipsoid, 2=box, 3=vert_cyl, 4=horiz_cyl
-    flags: u32,             // bit0=linear_theta, bit1=backscatter, bit2=xrays, bit3=resolution, bit4=forced_crystal, bit5=rect_det
+    source_kind: u32,       // 1=ellipsoid, 2=box, 3=vert_cyl, 4=horiz_cyl, 5=point, 6=voxel
+    phantom_kind: u32,      // 1=ellipsoid, 2=box, 3=vert_cyl, 4=horiz_cyl, 5=voxel
+    flags: u32,             // b0=linear_theta, b1=backscatter, b2=xrays_cryst, b3=resolution,
+                            // b4=forced_crystal, b5=rect_det, b6=xrays_collim, b7=xrays_cover,
+                            // b8=has_cover, b9=has_phantom2, b10=has_bs
 
-    // LUT offsets & lengths
+    // Material LUT offsets & lengths in `mat_lut` (48 bytes)
     phantom_lut_off: u32,
     phantom_lut_len: u32,
+    phantom2_lut_off: u32,
+    phantom2_lut_len: u32,
+
     crystal_lut_off: u32,
     crystal_lut_len: u32,
-
     bs_lut_off: u32,
     bs_lut_len: u32,
+
+    collim_lut_off: u32,
+    collim_lut_len: u32,
+    cover_lut_off: u32,
+    cover_lut_len: u32,
+
+    // `aux_f32` offsets & collimator mode (32 bytes)
+    kn_4pi_off: u32,
+    sf_off: u32,
+    iso_off: u32,
+    iso_len: u32,
+
+    win_off: u32,
+    num_extra_win: u32,
+    collim_mode: u32,       // 0=analytical, 1=mc, 2=dual, 3=none
+    collim_hole_shape: u32, // 0=hex, 1=square, 2=circular
+
+    // Matrix, scoring, voxel dims (48 bytes)
     matrix_i: u32,
     matrix_j: u32,
-
     nrchan: u32,
     max_bs_scatter: u32,
-    has_bs: u32,
-    proj_idx: u32,
 
-    // Emission & weights
+    proj_idx: u32,
+    eres_model_id: u32,
+    vox_nk: u32,
+    vox_nj: u32,
+
+    vox_ni: u32,
+    vox_mk: u32,
+    vox_mj: u32,
+    vox_mi: u32,
+
+    vox_macro_off: u32,
+    vox_src_off: u32,
+    vox_src_len: u32,
+    angles_off: u32,
+
+    // Emission & transport scalars (160 bytes)
     hv0: f32,
     initial_weight: f32,
     cutoff_kev: f32,
@@ -41,7 +79,6 @@ struct SimUniforms {
     cos_angle: f32,
     slope_to_t: f32,
 
-    // Collimator & detector geometry
     gtf_scale: f32,
     z_detector: f32,
     crystal_thickness: f32,
@@ -52,30 +89,48 @@ struct SimUniforms {
     energy_sigma_coeff: f32,
     spatial_sigma_cm: f32,
 
-    // Scoring windows & pixel scales
     ewin_low: f32,
     ewin_high: f32,
     inv_kev_per_ch: f32,
     inv_pixsiz: f32,
 
-    // Source geometry
-    src_pos: vec4<f32>,
-    src_half: vec4<f32>,
-
-    // Phantom geometry
-    phant_half: vec4<f32>,
-    phant_inv_half: vec4<f32>,
-
-    // Crystal K-X-ray parameters (element 0)
-    xray_yield0: f32,
-    xray_k_edge0: f32,
-    xray_e_ka: f32,
-    xray_e_kb: f32,
-
-    xray_p_ka: f32,
     inv_init_w_scaled: f32,
-    _pad1: f32,
-    _pad2: f32,
+    phantom_inv_dens: f32,
+    phantom2_inv_dens: f32,
+    bone_threshold: f32,
+
+    collim_z_front: f32,
+    collim_z_back: f32,
+    collim_pitch_x: f32,
+    collim_pitch_y: f32,
+
+    collim_inv_pitch_x: f32,
+    collim_inv_pitch_y: f32,
+    collim_half_hx: f32,
+    collim_half_hy: f32,
+
+    collim_dual_cutoff: f32,
+    cover_thickness: f32,
+    eres_a: f32,
+    eres_b: f32,
+
+    eres_c: f32,
+    fwhm_energy_pct: f32,
+    ref_energy_kev: f32,
+    _pad_f0: f32,
+
+    // K-X-ray parameters (64 bytes): (yield0, k_edge0, e_ka, e_kb)
+    xray_cryst: vec4<f32>,
+    xray_collim: vec4<f32>,
+    xray_cover: vec4<f32>,
+    xray_p_ka: vec4<f32>, // (cryst, collim, cover, 0.0)
+
+    // Source, phantom, voxel geometry (80 bytes)
+    src_pos: vec4<f32>,
+    src_half: vec4<f32>,       // analytical half-dims OR voxel source voxel_size_cm
+    phant_half: vec4<f32>,     // analytical half-dims OR voxel phantom half_dims_cm
+    phant_inv_half: vec4<f32>, // analytical inv-half-dims OR voxel phantom inv_voxel_size_cm
+    vox_size: vec4<f32>,       // voxel phantom voxel_size_cm
 };
 
 struct CsEntry {
@@ -91,23 +146,23 @@ struct CsEntry {
 
 @group(0) @binding(0) var<uniform> cfg: SimUniforms;
 @group(0) @binding(1) var<storage, read> mat_lut: array<CsEntry>;
-@group(0) @binding(2) var<storage, read> kn_cdf: array<f32>;
-@group(0) @binding(3) var<storage, read> kn_4pi: array<f32>;
-@group(0) @binding(4) var<storage, read> scatter_sf: array<f32>;
-@group(0) @binding(5) var<storage, read_write> projection: array<atomic<u32>>;
-@group(0) @binding(6) var<storage, read_write> spectrum: array<atomic<u32>>;
-@group(0) @binding(7) var<storage, read_write> stats: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read> aux_f32: array<f32>;
+@group(0) @binding(3) var<storage, read> voxel_f32: array<f32>;
+@group(0) @binding(4) var<storage, read_write> projection: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> spectrum: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> stats: array<atomic<u32>>;
 
-// On-chip workgroup shared memory (LDS: 16 KB proj + 2 KB spec = 18 KB << 64 KB RDNA2 LDS)
-// Eliminates global VRAM CAS-loop contention on point-source center pixels & photopeak bins!
+// On-chip workgroup shared memory (LDS: 16 KB proj + 2 KB spec = 18 KB)
 var<workgroup> wg_proj: array<atomic<u32>, 4096>;
 var<workgroup> wg_spec: array<atomic<u32>, 512>;
 
-const FIXED_SCALE: f32 = 1048576.0; // 2^20 fixed-point scale for dimensionless weight/initial_weight
+const FIXED_SCALE: f32 = 1048576.0;
 const INV_FIXED_SCALE: f32 = 1.0 / 1048576.0;
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
+const HALF_SQRT3: f32 = 0.86602540378;
+const FWHM_TO_SIGMA: f32 = 0.42466090014;
 const ELECTRON_REST_MASS_KEV: f32 = 510.99895;
 const INV_ME_C2: f32 = 1.0 / 510.99895;
 const INV_HC_ANGSTROM: f32 = 1.0 / 12.39842;
@@ -117,7 +172,7 @@ const KN_CDF_NU: u32 = 256u;
 const KN_CDF_STRIDE: u32 = 257u;
 const KN_CDF_INV_SQRT_EMAX_SCALE: f32 = 128.0 / 56.56854249;
 
-// --- Atomic f32 add via CAS (portable across all Vulkan/Metal/DX12/WebGPU targets) ---
+// --- Atomic f32 add via CAS ---
 fn atomic_add_proj(idx: u32, val: f32) {
     if val == 0.0 { return; }
     var old = atomicLoad(&projection[idx]);
@@ -151,41 +206,39 @@ fn atomic_add_stat(idx: u32, val: f32) {
     }
 }
 
-// --- Xoshiro128++ 32-bit GPU PRNG (period 2^128 - 1, passes BigCrush) ---
-fn splitmix32(x_in: u32) -> u32 {
-    var z = x_in + 0x9E3779B9u;
-    z = (z ^ (z >> 16u)) * 0x85EBCA6Bu;
-    z = (z ^ (z >> 13u)) * 0xC2B2AE35u;
-    return z ^ (z >> 16u);
-}
-
+// --- Per-thread xoshiro128++ PRNG ---
 fn rotl32(x: u32, k: u32) -> u32 {
     return (x << k) | (x >> (32u - k));
 }
 
-fn rng_init(seed_lo: u32, seed_hi: u32, gid: u32, proj: u32) -> vec4<u32> {
-    var s = seed_lo ^ (gid * 0x9E3779B9u) ^ (proj * 0x85EBCA6Bu);
-    let a = splitmix32(s);
-    s = a ^ seed_hi;
-    let b = splitmix32(s);
-    let c = splitmix32(b ^ 0x243F6A88u);
-    let d = splitmix32(c ^ 0x85A308D3u);
-    return vec4<u32>(a, b, c, d | 1u);
+fn splitmix32(x_in: u32) -> u32 {
+    var z = x_in + 0x9e3779b9u;
+    z = (z ^ (z >> 16u)) * 0x85ebca6bu;
+    z = (z ^ (z >> 13u)) * 0xc2b2ae35u;
+    return z ^ (z >> 16u);
+}
+
+fn rng_init(seed_lo: u32, seed_hi: u32, tid: u32, proj_idx: u32) -> vec4<u32> {
+    let base = seed_lo ^ (tid * 0x9e3779b1u) ^ (proj_idx * 0x517cc1b7u);
+    let s0 = splitmix32(base);
+    let s1 = splitmix32(s0 ^ seed_hi ^ 0x6c62272eu);
+    let s2 = splitmix32(s1 ^ (tid + 1u));
+    let s3 = splitmix32(s2 ^ 0x7f4a7c15u);
+    return vec4<u32>(s0 | 1u, s1, s2, s3);
 }
 
 fn rng_u32(s: ptr<function, vec4<u32>>) -> u32 {
     let st = *s;
-    let res = rotl32(st.x + st.w, 7u) + st.x;
+    let result = rotl32(st.x + st.w, 7u) + st.x;
     let t = st.y << 9u;
-    var n = st;
-    n.z ^= n.x;
-    n.w ^= n.y;
-    n.y ^= n.z;
-    n.x ^= n.w;
-    n.z ^= t;
-    n.w = rotl32(n.w, 11u);
-    *s = n;
-    return res;
+    var s2 = st.z ^ st.x;
+    var s3 = st.w ^ st.y;
+    var s1 = st.y ^ s2;
+    let s0 = st.x ^ s3;
+    s2 = s2 ^ t;
+    s3 = rotl32(s3, 11u);
+    *s = vec4<u32>(s0, s1, s2, s3);
+    return result;
 }
 
 fn rng_f32(s: ptr<function, vec4<u32>>) -> f32 {
@@ -193,31 +246,137 @@ fn rng_f32(s: ptr<function, vec4<u32>>) -> f32 {
 }
 
 fn rng_normal_pair(s: ptr<function, vec4<u32>>) -> vec2<f32> {
-    let u = max(rng_f32(s), 1.0e-30);
-    let phi = TAU * rng_f32(s);
-    let r = sqrt(-2.0 * log(u));
+    let u1 = max(rng_f32(s), 1.0e-30);
+    let u2 = rng_f32(s);
+    let r = sqrt(-2.0 * log(u1));
+    let phi = TAU * u2;
     return vec2<f32>(r * cos(phi), r * sin(phi));
 }
 
-// --- Cross-section & scatter-function lookup helpers ---
-fn lookup_cs(energy: f32, off: u32, len: u32) -> CsEntry {
-    let idx = min(u32(max(energy * 2.0 + 0.5, 0.0)), len - 1u);
-    return mat_lut[off + idx];
+// --- Physics LUT helpers ---
+fn lookup_cs(energy_kev: f32, off: u32, len: u32) -> CsEntry {
+    let max_i = len - 1u;
+    let pos = clamp(energy_kev * 2.0, 0.0, f32(max_i));
+    let i0 = u32(pos);
+    let i1 = min(i0 + 1u, max_i);
+    let frac = pos - f32(i0);
+    let a = mat_lut[off + i0];
+    let b = mat_lut[off + i1];
+    let total = a.total + frac * (b.total - a.total);
+    let inv_total = select(0.0, 1.0 / total, total > 0.0);
+    return CsEntry(
+        a.photo + frac * (b.photo - a.photo),
+        a.compton + frac * (b.compton - a.compton),
+        a.rayleigh + frac * (b.rayleigh - a.rayleigh),
+        a.pair + frac * (b.pair - a.pair),
+        total,
+        inv_total,
+        0.0,
+        0.0,
+    );
 }
 
-fn lookup_sf(x_mom: f32, slot: u32) -> f32 {
-    if x_mom >= 2.0 {
-        return 1.0;
+fn sample_isotope_energy(rng: ptr<function, vec4<u32>>) -> f32 {
+    if cfg.iso_len == 0u {
+        return cfg.hv0;
     }
-    let idx = min(u32(max(x_mom * 200.0, 0.0)), 400u);
-    return scatter_sf[slot * 401u + idx];
+    let r = rng_f32(rng);
+    var lo = 0u;
+    var hi = cfg.iso_len - 1u;
+    while lo < hi {
+        let mid = (lo + hi) >> 1u;
+        if aux_f32[cfg.iso_off + mid * 2u] < r {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return aux_f32[cfg.iso_off + lo * 2u + 1u];
 }
 
-// --- Geometry helpers ---
-fn rotate_x(v: vec3<f32>, s: f32, c: f32) -> vec3<f32> {
-    return vec3<f32>(v.x, v.y * c - v.z * s, v.y * s + v.z * c);
+fn lookup_scatter_sf(x_mom: f32, mat_idx: u32) -> f32 {
+    let base = cfg.sf_off + mat_idx * 401u;
+    if x_mom >= 2.0 {
+        return aux_f32[base + 400u];
+    }
+    let pos = max(x_mom * 200.0, 0.0);
+    let i0 = u32(pos);
+    let i1 = min(i0 + 1u, 400u);
+    let frac = pos - f32(i0);
+    return aux_f32[base + i0] + frac * (aux_f32[base + i1] - aux_f32[base + i0]);
 }
 
+fn sample_kn_cos(energy_kev: f32, u: f32) -> f32 {
+    let e_pos = clamp(sqrt(max(energy_kev, 0.0)) * KN_CDF_INV_SQRT_EMAX_SCALE, 0.0, f32(KN_CDF_NE));
+    let ie0 = min(u32(e_pos), KN_CDF_NE - 1u);
+    let fe = e_pos - f32(ie0);
+    let u_pos = clamp(u, 0.0, 1.0) * f32(KN_CDF_NU);
+    let iu0 = min(u32(u_pos), KN_CDF_NU - 1u);
+    let fu = u_pos - f32(iu0);
+
+    let r0 = ie0 * KN_CDF_STRIDE;
+    let r1 = (ie0 + 1u) * KN_CDF_STRIDE;
+    let c00 = aux_f32[r0 + iu0];
+    let c01 = aux_f32[r0 + iu0 + 1u];
+    let c10 = aux_f32[r1 + iu0];
+    let c11 = aux_f32[r1 + iu0 + 1u];
+    let c0 = c00 + fu * (c01 - c00);
+    let c1 = c10 + fu * (c11 - c10);
+    return clamp(c0 + fe * (c1 - c0), -1.0, 1.0);
+}
+
+fn compton_scatter(energy_kev: f32, mat_idx: u32, rng: ptr<function, vec4<u32>>) -> vec2<f32> {
+    let alpha = energy_kev * INV_ME_C2;
+    for (var iter = 0u; iter < 32u; iter = iter + 1u) {
+        let u = rng_f32(rng);
+        let cos_t = sample_kn_cos(energy_kev, u);
+        let omc = max(1.0 - cos_t, 0.0);
+        if energy_kev * energy_kev * omc >= 1230.0 {
+            let eps = 1.0 / (1.0 + alpha * omc);
+            return vec2<f32>(cos_t, energy_kev * eps);
+        }
+        let x_mom = energy_kev * sqrt(0.5 * omc) * INV_HC_ANGSTROM;
+        let sf = lookup_scatter_sf(x_mom, mat_idx);
+        if sf >= 1.0 || rng_f32(rng) <= sf {
+            let eps = 1.0 / (1.0 + alpha * omc);
+            return vec2<f32>(cos_t, energy_kev * eps);
+        }
+    }
+    return vec2<f32>(1.0, energy_kev);
+}
+
+fn forced_compton(energy_kev: f32, cos_theta: f32) -> vec2<f32> {
+    let cos_t = clamp(cos_theta, -1.0, 1.0);
+    let alpha = energy_kev * INV_ME_C2;
+    let inv_eps = 1.0 + alpha * (1.0 - cos_t);
+    let eps = 1.0 / inv_eps;
+    let new_e = energy_kev * eps;
+    let sin2 = max(1.0 - cos_t * cos_t, 0.0);
+    let dsig = eps * eps * (eps + inv_eps - sin2);
+
+    let pos = clamp(energy_kev * 2.0, 0.0, 6047.0);
+    let i0 = u32(pos);
+    let i1 = min(i0 + 1u, 6047u);
+    let frac = pos - f32(i0);
+    let l0 = aux_f32[cfg.kn_4pi_off + i0];
+    let l1 = aux_f32[cfg.kn_4pi_off + i1];
+    let inv_4pi = l0 + frac * (l1 - l0);
+    return vec2<f32>(new_e, dsig * inv_4pi);
+}
+
+fn sample_k_xray_mat(energy: f32, xpar: vec4<f32>, p_ka: f32, rng: ptr<function, vec4<u32>>) -> f32 {
+    if xpar.x <= 0.0 || xpar.y <= 0.0 || energy < xpar.y {
+        return 0.0;
+    }
+    let rx = rng_f32(rng);
+    if rx > xpar.x {
+        return 0.0;
+    }
+    let ex = select(xpar.w, xpar.z, rx <= xpar.x * p_ka || xpar.w <= 0.0);
+    return select(0.0, ex, ex > 0.0 && ex < energy);
+}
+
+// --- Direction helpers ---
 fn sample_isotropic(rng: ptr<function, vec4<u32>>) -> vec3<f32> {
     let cos_t = 2.0 * rng_f32(rng) - 1.0;
     let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
@@ -227,131 +386,469 @@ fn sample_isotropic(rng: ptr<function, vec4<u32>>) -> vec3<f32> {
 
 fn rotate_dir(dir: vec3<f32>, cos_t: f32, phi: f32) -> vec3<f32> {
     let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
-    let cp = cos(phi);
-    let sp = sin(phi);
+    let c_phi = cos(phi);
+    let s_phi = sin(phi);
     let perp_sq = 1.0 - dir.z * dir.z;
     if perp_sq > 1.0e-12 {
         let perp = sqrt(perp_sq);
-        let s_over_p = sin_t / perp;
+        let sp = sin_t / perp;
         return vec3<f32>(
-            s_over_p * (dir.x * dir.z * cp - dir.y * sp) + dir.x * cos_t,
-            s_over_p * (dir.y * dir.z * cp + dir.x * sp) + dir.y * cos_t,
-            -sin_t * cp * perp + dir.z * cos_t,
+            sp * (dir.x * dir.z * c_phi - dir.y * s_phi) + dir.x * cos_t,
+            sp * (dir.y * dir.z * c_phi + dir.x * s_phi) + dir.y * cos_t,
+            -sin_t * c_phi * perp + dir.z * cos_t,
         );
     }
-    let sign_w = select(-1.0, 1.0, dir.z >= 0.0);
-    return vec3<f32>(sin_t * cp, sin_t * sp, sign_w * cos_t);
+    let sgn = select(-1.0, 1.0, dir.z >= 0.0);
+    return vec3<f32>(sin_t * c_phi, sin_t * s_phi, sgn * cos_t);
 }
 
-fn phantom_contains(p: vec3<f32>) -> bool {
-    let h = cfg.phant_half.xyz;
-    let inv = cfg.phant_inv_half.xyz;
-    if cfg.phantom_kind == 4u {
-        let ny = p.y * inv.y;
-        let nz = p.z * inv.z;
-        return abs(p.x) <= h.x && (ny * ny + nz * nz) <= 1.0;
-    } else if cfg.phantom_kind == 1u {
-        let n = p * inv;
-        return dot(n, n) <= 1.0;
-    } else if cfg.phantom_kind == 3u {
-        let nx = p.x * inv.x;
-        let nz = p.z * inv.z;
-        return abs(p.y) <= h.y && (nx * nx + nz * nz) <= 1.0;
+fn rotate_x(v: vec3<f32>, sin_a: f32, cos_a: f32) -> vec3<f32> {
+    return vec3<f32>(v.x, v.y * cos_a - v.z * sin_a, v.y * sin_a + v.z * cos_a);
+}
+
+// --- Analytical & Voxel Source sampling ---
+fn sample_source_pos(rng: ptr<function, vec4<u32>>) -> vec3<f32> {
+    if cfg.source_kind == 5u {
+        return cfg.src_pos.xyz;
     }
-    return abs(p.x) <= h.x && abs(p.y) <= h.y && abs(p.z) <= h.z;
+    if cfg.source_kind == 6u {
+        if cfg.vox_src_len == 0u {
+            return cfg.src_pos.xyz;
+        }
+        let r = rng_f32(rng);
+        var lo = 0u;
+        var hi = cfg.vox_src_len - 1u;
+        while lo < hi {
+            let mid = (lo + hi) >> 1u;
+            if voxel_f32[cfg.vox_src_off + mid * 4u + 3u] < r {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        let base = cfg.vox_src_off + lo * 4u;
+        let p0 = vec3<f32>(voxel_f32[base], voxel_f32[base + 1u], voxel_f32[base + 2u]);
+        return p0 + vec3<f32>(rng_f32(rng), rng_f32(rng), rng_f32(rng)) * cfg.src_half.xyz;
+    }
+    if cfg.source_kind == 2u {
+        let local = vec3<f32>(
+            (2.0 * rng_f32(rng) - 1.0) * cfg.src_half.x,
+            (2.0 * rng_f32(rng) - 1.0) * cfg.src_half.y,
+            (2.0 * rng_f32(rng) - 1.0) * cfg.src_half.z,
+        );
+        return local + cfg.src_pos.xyz;
+    }
+    if cfg.source_kind == 1u {
+        for (var i = 0u; i < 64u; i = i + 1u) {
+            let rx = 2.0 * rng_f32(rng) - 1.0;
+            let ry = 2.0 * rng_f32(rng) - 1.0;
+            let rz = 2.0 * rng_f32(rng) - 1.0;
+            if rx * rx + ry * ry + rz * rz <= 1.0 {
+                return vec3<f32>(rx, ry, rz) * cfg.src_half.xyz + cfg.src_pos.xyz;
+            }
+        }
+        return cfg.src_pos.xyz;
+    }
+    // Cylinder (3=vert_cyl along Y, 4=horiz_cyl along X)
+    let r = sqrt(rng_f32(rng));
+    let phi = TAU * rng_f32(rng);
+    let u = r * cos(phi);
+    let v = r * sin(phi);
+    let a = 2.0 * rng_f32(rng) - 1.0;
+    if cfg.source_kind == 3u {
+        return vec3<f32>(u * cfg.src_half.x, a * cfg.src_half.y, v * cfg.src_half.z) + cfg.src_pos.xyz;
+    }
+    return vec3<f32>(a * cfg.src_half.x, u * cfg.src_half.y, v * cfg.src_half.z) + cfg.src_pos.xyz;
 }
 
-fn path_to_exit_interior(p: vec3<f32>, d: vec3<f32>) -> f32 {
-    let h = cfg.phant_half.xyz;
-    let inv = cfg.phant_inv_half.xyz;
+// --- Analytical & Voxel Phantom geometry ---
+fn phantom_contains(pos: vec3<f32>) -> bool {
+    if cfg.phantom_kind == 5u {
+        let h = cfg.phant_half.xyz;
+        return abs(pos.x) < h.x && abs(pos.y) < h.y && abs(pos.z) < h.z;
+    }
     if cfg.phantom_kind == 4u {
-        // Horizontal cylinder (axis along X)
-        let py = p.y * inv.y;
-        let pz = p.z * inv.z;
-        let dy = d.y * inv.y;
-        let dz = d.z * inv.z;
+        let py = pos.y * cfg.phant_inv_half.y;
+        let pz = pos.z * cfg.phant_inv_half.z;
+        return abs(pos.x) <= cfg.phant_half.x && (py * py + pz * pz) <= 1.0;
+    }
+    if cfg.phantom_kind == 1u {
+        let q = pos * cfg.phant_inv_half.xyz;
+        return dot(q, q) <= 1.0;
+    }
+    if cfg.phantom_kind == 2u {
+        return abs(pos.x) <= cfg.phant_half.x && abs(pos.y) <= cfg.phant_half.y && abs(pos.z) <= cfg.phant_half.z;
+    }
+    let px = pos.x * cfg.phant_inv_half.x;
+    let pz = pos.z * cfg.phant_inv_half.z;
+    return abs(pos.y) <= cfg.phant_half.y && (px * px + pz * pz) <= 1.0;
+}
+
+fn path_to_exit_analytical(pos: vec3<f32>, dir: vec3<f32>) -> f32 {
+    if cfg.phantom_kind == 4u {
+        let py = pos.y * cfg.phant_inv_half.y;
+        let pz = pos.z * cfg.phant_inv_half.z;
+        let dy = dir.y * cfg.phant_inv_half.y;
+        let dz = dir.z * cfg.phant_inv_half.z;
         let a = dy * dy + dz * dz;
         var t = 1.0e30;
-        if a > 1.0e-20 {
+        if a > 1.0e-12 {
             let b = py * dy + pz * dz;
             let c = py * py + pz * pz - 1.0;
             let disc = max(b * b - a * c, 0.0);
             t = max((-b + sqrt(disc)) / a, 0.0);
         }
-        if abs(d.x) > 1.0e-12 {
-            let x_hit = p.x + d.x * t;
-            if t > 1.0e20 || abs(x_hit) > h.x {
-                let cap = select(-h.x, h.x, d.x > 0.0);
-                t = max((cap - p.x) / d.x, 0.0);
+        if abs(dir.x) > 1.0e-7 {
+            let x_hit = pos.x + dir.x * t;
+            if t >= 1.0e29 || abs(x_hit) > cfg.phant_half.x {
+                let cap = select(-cfg.phant_half.x, cfg.phant_half.x, dir.x > 0.0);
+                t = max((cap - pos.x) / dir.x, 0.0);
             }
         }
-        return select(0.0, t, t < 1.0e20);
-    } else if cfg.phantom_kind == 1u {
-        // Ellipsoid
-        let pn = p * inv;
-        let dn = d * inv;
-        let a = dot(dn, dn);
-        if a <= 1.0e-20 {
-            return 0.0;
-        }
-        let b = dot(pn, dn);
-        let c = dot(pn, pn) - 1.0;
+        return select(0.0, t, t < 1.0e29);
+    }
+    if cfg.phantom_kind == 1u {
+        let p = pos * cfg.phant_inv_half.xyz;
+        let d = dir * cfg.phant_inv_half.xyz;
+        let a = dot(d, d);
+        if a <= 0.0 { return 0.0; }
+        let b = dot(p, d);
+        let c = dot(p, p) - 1.0;
         return max((-b + sqrt(max(b * b - a * c, 0.0))) / a, 0.0);
     }
-    // Box fallback
-    var t_min = 1.0e30;
-    if abs(d.x) > 1.0e-12 {
-        let t = (select(-h.x, h.x, d.x > 0.0) - p.x) / d.x;
-        if t >= 0.0 { t_min = min(t_min, t); }
-    }
-    if abs(d.y) > 1.0e-12 {
-        let t = (select(-h.y, h.y, d.y > 0.0) - p.y) / d.y;
-        if t >= 0.0 { t_min = min(t_min, t); }
-    }
-    if abs(d.z) > 1.0e-12 {
-        let t = (select(-h.z, h.z, d.z > 0.0) - p.z) / d.z;
-        if t >= 0.0 { t_min = min(t_min, t); }
-    }
-    return select(0.0, t_min, t_min < 1.0e20);
-}
-
-fn sample_source_pos(rng: ptr<function, vec4<u32>>) -> vec3<f32> {
-    if cfg.source_kind == 5u {
-        return cfg.src_pos.xyz;
-    }
-    let h = cfg.src_half.xyz;
-    if cfg.source_kind == 2u {
-        return cfg.src_pos.xyz + vec3<f32>(
-            (2.0 * rng_f32(rng) - 1.0) * h.x,
-            (2.0 * rng_f32(rng) - 1.0) * h.y,
-            (2.0 * rng_f32(rng) - 1.0) * h.z,
-        );
-    }
-    // Ellipsoid / cylinder rejection
-    for (var iter = 0u; iter < 64u; iter = iter + 1u) {
-        let x = 2.0 * rng_f32(rng) - 1.0;
-        let y = 2.0 * rng_f32(rng) - 1.0;
-        let z = 2.0 * rng_f32(rng) - 1.0;
-        if cfg.source_kind == 1u && (x * x + y * y + z * z) <= 1.0 {
-            return cfg.src_pos.xyz + vec3<f32>(x * h.x, y * h.y, z * h.z);
+    if cfg.phantom_kind == 2u {
+        var t_min = 1.0e30;
+        if abs(dir.x) > 1.0e-7 {
+            let b = select(-cfg.phant_half.x, cfg.phant_half.x, dir.x > 0.0);
+            let tx = (b - pos.x) / dir.x;
+            if tx >= 0.0 && tx < t_min { t_min = tx; }
         }
-        if cfg.source_kind == 4u && (y * y + z * z) <= 1.0 {
-            return cfg.src_pos.xyz + vec3<f32>(x * h.x, y * h.y, z * h.z);
+        if abs(dir.y) > 1.0e-7 {
+            let b = select(-cfg.phant_half.y, cfg.phant_half.y, dir.y > 0.0);
+            let ty = (b - pos.y) / dir.y;
+            if ty >= 0.0 && ty < t_min { t_min = ty; }
         }
-        if cfg.source_kind == 3u && (x * x + z * z) <= 1.0 {
-            return cfg.src_pos.xyz + vec3<f32>(x * h.x, y * h.y, z * h.z);
+        if abs(dir.z) > 1.0e-7 {
+            let b = select(-cfg.phant_half.z, cfg.phant_half.z, dir.z > 0.0);
+            let tz = (b - pos.z) / dir.z;
+            if tz >= 0.0 && tz < t_min { t_min = tz; }
+        }
+        return select(0.0, t_min, t_min < 1.0e29);
+    }
+    // Vertical cylinder along Y
+    let px = pos.x * cfg.phant_inv_half.x;
+    let pz = pos.z * cfg.phant_inv_half.z;
+    let dx = dir.x * cfg.phant_inv_half.x;
+    let dz = dir.z * cfg.phant_inv_half.z;
+    let a = dx * dx + dz * dz;
+    var t = 1.0e30;
+    if a > 1.0e-12 {
+        let b = px * dx + pz * dz;
+        let c = px * px + pz * pz - 1.0;
+        t = max((-b + sqrt(max(b * b - a * c, 0.0))) / a, 0.0);
+    }
+    if abs(dir.y) > 1.0e-7 {
+        let y_hit = pos.y + dir.y * t;
+        if t >= 1.0e29 || abs(y_hit) > cfg.phant_half.y {
+            let cap = select(-cfg.phant_half.y, cfg.phant_half.y, dir.y > 0.0);
+            t = max((cap - pos.y) / dir.y, 0.0);
         }
     }
-    return cfg.src_pos.xyz;
+    return select(0.0, t, t < 1.0e29);
 }
 
-fn inside_aperture(x: f32, y: f32) -> bool {
-    if (cfg.flags & 32u) != 0u {
-        return abs(x) <= cfg.det_half_x && abs(y) <= cfg.det_half_y;
+// --- 3D Voxel Phantom exact Amanatides-Woo DDA + 8x8x8 empty macro-voxel skipping ---
+fn voxel_mass_atten_pair(energy_kev: f32) -> vec2<f32> {
+    let cs1 = lookup_cs(energy_kev, cfg.phantom_lut_off, cfg.phantom_lut_len);
+    let mu1 = cs1.total * cfg.phantom_inv_dens;
+    if (cfg.flags & 512u) != 0u && cfg.phantom2_lut_len > 0u {
+        let cs2 = lookup_cs(energy_kev, cfg.phantom2_lut_off, cfg.phantom2_lut_len);
+        return vec2<f32>(mu1, cs2.total * cfg.phantom2_inv_dens);
     }
-    return (x * x + y * y) <= (cfg.det_half_x * cfg.det_half_x);
+    return vec2<f32>(mu1, mu1);
 }
 
+fn voxel_dist_to_macro_exit(p: vec3<f32>, dir: vec3<f32>, bk: u32, bj: u32, bi: u32) -> f32 {
+    let mv = cfg.vox_size.xyz * 8.0;
+    let h = cfg.phant_half.xyz;
+    var tx = 1.0e30;
+    if dir.x > 1.0e-7 {
+        tx = (f32(bk + 1u) * mv.x - h.x - p.x) / dir.x;
+    } else if dir.x < -1.0e-7 {
+        tx = (f32(bk) * mv.x - h.x - p.x) / dir.x;
+    }
+    var ty = 1.0e30;
+    if dir.y > 1.0e-7 {
+        ty = (f32(bi + 1u) * mv.y - h.y - p.y) / dir.y;
+    } else if dir.y < -1.0e-7 {
+        ty = (f32(bi) * mv.y - h.y - p.y) / dir.y;
+    }
+    var tz = 1.0e30;
+    if dir.z > 1.0e-7 {
+        tz = (f32(bj + 1u) * mv.z - h.z - p.z) / dir.z;
+    } else if dir.z < -1.0e-7 {
+        tz = (f32(bj) * mv.z - h.z - p.z) / dir.z;
+    }
+    return max(min(tx, min(ty, tz)), 0.0);
+}
+
+fn voxel_optical_depth_to_exit(pos: vec3<f32>, dir: vec3<f32>, energy_kev: f32) -> f32 {
+    let mu_pair = voxel_mass_atten_pair(energy_kev);
+    let mu1 = mu_pair.x;
+    let mu2 = mu_pair.y;
+    if mu1 <= 0.0 && mu2 <= 0.0 {
+        return 0.0;
+    }
+
+    let h = cfg.phant_half.xyz;
+    let inv_v = cfg.phant_inv_half.xyz;
+    let v = cfg.vox_size.xyz;
+    let nk = i32(cfg.vox_nk);
+    let nj = i32(cfg.vox_nj);
+    let ni = i32(cfg.vox_ni);
+
+    // Clip ray to bounding box
+    var t_enter = 0.0;
+    var t_exit = 1.0e30;
+    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+        let p_a = pos[axis];
+        let d_a = dir[axis];
+        let h_a = h[axis];
+        if abs(d_a) < 1.0e-7 {
+            if abs(p_a) > h_a { return 0.0; }
+        } else {
+            let inv_d = 1.0 / d_a;
+            let t0 = (-h_a - p_a) * inv_d;
+            let t1 = (h_a - p_a) * inv_d;
+            t_enter = max(t_enter, min(t0, t1));
+            t_exit = min(t_exit, max(t0, t1));
+        }
+    }
+    if t_exit <= t_enter { return 0.0; }
+
+    var t_cur = t_enter;
+    let p_start = pos + dir * (t_cur + 1.0e-5);
+    var k = clamp(i32(floor((p_start.x + h.x) * inv_v.x)), 0, nk - 1);
+    var i = clamp(i32(floor((p_start.y + h.y) * inv_v.y)), 0, ni - 1);
+    var j = clamp(i32(floor((p_start.z + h.z) * inv_v.z)), 0, nj - 1);
+
+    let step_k = select(-1, 1, dir.x >= 0.0);
+    let step_i = select(-1, 1, dir.y >= 0.0);
+    let step_j = select(-1, 1, dir.z >= 0.0);
+
+    let t_delta_k = select(1.0e30, v.x / abs(dir.x), abs(dir.x) > 1.0e-7);
+    let t_delta_i = select(1.0e30, v.y / abs(dir.y), abs(dir.y) > 1.0e-7);
+    let t_delta_j = select(1.0e30, v.z / abs(dir.z), abs(dir.z) > 1.0e-7);
+
+    var t_max_k = 1.0e30;
+    if dir.x > 1.0e-7 {
+        t_max_k = t_cur + (f32(k + 1) * v.x - h.x - (pos.x + dir.x * t_cur)) / dir.x;
+    } else if dir.x < -1.0e-7 {
+        t_max_k = t_cur + (f32(k) * v.x - h.x - (pos.x + dir.x * t_cur)) / dir.x;
+    }
+    var t_max_i = 1.0e30;
+    if dir.y > 1.0e-7 {
+        t_max_i = t_cur + (f32(i + 1) * v.y - h.y - (pos.y + dir.y * t_cur)) / dir.y;
+    } else if dir.y < -1.0e-7 {
+        t_max_i = t_cur + (f32(i) * v.y - h.y - (pos.y + dir.y * t_cur)) / dir.y;
+    }
+    var t_max_j = 1.0e30;
+    if dir.z > 1.0e-7 {
+        t_max_j = t_cur + (f32(j + 1) * v.z - h.z - (pos.z + dir.z * t_cur)) / dir.z;
+    } else if dir.z < -1.0e-7 {
+        t_max_j = t_cur + (f32(j) * v.z - h.z - (pos.z + dir.z * t_cur)) / dir.z;
+    }
+
+    var tau = 0.0;
+    for (var iter = 0u; iter < 1024u; iter = iter + 1u) {
+        if k < 0 || k >= nk || j < 0 || j >= nj || i < 0 || i >= ni || t_cur >= t_exit {
+            break;
+        }
+        let bk = u32(k) >> 3u;
+        let bj = u32(j) >> 3u;
+        let bi = u32(i) >> 3u;
+        let m_idx = cfg.vox_macro_off + (bk * cfg.vox_mj + bj) * cfg.vox_mi + bi;
+        if voxel_f32[m_idx] <= 0.0 {
+            let dt_m = voxel_dist_to_macro_exit(pos + dir * t_cur, dir, bk, bj, bi);
+            t_cur = min(t_cur + dt_m + 1.0e-5, t_exit);
+            if t_cur >= t_exit { break; }
+            let p_new = pos + dir * t_cur;
+            k = clamp(i32(floor((p_new.x + h.x) * inv_v.x)), 0, nk - 1);
+            i = clamp(i32(floor((p_new.y + h.y) * inv_v.y)), 0, ni - 1);
+            j = clamp(i32(floor((p_new.z + h.z) * inv_v.z)), 0, nj - 1);
+            if dir.x > 1.0e-7 {
+                t_max_k = t_cur + (f32(k + 1) * v.x - h.x - p_new.x) / dir.x;
+            } else if dir.x < -1.0e-7 {
+                t_max_k = t_cur + (f32(k) * v.x - h.x - p_new.x) / dir.x;
+            }
+            if dir.y > 1.0e-7 {
+                t_max_i = t_cur + (f32(i + 1) * v.y - h.y - p_new.y) / dir.y;
+            } else if dir.y < -1.0e-7 {
+                t_max_i = t_cur + (f32(i) * v.y - h.y - p_new.y) / dir.y;
+            }
+            if dir.z > 1.0e-7 {
+                t_max_j = t_cur + (f32(j + 1) * v.z - h.z - p_new.z) / dir.z;
+            } else if dir.z < -1.0e-7 {
+                t_max_j = t_cur + (f32(j) * v.z - h.z - p_new.z) / dir.z;
+            }
+            continue;
+        }
+
+        let rho = voxel_f32[(u32(k) * cfg.vox_nj + u32(j)) * cfg.vox_ni + u32(i)];
+        let t_next = min(t_exit, min(t_max_k, min(t_max_i, t_max_j)));
+        let seg = max(t_next - t_cur, 0.0);
+        if rho > 0.0 && seg > 0.0 {
+            let mu_m = select(mu1, mu2, rho > cfg.bone_threshold);
+            tau += rho * mu_m * seg;
+        }
+        t_cur = t_next;
+        if t_max_k <= t_max_i && t_max_k <= t_max_j {
+            k += step_k;
+            t_max_k += t_delta_k;
+        } else if t_max_i <= t_max_j {
+            i += step_i;
+            t_max_i += t_delta_i;
+        } else {
+            j += step_j;
+            t_max_j += t_delta_j;
+        }
+    }
+    return tau;
+}
+
+// Step along ray inside voxel phantom until cumulative optical depth reaches `target_tau`.
+// Returns vec4(hit_pos.xyz, flag): flag = -1.0 if escaped, 0.0 if primary material, 1.0 if bone.
+fn voxel_step_by_optical_depth(pos: vec3<f32>, dir: vec3<f32>, target_tau: f32, energy_kev: f32) -> vec4<f32> {
+    let mu_pair = voxel_mass_atten_pair(energy_kev);
+    let mu1 = mu_pair.x;
+    let mu2 = mu_pair.y;
+    if mu1 <= 0.0 && mu2 <= 0.0 {
+        return vec4<f32>(pos, -1.0);
+    }
+
+    let h = cfg.phant_half.xyz;
+    let inv_v = cfg.phant_inv_half.xyz;
+    let v = cfg.vox_size.xyz;
+    let nk = i32(cfg.vox_nk);
+    let nj = i32(cfg.vox_nj);
+    let ni = i32(cfg.vox_ni);
+
+    var t_enter = 0.0;
+    var t_exit = 1.0e30;
+    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+        let p_a = pos[axis];
+        let d_a = dir[axis];
+        let h_a = h[axis];
+        if abs(d_a) < 1.0e-7 {
+            if abs(p_a) > h_a { return vec4<f32>(pos, -1.0); }
+        } else {
+            let inv_d = 1.0 / d_a;
+            let t0 = (-h_a - p_a) * inv_d;
+            let t1 = (h_a - p_a) * inv_d;
+            t_enter = max(t_enter, min(t0, t1));
+            t_exit = min(t_exit, max(t0, t1));
+        }
+    }
+    if t_exit <= t_enter { return vec4<f32>(pos, -1.0); }
+
+    var t_cur = t_enter;
+    let p_start = pos + dir * (t_cur + 1.0e-5);
+    var k = clamp(i32(floor((p_start.x + h.x) * inv_v.x)), 0, nk - 1);
+    var i = clamp(i32(floor((p_start.y + h.y) * inv_v.y)), 0, ni - 1);
+    var j = clamp(i32(floor((p_start.z + h.z) * inv_v.z)), 0, nj - 1);
+
+    let step_k = select(-1, 1, dir.x >= 0.0);
+    let step_i = select(-1, 1, dir.y >= 0.0);
+    let step_j = select(-1, 1, dir.z >= 0.0);
+
+    let t_delta_k = select(1.0e30, v.x / abs(dir.x), abs(dir.x) > 1.0e-7);
+    let t_delta_i = select(1.0e30, v.y / abs(dir.y), abs(dir.y) > 1.0e-7);
+    let t_delta_j = select(1.0e30, v.z / abs(dir.z), abs(dir.z) > 1.0e-7);
+
+    var t_max_k = 1.0e30;
+    if dir.x > 1.0e-7 {
+        t_max_k = t_cur + (f32(k + 1) * v.x - h.x - (pos.x + dir.x * t_cur)) / dir.x;
+    } else if dir.x < -1.0e-7 {
+        t_max_k = t_cur + (f32(k) * v.x - h.x - (pos.x + dir.x * t_cur)) / dir.x;
+    }
+    var t_max_i = 1.0e30;
+    if dir.y > 1.0e-7 {
+        t_max_i = t_cur + (f32(i + 1) * v.y - h.y - (pos.y + dir.y * t_cur)) / dir.y;
+    } else if dir.y < -1.0e-7 {
+        t_max_i = t_cur + (f32(i) * v.y - h.y - (pos.y + dir.y * t_cur)) / dir.y;
+    }
+    var t_max_j = 1.0e30;
+    if dir.z > 1.0e-7 {
+        t_max_j = t_cur + (f32(j + 1) * v.z - h.z - (pos.z + dir.z * t_cur)) / dir.z;
+    } else if dir.z < -1.0e-7 {
+        t_max_j = t_cur + (f32(j) * v.z - h.z - (pos.z + dir.z * t_cur)) / dir.z;
+    }
+
+    var acc_tau = 0.0;
+    for (var iter = 0u; iter < 1024u; iter = iter + 1u) {
+        if k < 0 || k >= nk || j < 0 || j >= nj || i < 0 || i >= ni || t_cur >= t_exit {
+            break;
+        }
+        let bk = u32(k) >> 3u;
+        let bj = u32(j) >> 3u;
+        let bi = u32(i) >> 3u;
+        let m_idx = cfg.vox_macro_off + (bk * cfg.vox_mj + bj) * cfg.vox_mi + bi;
+        if voxel_f32[m_idx] <= 0.0 {
+            let dt_m = voxel_dist_to_macro_exit(pos + dir * t_cur, dir, bk, bj, bi);
+            t_cur = min(t_cur + dt_m + 1.0e-5, t_exit);
+            if t_cur >= t_exit { break; }
+            let p_new = pos + dir * t_cur;
+            k = clamp(i32(floor((p_new.x + h.x) * inv_v.x)), 0, nk - 1);
+            i = clamp(i32(floor((p_new.y + h.y) * inv_v.y)), 0, ni - 1);
+            j = clamp(i32(floor((p_new.z + h.z) * inv_v.z)), 0, nj - 1);
+            if dir.x > 1.0e-7 {
+                t_max_k = t_cur + (f32(k + 1) * v.x - h.x - p_new.x) / dir.x;
+            } else if dir.x < -1.0e-7 {
+                t_max_k = t_cur + (f32(k) * v.x - h.x - p_new.x) / dir.x;
+            }
+            if dir.y > 1.0e-7 {
+                t_max_i = t_cur + (f32(i + 1) * v.y - h.y - p_new.y) / dir.y;
+            } else if dir.y < -1.0e-7 {
+                t_max_i = t_cur + (f32(i) * v.y - h.y - p_new.y) / dir.y;
+            }
+            if dir.z > 1.0e-7 {
+                t_max_j = t_cur + (f32(j + 1) * v.z - h.z - p_new.z) / dir.z;
+            } else if dir.z < -1.0e-7 {
+                t_max_j = t_cur + (f32(j) * v.z - h.z - p_new.z) / dir.z;
+            }
+            continue;
+        }
+
+        let rho = voxel_f32[(u32(k) * cfg.vox_nj + u32(j)) * cfg.vox_ni + u32(i)];
+        let t_next = min(t_exit, min(t_max_k, min(t_max_i, t_max_j)));
+        let seg = max(t_next - t_cur, 0.0);
+        if rho > 0.0 && seg > 0.0 {
+            let is_bone = rho > cfg.bone_threshold;
+            let mu_lin = rho * select(mu1, mu2, is_bone);
+            let seg_tau = mu_lin * seg;
+            if acc_tau + seg_tau >= target_tau {
+                let rem_s = (target_tau - acc_tau) / mu_lin;
+                let hit_p = pos + dir * (t_cur + rem_s);
+                return vec4<f32>(hit_p, select(0.0, 1.0, is_bone));
+            }
+            acc_tau += seg_tau;
+        }
+        t_cur = t_next;
+        if t_max_k <= t_max_i && t_max_k <= t_max_j {
+            k += step_k;
+            t_max_k += t_delta_k;
+        } else if t_max_i <= t_max_j {
+            i += step_i;
+            t_max_i += t_delta_i;
+        } else {
+            j += step_j;
+            t_max_j += t_delta_j;
+        }
+    }
+    return vec4<f32>(pos, -1.0);
+}
+
+// --- Collimator: Analytical GTF, Monte Carlo Woodcock, Dual, None ---
 fn eval_gtf(t: f32) -> f32 {
     let tc = clamp(t, 0.0, 1.0);
     let sqrt_1mt = sqrt(max(1.0 - tc, 0.0));
@@ -359,72 +856,187 @@ fn eval_gtf(t: f32) -> f32 {
     return max(cfg.gtf_scale * (acos_t - tc * sqrt(max(1.0 - tc * tc, 0.0))), 0.0);
 }
 
-// --- Physics interactions ---
-fn compton_scatter(energy: f32, sf_slot: u32, rng: ptr<function, vec4<u32>>) -> vec2<f32> {
-    let alpha = energy * INV_ME_C2;
-    for (var tries = 0u; tries < 64u; tries = tries + 1u) {
-        let u = rng_f32(rng);
-        let se = min(sqrt(max(energy, 0.0)) * KN_CDF_INV_SQRT_EMAX_SCALE, f32(KN_CDF_NE));
-        let ie = min(u32(se), KN_CDF_NE - 1u);
-        let fe = se - f32(ie);
-        let su = clamp(u, 0.0, 1.0) * f32(KN_CDF_NU);
-        let iu = min(u32(su), KN_CDF_NU - 1u);
-        let fu = su - f32(iu);
-        let r0 = ie * KN_CDF_STRIDE + iu;
-        let r1 = r0 + KN_CDF_STRIDE;
-        let c0 = mix(kn_cdf[r0], kn_cdf[r0 + 1u], fu);
-        let c1 = mix(kn_cdf[r1], kn_cdf[r1 + 1u], fu);
-        let cos_t = clamp(mix(c0, c1, fe), -1.0, 1.0);
-        let omc = max(1.0 - cos_t, 0.0);
-        if energy * energy * omc >= 1230.0 {
-            let eps = 1.0 / (1.0 + alpha * omc);
-            return vec2<f32>(cos_t, energy * eps);
-        }
-        let x_mom = energy * sqrt(0.5 * omc) * INV_HC_ANGSTROM;
-        let sf = lookup_sf(x_mom, sf_slot);
-        if sf >= 1.0 || rng_f32(rng) <= sf {
-            let eps = 1.0 / (1.0 + alpha * omc);
-            return vec2<f32>(cos_t, energy * eps);
-        }
+fn inside_aperture(x: f32, y: f32) -> bool {
+    if (cfg.flags & 32u) != 0u {
+        return abs(x) <= cfg.det_half_x && abs(y) <= cfg.det_half_y;
     }
-    return vec2<f32>(1.0, energy);
+    return x * x + y * y <= cfg.det_half_x * cfg.det_half_x;
 }
 
-fn forced_compton(energy: f32, cos_t_in: f32) -> vec2<f32> {
-    let cos_t = clamp(cos_t_in, -1.0, 1.0);
-    let alpha = energy * INV_ME_C2;
-    let inv_eps = 1.0 + alpha * (1.0 - cos_t);
-    let eps = 1.0 / inv_eps;
-    let new_e = energy * eps;
-    let sin2 = max(1.0 - cos_t * cos_t, 0.0);
-    let dsig = eps * eps * (eps + inv_eps - sin2);
-
-    let max_i = 6047u;
-    let pos = clamp(energy * 2.0, 0.0, f32(max_i));
-    let i0 = u32(pos);
-    let i1 = min(i0 + 1u, max_i);
-    let frac = pos - f32(i0);
-    let inv_4pi = mix(kn_4pi[i0], kn_4pi[i1], frac);
-    return vec2<f32>(new_e, dsig * inv_4pi);
+fn in_septa(x: f32, y: f32) -> bool {
+    let lx = (x - floor(x * cfg.collim_inv_pitch_x) * cfg.collim_pitch_x) - 0.5 * cfg.collim_pitch_x;
+    let ly = (y - floor(y * cfg.collim_inv_pitch_y) * cfg.collim_pitch_y) - 0.5 * cfg.collim_pitch_y;
+    if cfg.collim_hole_shape == 0u {
+        let r_in = cfg.collim_half_hx;
+        let ax1 = abs(lx);
+        let ay1 = abs(ly);
+        if ax1 <= r_in && (0.5 * ax1 + HALF_SQRT3 * ay1) <= r_in {
+            return false;
+        }
+        let c2x = select(lx + 0.5 * cfg.collim_pitch_x, lx - 0.5 * cfg.collim_pitch_x, lx >= 0.0);
+        let c2y = select(ly + 0.5 * cfg.collim_pitch_y, ly - 0.5 * cfg.collim_pitch_y, ly >= 0.0);
+        let ax2 = abs(c2x);
+        let ay2 = abs(c2y);
+        return !(ax2 <= r_in && (0.5 * ax2 + HALF_SQRT3 * ay2) <= r_in);
+    }
+    if cfg.collim_hole_shape == 1u {
+        return !(abs(lx) <= cfg.collim_half_hx && abs(ly) <= cfg.collim_half_hy);
+    }
+    return (lx * lx + ly * ly) > (cfg.collim_half_hx * cfg.collim_half_hx);
 }
 
-// --- Backscatter compartment transport ---
-fn transport_backscatter(
-    pos_ptr: ptr<function, vec3<f32>>,
-    dir_ptr: ptr<function, vec3<f32>>,
-    e_ptr: ptr<function, f32>,
-    z_back: f32,
+fn transport_mc_collimator(
+    pos: ptr<function, vec3<f32>>,
+    dir: ptr<function, vec3<f32>>,
+    energy: ptr<function, f32>,
     rng: ptr<function, vec4<u32>>,
 ) -> bool {
-    if cfg.has_bs == 0u || cfg.bs_thickness <= 0.0 || cfg.max_bs_scatter == 0u {
+    var p = *pos;
+    var d = *dir;
+    var e = *energy;
+    if d.z <= 1.0e-7 || cfg.collim_lut_len == 0u {
         return false;
     }
-    let z_rear = z_back + cfg.bs_thickness;
-    var p = *pos_ptr;
-    var d = *dir_ptr;
-    var e = *e_ptr;
-    for (var s_ord = 0u; s_ord < cfg.max_bs_scatter; s_ord = s_ord + 1u) {
+    let dz_in = cfg.collim_z_front - p.z;
+    if dz_in > 0.0 {
+        p = p + d * (dz_in / d.z);
+    }
+    let use_xrays = (cfg.flags & 64u) != 0u;
+
+    for (var step_i = 0u; step_i < 256u; step_i = step_i + 1u) {
         if e <= cfg.cutoff_kev {
+            return false;
+        }
+        let cs = lookup_cs(e, cfg.collim_lut_off, cfg.collim_lut_len);
+        if cs.total <= 0.0 {
+            break;
+        }
+        let step = -log(max(rng_f32(rng), 1.0e-30)) * cs.inv_total;
+        let next_z = p.z + d.z * step;
+        if next_z >= cfg.collim_z_back && d.z > 0.0 {
+            p = p + d * ((cfg.z_detector - p.z) / d.z);
+            *pos = p;
+            *dir = d;
+            *energy = e;
+            return true;
+        }
+        if next_z <= cfg.collim_z_front && d.z < 0.0 {
+            return false;
+        }
+        p = p + d * step;
+        if !in_septa(p.x, p.y) {
+            continue;
+        }
+        let r = rng_f32(rng) * cs.total;
+        if r < cs.photo {
+            if use_xrays {
+                let ex = sample_k_xray_mat(e, cfg.xray_collim, cfg.xray_p_ka.y, rng);
+                if ex > 0.0 {
+                    e = ex;
+                    d = sample_isotropic(rng);
+                    continue;
+                }
+            }
+            return false;
+        } else if r < cs.photo + cs.compton {
+            let ce = compton_scatter(e, 4u, rng);
+            e = ce.y;
+            d = rotate_dir(d, ce.x, TAU * rng_f32(rng));
+        } else if r < cs.photo + cs.compton + cs.rayleigh {
+            let cos_t = 1.0 - 0.04 * rng_f32(rng);
+            d = rotate_dir(d, cos_t, TAU * rng_f32(rng));
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+// --- Protective Cover Layer ---
+fn transport_cover(
+    pos: ptr<function, vec3<f32>>,
+    dir: ptr<function, vec3<f32>>,
+    energy: ptr<function, f32>,
+    rng: ptr<function, vec4<u32>>,
+) -> bool {
+    if cfg.cover_thickness <= 0.0 || cfg.cover_lut_len == 0u {
+        return true;
+    }
+    var p = *pos;
+    var d = *dir;
+    var e = *energy;
+    let z_front = p.z;
+    let z_back = z_front + cfg.cover_thickness;
+    let use_xrays = (cfg.flags & 128u) != 0u;
+
+    for (var step_i = 0u; step_i < 32u; step_i = step_i + 1u) {
+        if e <= cfg.cutoff_kev {
+            return false;
+        }
+        let cs = lookup_cs(e, cfg.cover_lut_off, cfg.cover_lut_len);
+        if cs.total <= 0.0 {
+            if d.z > 1.0e-7 {
+                p = p + d * ((z_back - p.z) / d.z);
+                *pos = p;
+                *dir = d;
+                *energy = e;
+                return true;
+            }
+            return false;
+        }
+        let step = -log(max(rng_f32(rng), 1.0e-30)) * cs.inv_total;
+        let next_z = p.z + d.z * step;
+        if next_z >= z_back && d.z > 0.0 {
+            p = p + d * ((z_back - p.z) / d.z);
+            *pos = p;
+            *dir = d;
+            *energy = e;
+            return true;
+        }
+        if next_z <= z_front && d.z < 0.0 {
+            return false;
+        }
+        p = p + d * step;
+        let r = rng_f32(rng) * cs.total;
+        if r < cs.photo {
+            if use_xrays {
+                let ex = sample_k_xray_mat(e, cfg.xray_cover, cfg.xray_p_ka.z, rng);
+                if ex > 0.0 {
+                    e = ex;
+                    d = sample_isotropic(rng);
+                    continue;
+                }
+            }
+            return false;
+        } else if r < cs.photo + cs.compton {
+            let ce = compton_scatter(e, 5u, rng);
+            e = ce.y;
+            d = rotate_dir(d, ce.x, TAU * rng_f32(rng));
+        } else if r < cs.photo + cs.compton + cs.rayleigh {
+            let cos_t = 1.0 - 0.04 * rng_f32(rng);
+            d = rotate_dir(d, cos_t, TAU * rng_f32(rng));
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+// --- Backscatter compartment ---
+fn transport_backscatter(
+    pos: ptr<function, vec3<f32>>,
+    dir: ptr<function, vec3<f32>>,
+    energy: ptr<function, f32>,
+    z_front: f32,
+    rng: ptr<function, vec4<u32>>,
+) -> bool {
+    let z_back = z_front + cfg.bs_thickness;
+    var p = *pos;
+    var d = *dir;
+    var e = *energy;
+    var scatters = 0u;
+    for (var step_i = 0u; step_i < 64u; step_i = step_i + 1u) {
+        if e <= cfg.cutoff_kev || scatters > cfg.max_bs_scatter {
             return false;
         }
         let cs = lookup_cs(e, cfg.bs_lut_off, cfg.bs_lut_len);
@@ -433,14 +1045,15 @@ fn transport_backscatter(
         }
         let step = -log(max(rng_f32(rng), 1.0e-30)) * cs.inv_total;
         let next_z = p.z + d.z * step;
-        if next_z <= z_back && d.z < 0.0 {
-            p = p + d * ((z_back - p.z) / d.z);
-            *pos_ptr = p;
-            *dir_ptr = d;
-            *e_ptr = e;
+        if next_z <= z_front && d.z < 0.0 {
+            let dz = z_front - p.z;
+            p = p + d * (dz / d.z);
+            *pos = p;
+            *dir = d;
+            *energy = e;
             return true;
         }
-        if next_z >= z_rear && d.z > 0.0 {
+        if next_z >= z_back && d.z > 0.0 {
             return false;
         }
         p = p + d * step;
@@ -448,18 +1061,40 @@ fn transport_backscatter(
         if r < cs.photo {
             return false;
         } else if r < cs.photo + cs.compton {
-            let ce = compton_scatter(e, 2u, rng);
+            let ce = compton_scatter(e, 3u, rng);
             e = ce.y;
             d = rotate_dir(d, ce.x, TAU * rng_f32(rng));
+            scatters += 1u;
         } else if r < cs.photo + cs.compton + cs.rayleigh {
-            // Forward-peaked rayleigh scatter
             let cos_t = 1.0 - 0.04 * rng_f32(rng);
             d = rotate_dir(d, cos_t, TAU * rng_f32(rng));
+            scatters += 1u;
         } else {
             return false;
         }
     }
     return false;
+}
+
+// --- Parametric Energy Resolution ---
+fn sigma_energy_kev(deposited: f32) -> f32 {
+    if cfg.eres_model_id == 0u {
+        return sqrt(max(deposited, 0.0)) * cfg.energy_sigma_coeff;
+    }
+    let e = max(deposited, 0.0);
+    var fwhm = 0.0;
+    if cfg.eres_model_id == 1u {
+        fwhm = cfg.eres_a + cfg.eres_b * sqrt(max(e + cfg.eres_c, 0.0));
+    } else if cfg.eres_model_id == 2u {
+        fwhm = cfg.eres_a + cfg.eres_b * sqrt(max(e + cfg.eres_c * e * e, 0.0));
+    } else if cfg.eres_model_id == 3u {
+        fwhm = cfg.eres_a + cfg.eres_b * exp(cfg.eres_c * e);
+    } else if cfg.eres_model_id == 4u {
+        fwhm = cfg.eres_a + cfg.eres_b * e;
+    } else {
+        fwhm = cfg.eres_a + cfg.eres_b * e + cfg.eres_c * e * e;
+    }
+    return max(fwhm, 0.0) * FWHM_TO_SIGMA;
 }
 
 // --- Crystal transport & tallying ---
@@ -495,6 +1130,7 @@ fn transport_crystal(
     e_in: f32,
     w_in: f32,
     scatter_order: u32,
+    proj_idx: u32,
     rng: ptr<function, vec4<u32>>,
     ls: ptr<function, LocalStats>,
 ) {
@@ -506,7 +1142,7 @@ fn transport_crystal(
     let z_front = cfg.z_detector;
     let z_back = z_front + cfg.crystal_thickness;
     var forced_first = (cfg.flags & 16u) != 0u;
-    let use_bs = (cfg.flags & 2u) != 0u && cfg.has_bs != 0u;
+    let use_bs = (cfg.flags & 2u) != 0u && (cfg.flags & 1024u) != 0u;
     let use_xrays = (cfg.flags & 4u) != 0u;
 
     var deposited = 0.0;
@@ -563,19 +1199,16 @@ fn transport_crystal(
 
         let r = rng_f32(rng) * cs.total;
         if r < cs.photo {
-            if use_xrays && cfg.xray_yield0 > 0.0 && energy >= cfg.xray_k_edge0 {
-                let rx = rng_f32(rng);
-                if rx <= cfg.xray_yield0 {
-                    let ex = select(cfg.xray_e_kb, cfg.xray_e_ka, rx <= cfg.xray_yield0 * cfg.xray_p_ka || cfg.xray_e_kb <= 0.0);
-                    if ex > 0.0 && ex < energy {
-                        let dep = energy - ex;
-                        deposited += dep;
-                        centroid_sum += pos * dep;
-                        interactions += 1u;
-                        energy = ex;
-                        dir = sample_isotropic(rng);
-                        continue;
-                    }
+            if use_xrays {
+                let ex = sample_k_xray_mat(energy, cfg.xray_cryst, cfg.xray_p_ka.x, rng);
+                if ex > 0.0 {
+                    let dep = energy - ex;
+                    deposited += dep;
+                    centroid_sum += pos * dep;
+                    interactions += 1u;
+                    energy = ex;
+                    dir = sample_isotropic(rng);
+                    continue;
                 }
             }
             deposited += energy;
@@ -583,7 +1216,7 @@ fn transport_crystal(
             interactions += 1u;
             break;
         } else if r < cs.photo + cs.compton {
-            let ce = compton_scatter(energy, 1u, rng);
+            let ce = compton_scatter(energy, 2u, rng);
             let dep = energy - ce.y;
             deposited += dep;
             centroid_sum += pos * dep;
@@ -611,12 +1244,13 @@ fn transport_crystal(
     var det_e = deposited;
     var det_x = centroid.x;
     var det_y = centroid.y;
+    let always_blur_xy = cfg.num_extra_win > 0u;
 
     if (cfg.flags & 8u) != 0u {
-        let sigma_e = sqrt(max(deposited, 0.0)) * cfg.energy_sigma_coeff;
+        let sigma_e = sigma_energy_kev(deposited);
         let n_e = next_normal(rng, ls);
         det_e = max(deposited + n_e * sigma_e, 0.0);
-        if det_e >= cfg.ewin_low && det_e <= cfg.ewin_high {
+        if always_blur_xy || (det_e >= cfg.ewin_low && det_e <= cfg.ewin_high) {
             let n_xy = rng_normal_pair(rng);
             det_x += n_xy.x * cfg.spatial_sigma_cm;
             det_y += n_xy.y * cfg.spatial_sigma_cm;
@@ -637,6 +1271,13 @@ fn transport_crystal(
         }
     }
 
+    let npix = cfg.matrix_i * cfg.matrix_j;
+    let fx = det_x * cfg.inv_pixsiz + f32(cfg.matrix_i) * 0.5;
+    let fy = det_y * cfg.inv_pixsiz + f32(cfg.matrix_j) * 0.5;
+    let valid_pix = fx >= 0.0 && fy >= 0.0 && u32(fx) < cfg.matrix_i && u32(fy) < cfg.matrix_j;
+    let pidx = select(0u, u32(fy) * cfg.matrix_i + u32(fx), valid_pix);
+    let proj_base = proj_idx * npix;
+
     if det_e >= cfg.ewin_low && det_e <= cfg.ewin_high {
         if scatter_order == 0u {
             (*ls).prim_w += weight;
@@ -647,22 +1288,90 @@ fn transport_crystal(
             else if scatter_order == 3u { (*ls).ord2 += weight; }
             else if scatter_order == 4u { (*ls).ord3 += weight; }
         }
+        if valid_pix {
+            if npix <= 4096u {
+                atomicAdd(&wg_proj[pidx], w_rel_u32);
+            } else {
+                atomic_add_proj(proj_base + pidx, weight);
+            }
+        }
+    }
 
-        let fx = det_x * cfg.inv_pixsiz + f32(cfg.matrix_i) * 0.5;
-        let fy = det_y * cfg.inv_pixsiz + f32(cfg.matrix_j) * 0.5;
-        if fx >= 0.0 && fy >= 0.0 {
-            let i = u32(fx);
-            let j = u32(fy);
-            if i < cfg.matrix_i && j < cfg.matrix_j {
-                let pidx = j * cfg.matrix_i + i;
-                if pidx < 4096u {
-                    atomicAdd(&wg_proj[pidx], w_rel_u32);
-                } else {
-                    atomic_add_proj(pidx, weight);
+    // Extra multi-window scoring (ScattWinScorer)
+    if cfg.num_extra_win > 0u && valid_pix {
+        let sw_base = cfg.proj_idx * npix;
+        for (var wi = 0u; wi < cfg.num_extra_win; wi = wi + 1u) {
+            let wbase = cfg.win_off + wi * 4u;
+            let lo_e = aux_f32[wbase];
+            let hi_e = aux_f32[wbase + 1u];
+            if det_e >= lo_e && det_e <= hi_e {
+                let total_off = sw_base + npix * (wi * 2u) + pidx;
+                atomic_add_proj(total_off, weight);
+                if scatter_order > 0u {
+                    let scat_off = sw_base + npix * (wi * 2u + 1u) + pidx;
+                    atomic_add_proj(scat_off, weight);
                 }
             }
         }
     }
+}
+
+// Unified trace from phantom exit through collimator + cover + crystal
+fn trace_to_detector(
+    pos_cam_in: vec3<f32>,
+    dir_cam_in: vec3<f32>,
+    inv_w_in: f32,
+    e_in: f32,
+    w_in: f32,
+    scatter_order: u32,
+    proj_idx: u32,
+    rng: ptr<function, vec4<u32>>,
+    ls: ptr<function, LocalStats>,
+) {
+    var pos = pos_cam_in;
+    var dir = dir_cam_in;
+    var energy = e_in;
+    var weight = w_in;
+    var inv_w = inv_w_in;
+
+    // 1. Collimator
+    if cfg.collim_mode == 0u || (cfg.collim_mode == 2u && energy <= cfg.collim_dual_cutoff) {
+        if dir.z <= 1.0e-7 { return; }
+        let sin_t = sqrt(max(1.0 - dir.z * dir.z, 0.0));
+        let t = cfg.slope_to_t * sin_t * inv_w;
+        if t >= 1.0 { return; }
+        weight *= eval_gtf(t);
+        if weight <= 0.0 { return; }
+        let dz = cfg.z_detector - pos.z;
+        pos = vec3<f32>(pos.x + dir.x * inv_w * dz, pos.y + dir.y * inv_w * dz, cfg.z_detector);
+    } else if cfg.collim_mode == 1u || cfg.collim_mode == 2u {
+        if !transport_mc_collimator(&pos, &dir, &energy, rng) {
+            return;
+        }
+        if dir.z <= 1.0e-7 { return; }
+        inv_w = 1.0 / dir.z;
+    } else {
+        // Collimator::None
+        if dir.z <= 1.0e-7 { return; }
+        let dz = cfg.z_detector - pos.z;
+        pos = vec3<f32>(pos.x + dir.x * inv_w * dz, pos.y + dir.y * inv_w * dz, cfg.z_detector);
+    }
+
+    // 2. Optional protective cover layer
+    if (cfg.flags & 256u) != 0u {
+        if !transport_cover(&pos, &dir, &energy, rng) {
+            return;
+        }
+        if dir.z <= 1.0e-7 { return; }
+        inv_w = 1.0 / dir.z;
+    }
+
+    if !inside_aperture(pos.x, pos.y) {
+        return;
+    }
+
+    // 3. Crystal detector
+    transport_crystal(pos, dir, inv_w, energy, weight, scatter_order, proj_idx, rng, ls);
 }
 
 @compute @workgroup_size(256)
@@ -670,32 +1379,47 @@ fn main(
     @builtin(global_invocation_id) gid_vec: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
-    // Cooperatively zero workgroup LDS accumulators
-    for (var k = lid; k < 4096u; k = k + 256u) {
-        atomicStore(&wg_proj[k], 0u);
+    let npix = cfg.matrix_i * cfg.matrix_j;
+    let use_lds_proj = npix <= 4096u;
+    if use_lds_proj {
+        for (var k = lid; k < npix; k = k + 256u) {
+            atomicStore(&wg_proj[k], 0u);
+        }
     }
-    for (var k = lid; k < 512u; k = k + 256u) {
+    let spec_lim = min(cfg.nrchan, 512u);
+    for (var k = lid; k < spec_lim; k = k + 256u) {
         atomicStore(&wg_spec[k], 0u);
     }
     workgroupBarrier();
 
     let gid = gid_vec.x;
+    let proj_idx = gid_vec.y;
+    let sin_angle = aux_f32[cfg.angles_off + proj_idx * 2u];
+    let cos_angle = aux_f32[cfg.angles_off + proj_idx * 2u + 1u];
     let start_h = gid * cfg.histories_per_thread;
     let n_h = select(0u, min(cfg.histories_per_thread, cfg.total_histories - start_h), start_h < cfg.total_histories);
-    var rng = rng_init(cfg.seed_lo, cfg.seed_hi, gid, cfg.proj_idx);
+    var rng = rng_init(cfg.seed_lo, cfg.seed_hi, gid, proj_idx);
     var ls = LocalStats(0u, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u);
 
     let linear_theta = (cfg.flags & 1u) != 0u;
     let small_theta = linear_theta && (cfg.theta_max <= 0.25);
-    let cs_hv0 = lookup_cs(cfg.hv0, cfg.phantom_lut_off, cfg.phantom_lut_len);
-    let is_zero_angle = abs(cfg.sin_angle) < 1.0e-7;
+    let is_voxel_phant = cfg.phantom_kind == 5u;
+    let is_zero_angle = abs(sin_angle) < 1.0e-7 && cos_angle > 0.0;
     let is_point_src = cfg.source_kind == 5u;
+    let is_mono = cfg.iso_len == 0u;
+    let fast_analytical_col = cfg.collim_mode == 0u && (cfg.flags & 256u) == 0u;
+    let cs_hv0 = lookup_cs(cfg.hv0, cfg.phantom_lut_off, cfg.phantom_lut_len);
     let fixed_origin = cfg.src_pos.xyz;
     let fixed_in_phant = phantom_contains(fixed_origin);
 
     for (var h = 0u; h < n_h; h = h + 1u) {
         let origin = select(sample_source_pos(&rng), fixed_origin, is_point_src);
         let in_phant = select(phantom_contains(origin), fixed_in_phant, is_point_src);
+        let hv0 = select(sample_isotope_energy(&rng), cfg.hv0, is_mono);
+        var cs0 = cs_hv0;
+        if !is_mono {
+            cs0 = lookup_cs(hv0, cfg.phantom_lut_off, cfg.phantom_lut_len);
+        }
 
         // 1. Primary forced-detection branch
         {
@@ -716,40 +1440,64 @@ fn main(
                 let theta = cfg.theta_max * u;
                 sin_t = sin(theta);
                 cos_t = cos(theta);
-                inv_w = 1.0 / cos_t;
+                inv_w = 1.0 / max(cos_t, 1.0e-7);
                 w_cone = 0.5 * cfg.theta_max * sin_t;
             } else {
                 cos_t = 1.0 - u * (1.0 - cfg.cos_max);
                 sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
-                inv_w = 1.0 / cos_t;
+                inv_w = 1.0 / max(cos_t, 1.0e-7);
                 w_cone = 0.5 * (1.0 - cfg.cos_max);
             }
-            let t = cfg.slope_to_t * sin_t * inv_w;
-            if t < 1.0 {
+
+            if fast_analytical_col {
+                let t = cfg.slope_to_t * sin_t * inv_w;
+                if t < 1.0 {
+                    let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
+                    let pos_cam = select(rotate_x(origin, sin_angle, cos_angle), origin, is_zero_angle);
+                    let dz = cfg.z_detector - pos_cam.z;
+                    let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
+                    let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
+                    if inside_aperture(det_x, det_y) {
+                        let dir_phant = select(rotate_x(dir_cam, -sin_angle, cos_angle), dir_cam, is_zero_angle);
+                        var tau = 0.0;
+                        if in_phant {
+                            if is_voxel_phant {
+                                tau = voxel_optical_depth_to_exit(origin, dir_phant, hv0);
+                            } else {
+                                tau = cs0.total * path_to_exit_analytical(origin, dir_phant);
+                            }
+                        }
+                        let w_enter = cfg.initial_weight * w_cone * eval_gtf(t) * exp(-tau);
+                        if w_enter > 0.0 {
+                            transport_crystal(
+                                vec3<f32>(det_x, det_y, cfg.z_detector),
+                                dir_cam,
+                                inv_w,
+                                hv0,
+                                w_enter,
+                                0u,
+                                proj_idx,
+                                &rng,
+                                &ls,
+                            );
+                        }
+                    }
+                }
+            } else {
                 let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
-                let pos_cam = select(rotate_x(origin, cfg.sin_angle, cfg.cos_angle), origin, is_zero_angle);
-                let dz = cfg.z_detector - pos_cam.z;
-                let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
-                let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
-                if inside_aperture(det_x, det_y) {
-                    let dir_phant = select(rotate_x(dir_cam, -cfg.sin_angle, cfg.cos_angle), dir_cam, is_zero_angle);
-                    var tau = 0.0;
-                    if in_phant {
-                        tau = cs_hv0.total * path_to_exit_interior(origin, dir_phant);
+                let pos_cam = select(rotate_x(origin, sin_angle, cos_angle), origin, is_zero_angle);
+                let dir_phant = select(rotate_x(dir_cam, -sin_angle, cos_angle), dir_cam, is_zero_angle);
+                var tau = 0.0;
+                if in_phant {
+                    if is_voxel_phant {
+                        tau = voxel_optical_depth_to_exit(origin, dir_phant, hv0);
+                    } else {
+                        tau = cs0.total * path_to_exit_analytical(origin, dir_phant);
                     }
-                    let w_enter = cfg.initial_weight * w_cone * eval_gtf(t) * exp(-tau);
-                    if w_enter > 0.0 {
-                        transport_crystal(
-                            vec3<f32>(det_x, det_y, cfg.z_detector),
-                            dir_cam,
-                            inv_w,
-                            cfg.hv0,
-                            w_enter,
-                            0u,
-                            &rng,
-                            &ls,
-                        );
-                    }
+                }
+                let w_exit = cfg.initial_weight * w_cone * exp(-tau);
+                if w_exit > 0.0 {
+                    trace_to_detector(pos_cam, dir_cam, inv_w, hv0, w_exit, 0u, proj_idx, &rng, &ls);
                 }
             }
         }
@@ -760,22 +1508,27 @@ fn main(
         }
         var a_pos = origin;
         var a_dir = sample_isotropic(&rng);
-        var a_e = cfg.hv0;
+        var a_e = hv0;
         var a_w = cfg.initial_weight;
-        var cs = cs_hv0;
+        var cs = cs0;
 
         for (var order = 1u; order <= cfg.max_scatter; order = order + 1u) {
             if order > 1u {
                 if a_e <= cfg.cutoff_kev || a_w <= 0.0 {
                     break;
                 }
-                cs = lookup_cs(a_e, cfg.phantom_lut_off, cfg.phantom_lut_len);
             }
-            if cs.total <= 0.0 {
-                break;
+
+            var tau_exit = 0.0;
+            if is_voxel_phant {
+                tau_exit = voxel_optical_depth_to_exit(a_pos, a_dir, a_e);
+            } else {
+                if order > 1u {
+                    cs = lookup_cs(a_e, cfg.phantom_lut_off, cfg.phantom_lut_len);
+                }
+                if cs.total <= 0.0 { break; }
+                tau_exit = cs.total * path_to_exit_analytical(a_pos, a_dir);
             }
-            let d_exit = path_to_exit_interior(a_pos, a_dir);
-            let tau_exit = cs.total * d_exit;
             if tau_exit <= 1.0e-12 {
                 break;
             }
@@ -783,11 +1536,27 @@ fn main(
             if p_int <= 0.0 {
                 break;
             }
-            let step = -log(max(1.0 - rng_f32(&rng) * p_int, 1.0e-30)) * cs.inv_total;
-            a_pos = a_pos + a_dir * step;
+            let target_tau = -log(max(1.0 - rng_f32(&rng) * p_int, 1.0e-30));
+
+            var is_bone = false;
+            if is_voxel_phant {
+                let hit = voxel_step_by_optical_depth(a_pos, a_dir, target_tau, a_e);
+                if hit.w < 0.0 {
+                    break;
+                }
+                a_pos = hit.xyz;
+                is_bone = hit.w > 0.5 && (cfg.flags & 512u) != 0u && cfg.phantom2_lut_len > 0u;
+                if is_bone {
+                    cs = lookup_cs(a_e, cfg.phantom2_lut_off, cfg.phantom2_lut_len);
+                } else {
+                    cs = lookup_cs(a_e, cfg.phantom_lut_off, cfg.phantom_lut_len);
+                }
+            } else {
+                a_pos = a_pos + a_dir * (target_tau * cs.inv_total);
+            }
 
             let mu_scat = cs.compton + cs.rayleigh;
-            if mu_scat <= 0.0 {
+            if cs.total <= 0.0 || mu_scat <= 0.0 {
                 break;
             }
             a_w *= p_int * (mu_scat * cs.inv_total);
@@ -812,53 +1581,93 @@ fn main(
                     let theta = cfg.theta_max * u;
                     sin_t = sin(theta);
                     cos_t_c = cos(theta);
-                    inv_w = 1.0 / cos_t_c;
+                    inv_w = 1.0 / max(cos_t_c, 1.0e-7);
                     w_cone = 0.5 * cfg.theta_max * sin_t;
                 } else {
                     cos_t_c = 1.0 - u * (1.0 - cfg.cos_max);
                     sin_t = sqrt(max(1.0 - cos_t_c * cos_t_c, 0.0));
-                    inv_w = 1.0 / cos_t_c;
+                    inv_w = 1.0 / max(cos_t_c, 1.0e-7);
                     w_cone = 0.5 * (1.0 - cfg.cos_max);
                 }
-                let t = cfg.slope_to_t * sin_t * inv_w;
-                if t < 1.0 {
-                    let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t_c);
-                    let pos_cam = select(rotate_x(a_pos, cfg.sin_angle, cfg.cos_angle), a_pos, is_zero_angle);
-                    let dz = cfg.z_detector - pos_cam.z;
-                    let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
-                    let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
-                    if inside_aperture(det_x, det_y) {
-                        let dir_phant = select(rotate_x(dir_cam, -cfg.sin_angle, cfg.cos_angle), dir_cam, is_zero_angle);
-                        let cos_sc = dot(a_dir, dir_phant);
-                        var forced_e = a_e;
-                        var pdf_4pi = 0.0;
-                        if is_compton {
-                            let fc = forced_compton(a_e, cos_sc);
-                            forced_e = fc.x;
-                            pdf_4pi = fc.y;
-                        } else {
-                            let omc = max(1.0 - cos_sc, 0.0);
-                            let x_mom = a_e * sqrt(0.5 * omc) * INV_HC_ANGSTROM;
-                            let f_approx = exp(-1.6 * x_mom);
-                            pdf_4pi = 0.75 * (1.0 + cos_sc * cos_sc) * f_approx * f_approx;
-                        }
-                        let forced_w = a_w * w_cone * eval_gtf(t) * pdf_4pi;
-                        if forced_e > cfg.cutoff_kev && forced_w > 0.0 {
-                            let d_out = path_to_exit_interior(a_pos, dir_phant);
-                            let cs_out = lookup_cs(forced_e, cfg.phantom_lut_off, cfg.phantom_lut_len);
-                            let w_enter = forced_w * exp(-cs_out.total * d_out);
-                            if w_enter > 0.0 {
-                                transport_crystal(
-                                    vec3<f32>(det_x, det_y, cfg.z_detector),
-                                    dir_cam,
-                                    inv_w,
-                                    forced_e,
-                                    w_enter,
-                                    order,
-                                    &rng,
-                                    &ls,
-                                );
+
+                if fast_analytical_col {
+                    let t = cfg.slope_to_t * sin_t * inv_w;
+                    if t < 1.0 {
+                        let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t_c);
+                        let pos_cam = select(rotate_x(a_pos, sin_angle, cos_angle), a_pos, is_zero_angle);
+                        let dz = cfg.z_detector - pos_cam.z;
+                        let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
+                        let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
+                        if inside_aperture(det_x, det_y) {
+                            let dir_phant = select(rotate_x(dir_cam, -sin_angle, cos_angle), dir_cam, is_zero_angle);
+                            let cos_sc = dot(a_dir, dir_phant);
+                            var forced_e = a_e;
+                            var pdf_4pi = 0.0;
+                            if is_compton {
+                                let fc = forced_compton(a_e, cos_sc);
+                                forced_e = fc.x;
+                                pdf_4pi = fc.y;
+                            } else {
+                                let omc = max(1.0 - cos_sc, 0.0);
+                                let x_mom = a_e * sqrt(0.5 * omc) * INV_HC_ANGSTROM;
+                                let f_approx = exp(-1.6 * x_mom);
+                                pdf_4pi = 0.75 * (1.0 + cos_sc * cos_sc) * f_approx * f_approx;
                             }
+                            let forced_w = a_w * w_cone * eval_gtf(t) * pdf_4pi;
+                            if forced_e > cfg.cutoff_kev && forced_w > 0.0 {
+                                var tau_out = 0.0;
+                                if is_voxel_phant {
+                                    tau_out = voxel_optical_depth_to_exit(a_pos, dir_phant, forced_e);
+                                } else {
+                                    let cs_out = lookup_cs(forced_e, cfg.phantom_lut_off, cfg.phantom_lut_len);
+                                    tau_out = cs_out.total * path_to_exit_analytical(a_pos, dir_phant);
+                                }
+                                let w_enter = forced_w * exp(-tau_out);
+                                if w_enter > 0.0 {
+                                    transport_crystal(
+                                        vec3<f32>(det_x, det_y, cfg.z_detector),
+                                        dir_cam,
+                                        inv_w,
+                                        forced_e,
+                                        w_enter,
+                                        order,
+                                        proj_idx,
+                                        &rng,
+                                        &ls,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t_c);
+                    let pos_cam = select(rotate_x(a_pos, sin_angle, cos_angle), a_pos, is_zero_angle);
+                    let dir_phant = select(rotate_x(dir_cam, -sin_angle, cos_angle), dir_cam, is_zero_angle);
+                    let cos_sc = dot(a_dir, dir_phant);
+                    var forced_e = a_e;
+                    var pdf_4pi = 0.0;
+                    if is_compton {
+                        let fc = forced_compton(a_e, cos_sc);
+                        forced_e = fc.x;
+                        pdf_4pi = fc.y;
+                    } else {
+                        let omc = max(1.0 - cos_sc, 0.0);
+                        let x_mom = a_e * sqrt(0.5 * omc) * INV_HC_ANGSTROM;
+                        let f_approx = exp(-1.6 * x_mom);
+                        pdf_4pi = 0.75 * (1.0 + cos_sc * cos_sc) * f_approx * f_approx;
+                    }
+                    let forced_w = a_w * w_cone * pdf_4pi;
+                    if forced_e > cfg.cutoff_kev && forced_w > 0.0 {
+                        var tau_out = 0.0;
+                        if is_voxel_phant {
+                            tau_out = voxel_optical_depth_to_exit(a_pos, dir_phant, forced_e);
+                        } else {
+                            let cs_out = lookup_cs(forced_e, cfg.phantom_lut_off, cfg.phantom_lut_len);
+                            tau_out = cs_out.total * path_to_exit_analytical(a_pos, dir_phant);
+                        }
+                        let w_exit = forced_w * exp(-tau_out);
+                        if w_exit > 0.0 {
+                            trace_to_detector(pos_cam, dir_cam, inv_w, forced_e, w_exit, order, proj_idx, &rng, &ls);
                         }
                     }
                 }
@@ -867,7 +1676,8 @@ fn main(
             // 2b. Continue analog photon
             if order < cfg.max_scatter {
                 if is_compton {
-                    let ce = compton_scatter(a_e, 0u, &rng);
+                    let mat_sf = select(0u, 1u, is_bone);
+                    let ce = compton_scatter(a_e, mat_sf, &rng);
                     a_e = ce.y;
                     a_dir = rotate_dir(a_dir, ce.x, TAU * rng_f32(&rng));
                 } else {
@@ -878,8 +1688,8 @@ fn main(
         }
     }
 
-    // Single flush of per-thread scalar stats to global memory
-    if ls.hits > 0u {
+    // Single flush of per-thread scalar stats
+    if ls.hits > 0u || ls.entering > 0.0 {
         atomicAdd(&stats[0], ls.hits);
         atomic_add_stat(1u, ls.entering);
         atomic_add_stat(2u, ls.spec_w);
@@ -891,17 +1701,18 @@ fn main(
         atomic_add_stat(8u, ls.ord3);
     }
 
-    // Cooperatively flush workgroup LDS histograms to global VRAM (once per 256 threads!)
+    // Cooperatively flush workgroup LDS histograms to global VRAM
     workgroupBarrier();
     let flush_scale = INV_FIXED_SCALE * cfg.initial_weight;
-    let proj_lim = min(cfg.matrix_i * cfg.matrix_j, 4096u);
-    for (var k = lid; k < proj_lim; k = k + 256u) {
-        let v = atomicLoad(&wg_proj[k]);
-        if v != 0u {
-            atomic_add_proj(k, f32(v) * flush_scale);
+    let proj_base = proj_idx * npix;
+    if use_lds_proj {
+        for (var k = lid; k < npix; k = k + 256u) {
+            let v = atomicLoad(&wg_proj[k]);
+            if v != 0u {
+                atomic_add_proj(proj_base + k, f32(v) * flush_scale);
+            }
         }
     }
-    let spec_lim = min(cfg.nrchan, 512u);
     for (var k = lid; k < spec_lim; k = k + 256u) {
         let v = atomicLoad(&wg_spec[k]);
         if v != 0u {

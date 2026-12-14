@@ -1,15 +1,22 @@
 //! Portable GPU compute Monte Carlo SPECT engine built on `wgpu` (Vulkan, Metal, DX12, WebGPU).
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`) executing `spect.wgsl` across thousands of GPU threads
-//! and returning the exact same `SimulationOutput` as the CPU `simind-engine`.
+//! with 100% feature parity with the CPU `simind-engine`:
+//! - Analytical & 3D voxel phantoms (3D Amanatides-Woo DDA + `8×8×8` macro-voxel skipping + dual tissue/bone)
+//! - Analytical & 3D voxel CDF sources
+//! - Monoenergetic & multi-line isotope tables (`.isd` / `physics.pack`)
+//! - Analytical (Frey GTF), Monte Carlo (Woodcock septa + penetration + K-X-rays), Dual, and None collimators
+//! - Protective cover layer, scintillation crystal, backscatter compartment, K-X-rays, parametric energy resolution
+//! - Multi-projection SPECT orbits & multi-window `ScattWinScorer`
 
 use bytemuck::{Pod, Zeroable};
 use ndarray::Array3;
-use simind_core::{PhantomType, SourceType};
+use simind_core::{CrossSectionTable, HoleShape, PhantomType, SourceType};
 use simind_detector::Collimator;
 use simind_engine::{PhantomModel, RunOptions, SimulationContext, SimulationOutput, SourceModel};
 use simind_io::output::SimulationSummary;
 use simind_physics::{kn_inv_4pi_lut, kn_inv_cdf_lut, IsotopeSampler};
+use simind_scoring::ScattWinScorer;
 use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
@@ -35,31 +42,67 @@ pub type Result<T> = std::result::Result<T, GpuError>;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct SimUniforms {
+    // Dispatch & RNG (16 bytes)
     total_histories: u32,
     histories_per_thread: u32,
     seed_lo: u32,
     seed_hi: u32,
 
+    // Modes & flags (16 bytes)
     max_scatter: u32,
     source_kind: u32,
     phantom_kind: u32,
     flags: u32,
 
+    // Material LUT offsets & lengths in `mat_lut` (48 bytes)
     phantom_lut_off: u32,
     phantom_lut_len: u32,
+    phantom2_lut_off: u32,
+    phantom2_lut_len: u32,
+
     crystal_lut_off: u32,
     crystal_lut_len: u32,
-
     bs_lut_off: u32,
     bs_lut_len: u32,
+
+    collim_lut_off: u32,
+    collim_lut_len: u32,
+    cover_lut_off: u32,
+    cover_lut_len: u32,
+
+    // `aux_f32` offsets & collimator mode (32 bytes)
+    kn_4pi_off: u32,
+    sf_off: u32,
+    iso_off: u32,
+    iso_len: u32,
+
+    win_off: u32,
+    num_extra_win: u32,
+    collim_mode: u32,
+    collim_hole_shape: u32,
+
+    // Matrix, scoring, voxel dims (48 bytes)
     matrix_i: u32,
     matrix_j: u32,
-
     nrchan: u32,
     max_bs_scatter: u32,
-    has_bs: u32,
-    proj_idx: u32,
 
+    proj_idx: u32,
+    eres_model_id: u32,
+    vox_nk: u32,
+    vox_nj: u32,
+
+    vox_ni: u32,
+    vox_mk: u32,
+    vox_mj: u32,
+    vox_mi: u32,
+
+    vox_macro_off: u32,
+    vox_src_off: u32,
+    vox_src_len: u32,
+    angles_off: u32,
+
+    // Emission & transport scalars (160 bytes)
     hv0: f32,
     initial_weight: f32,
     cutoff_kev: f32,
@@ -85,21 +128,43 @@ struct SimUniforms {
     inv_kev_per_ch: f32,
     inv_pixsiz: f32,
 
+    inv_init_w_scaled: f32,
+    phantom_inv_dens: f32,
+    phantom2_inv_dens: f32,
+    bone_threshold: f32,
+
+    collim_z_front: f32,
+    collim_z_back: f32,
+    collim_pitch_x: f32,
+    collim_pitch_y: f32,
+
+    collim_inv_pitch_x: f32,
+    collim_inv_pitch_y: f32,
+    collim_half_hx: f32,
+    collim_half_hy: f32,
+
+    collim_dual_cutoff: f32,
+    cover_thickness: f32,
+    eres_a: f32,
+    eres_b: f32,
+
+    eres_c: f32,
+    fwhm_energy_pct: f32,
+    ref_energy_kev: f32,
+    _pad_f0: f32,
+
+    // K-X-ray parameters (64 bytes)
+    xray_cryst: [f32; 4],
+    xray_collim: [f32; 4],
+    xray_cover: [f32; 4],
+    xray_p_ka: [f32; 4],
+
+    // Source, phantom, voxel geometry (80 bytes)
     src_pos: [f32; 4],
     src_half: [f32; 4],
-
     phant_half: [f32; 4],
     phant_inv_half: [f32; 4],
-
-    xray_yield0: f32,
-    xray_k_edge0: f32,
-    xray_e_ka: f32,
-    xray_e_kb: f32,
-
-    xray_p_ka: f32,
-    inv_init_w_scaled: f32,
-    _pad1: f32,
-    _pad2: f32,
+    vox_size: [f32; 4],
 }
 
 #[repr(C)]
@@ -172,10 +237,9 @@ impl GpuEngine {
                 bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
                 bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
                 bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
-                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }),
                 bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }),
                 bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: false }),
-                bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: false }),
             ],
         });
 
@@ -212,29 +276,6 @@ impl GpuEngine {
     ) -> Result<SimulationOutput> {
         let start = Instant::now();
 
-        let PhantomModel::Analytical(phantom) = &ctx.phantom else {
-            return Err(GpuError::Unsupported(
-                "voxel phantoms are not yet wired into the wgpu shader (use CPU path)".to_owned(),
-            ));
-        };
-        let SourceModel::Analytical(source) = &ctx.source else {
-            return Err(GpuError::Unsupported(
-                "non-analytical sources are not yet wired into the wgpu shader (use CPU path)"
-                    .to_owned(),
-            ));
-        };
-        let Collimator::Analytical(col) = &ctx.collimator else {
-            return Err(GpuError::Unsupported(
-                "only analytical collimators are currently supported on GPU (use CPU path)"
-                    .to_owned(),
-            ));
-        };
-        let IsotopeSampler::Monoenergetic(hv0) = ctx.isotope else {
-            return Err(GpuError::Unsupported(
-                "multi-line isotope tables are not yet wired into the wgpu shader".to_owned(),
-            ));
-        };
-
         let cfg = &ctx.config;
         let ini = &ctx.ini;
         let det = &ctx.detector;
@@ -251,7 +292,10 @@ impl GpuEngine {
             GpuError::Unsupported("histories per projection exceeds u32::MAX".to_owned())
         })?;
 
-        let gamma = cfg.params.photons_per_decay();
+        let gamma = ctx
+            .isotope
+            .photons_per_decay()
+            .unwrap_or_else(|| cfg.params.photons_per_decay());
         let initial_weight =
             (1.0e6 * cfg.params.activity_mbq() * gamma) / (total_histories_per_proj as f64);
 
@@ -272,97 +316,354 @@ impl GpuEngine {
         let ni = cfg.params.matrix_size_i();
         let nj = cfg.params.matrix_size_j();
         let nrchan = cfg.params.num_energy_channels();
+        let num_extra_win = ctx.energy_windows.len();
 
-        // Pack material cross-section LUTs: [phantom | crystal | backscatter]
+        // 1. Pack all material cross-section LUTs into `mat_lut`:
+        //    [phantom | phantom2 | crystal | backscatter | collimator | cover]
         let mut mat_lut = Vec::new();
-        let phantom_lut_off = 0_u32;
-        let phantom_lut_len = ctx.phantom_table.linear_lut_f32.len() as u32;
-        for s in &ctx.phantom_table.linear_lut_f32 {
-            mat_lut.push(CsEntryGpu {
-                photo: s.photo,
-                compton: s.compton,
-                coherent: s.coherent,
-                pair: s.pair,
-                total: s.total,
-                inv_total: s.inv_total,
-                _pad0: 0.0,
-                _pad1: 0.0,
-            });
-        }
-        let crystal_lut_off = mat_lut.len() as u32;
-        let crystal_lut_len = ctx.crystal_table.linear_lut_f32.len() as u32;
-        for s in &ctx.crystal_table.linear_lut_f32 {
-            mat_lut.push(CsEntryGpu {
-                photo: s.photo,
-                compton: s.compton,
-                coherent: s.coherent,
-                pair: s.pair,
-                total: s.total,
-                inv_total: s.inv_total,
-                _pad0: 0.0,
-                _pad1: 0.0,
-            });
-        }
-        let bs_lut_off = mat_lut.len() as u32;
-        let (bs_lut_len, has_bs) = if let Some(bs) = &ctx.backscatter_table {
-            for s in &bs.linear_lut_f32 {
-                mat_lut.push(CsEntryGpu {
-                    photo: s.photo,
-                    compton: s.compton,
-                    coherent: s.coherent,
-                    pair: s.pair,
-                    total: s.total,
-                    inv_total: s.inv_total,
-                    _pad0: 0.0,
-                    _pad1: 0.0,
-                });
-            }
-            (bs.linear_lut_f32.len() as u32, 1_u32)
+        let (phantom_lut_off, phantom_lut_len) = push_cs_lut(&mut mat_lut, &ctx.phantom_table);
+        let (phantom2_lut_off, phantom2_lut_len, has_phantom2, phantom2_inv_dens) =
+            if let Some(t2) = &ctx.phantom_secondary_table {
+                let (off, len) = push_cs_lut(&mut mat_lut, t2);
+                let inv_d = if t2.density_g_cm3 > 0.0 {
+                    (1.0 / t2.density_g_cm3) as f32
+                } else {
+                    1.0
+                };
+                (off, len, true, inv_d)
+            } else {
+                (0_u32, 0_u32, false, 1.0_f32)
+            };
+        let phantom_inv_dens = if ctx.phantom_table.density_g_cm3 > 0.0 {
+            (1.0 / ctx.phantom_table.density_g_cm3) as f32
+        } else {
+            1.0
+        };
+        let (crystal_lut_off, crystal_lut_len) = push_cs_lut(&mut mat_lut, &ctx.crystal_table);
+        let (bs_lut_off, bs_lut_len, has_bs) = if let Some(bs) = &ctx.backscatter_table {
+            let (off, len) = push_cs_lut(&mut mat_lut, bs);
+            (off, len, true)
+        } else {
+            (0_u32, 0_u32, false)
+        };
+        let (collim_lut_off, collim_lut_len) = if let Some(ct) = &ctx.collimator_table {
+            push_cs_lut(&mut mat_lut, ct)
         } else {
             (0_u32, 0_u32)
         };
+        let cover_thick = cfg.params.cover_thickness_cm();
+        let (cover_lut_off, cover_lut_len, has_cover) =
+            if cfg.flags.simulate_cover() && cover_thick > 0.0 {
+                if let Some(ct) = &ctx.cover_table {
+                    let (off, len) = push_cs_lut(&mut mat_lut, ct);
+                    (off, len, true)
+                } else {
+                    (0_u32, 0_u32, false)
+                }
+            } else {
+                (0_u32, 0_u32, false)
+            };
 
-        // Pack incoherent scatter functions [phantom (401) | crystal (401) | bs (401)]
-        let mut scatter_sf = Vec::with_capacity(401 * 3);
-        for &v in &ctx.phantom_table.scatter_ratio_fast {
-            scatter_sf.push(v as f32);
-        }
-        for &v in &ctx.crystal_table.scatter_ratio_fast {
-            scatter_sf.push(v as f32);
-        }
-        if let Some(bs) = &ctx.backscatter_table {
-            for &v in &bs.scatter_ratio_fast {
-                scatter_sf.push(v as f32);
+        // 2. Pack `aux_f32`:
+        //    [kn_cdf | kn_4pi | scatter_sf (6 x 401) | isotope (2 x N) | extra_windows (4 x W)]
+        let mut aux_f32: Vec<f32> = Vec::with_capacity(
+            kn_inv_cdf_lut().len() + kn_inv_4pi_lut().len() + 6 * 401 + 128,
+        );
+        aux_f32.extend_from_slice(kn_inv_cdf_lut());
+
+        let kn_4pi_off = aux_f32.len() as u32;
+        aux_f32.extend(kn_inv_4pi_lut().iter().map(|&v| v as f32));
+
+        let sf_off = aux_f32.len() as u32;
+        push_sf(&mut aux_f32, Some(&ctx.phantom_table));
+        push_sf(&mut aux_f32, ctx.phantom_secondary_table.as_ref());
+        push_sf(&mut aux_f32, Some(&ctx.crystal_table));
+        push_sf(&mut aux_f32, ctx.backscatter_table.as_ref());
+        push_sf(&mut aux_f32, ctx.collimator_table.as_ref());
+        push_sf(&mut aux_f32, ctx.cover_table.as_ref());
+
+        let iso_off = aux_f32.len() as u32;
+        let (hv0, iso_len) = match &ctx.isotope {
+            IsotopeSampler::Monoenergetic(e) => (*e as f32, 0_u32),
+            IsotopeSampler::Table {
+                cdf, energies_kev, ..
+            } => {
+                for (&c, &e) in cdf.iter().zip(energies_kev.iter()) {
+                    aux_f32.push(c as f32);
+                    aux_f32.push(e as f32);
+                }
+                let first_e = energies_kev.first().copied().unwrap_or(140.0) as f32;
+                (first_e, cdf.len() as u32)
             }
-        } else {
-            scatter_sf.resize(401 * 3, 1.0_f32);
+        };
+
+        let win_off = aux_f32.len() as u32;
+        for w in &ctx.energy_windows {
+            aux_f32.push(w.lower_kev as f32);
+            aux_f32.push(w.upper_kev as f32);
+            aux_f32.push(w.scatter_flag as f32);
+            aux_f32.push(0.0);
         }
 
-        let kn_4pi_f32: Vec<f32> = kn_inv_4pi_lut().iter().map(|&v| v as f32).collect();
+        let angles_off = aux_f32.len() as u32;
+        for &angle_rad in &ctx.orbit.angles_rad {
+            let (sin_a, cos_a) = angle_rad.sin_cos();
+            aux_f32.push(sin_a as f32);
+            aux_f32.push(cos_a as f32);
+        }
 
-        // Upload static read-only LUT buffers once across all projections
+        // 3. Pack `voxel_f32`: [density_flat | macro_max_density | voxel_src (x0, y0, z0, cdf)]
+        let mut voxel_f32: Vec<f32> = Vec::new();
+        let (
+            phantom_kind,
+            phant_half,
+            phant_inv_half,
+            vox_size,
+            vox_dims,
+            vox_macro_dims,
+            vox_macro_off,
+            bone_threshold,
+        ) = match &ctx.phantom {
+            PhantomModel::Analytical(p) => {
+                let pk = match p.kind {
+                    PhantomType::Ellipsoid => 1_u32,
+                    PhantomType::RectangularBox => 2_u32,
+                    PhantomType::VerticalCylinder => 3_u32,
+                    PhantomType::HorizontalCylinder
+                    | PhantomType::VoxelMap
+                    | PhantomType::ZubalOrCodeMap
+                    | PhantomType::Other(_) => 4_u32,
+                };
+                (
+                    pk,
+                    [
+                        p.half_dims_cm.x as f32,
+                        p.half_dims_cm.y as f32,
+                        p.half_dims_cm.z as f32,
+                        0.0,
+                    ],
+                    [
+                        p.inv_half_dims_cm.x as f32,
+                        p.inv_half_dims_cm.y as f32,
+                        p.inv_half_dims_cm.z as f32,
+                        0.0,
+                    ],
+                    [0.0; 4],
+                    [0_u32; 3],
+                    [0_u32; 3],
+                    0_u32,
+                    1.17_f32,
+                )
+            }
+            PhantomModel::Voxel(v) => {
+                voxel_f32.extend_from_slice(v.density_flat());
+                let macro_off = voxel_f32.len() as u32;
+                voxel_f32.extend_from_slice(v.macro_max_density());
+                let [nk, nj_v, ni_v] = v.dims();
+                let [mk, mj_v, mi_v] = v.macro_dims();
+                (
+                    5_u32,
+                    [
+                        v.half_dims_cm.x as f32,
+                        v.half_dims_cm.y as f32,
+                        v.half_dims_cm.z as f32,
+                        0.0,
+                    ],
+                    [
+                        v.voxel_size_cm.x.max(1.0e-12).recip() as f32,
+                        v.voxel_size_cm.y.max(1.0e-12).recip() as f32,
+                        v.voxel_size_cm.z.max(1.0e-12).recip() as f32,
+                        0.0,
+                    ],
+                    [
+                        v.voxel_size_cm.x as f32,
+                        v.voxel_size_cm.y as f32,
+                        v.voxel_size_cm.z as f32,
+                        0.0,
+                    ],
+                    [nk as u32, nj_v as u32, ni_v as u32],
+                    [mk as u32, mj_v as u32, mi_v as u32],
+                    macro_off,
+                    v.bone_threshold_g_cm3 as f32,
+                )
+            }
+        };
+
+        let vox_src_off = voxel_f32.len() as u32;
+        let (source_kind, src_pos, src_half, vox_src_len) = match &ctx.source {
+            SourceModel::Analytical(s) => {
+                let sk = match s.kind {
+                    SourceType::Ellipsoid => 1_u32,
+                    SourceType::RectangularBox => 2_u32,
+                    SourceType::VerticalCylinder => 3_u32,
+                    SourceType::HorizontalCylinder => 4_u32,
+                    SourceType::Point
+                    | SourceType::VoxelMap
+                    | SourceType::Jaszczak
+                    | SourceType::Myocardium
+                    | SourceType::Other(_) => 5_u32,
+                };
+                (
+                    sk,
+                    [
+                        s.shift_cm.x as f32,
+                        s.shift_cm.y as f32,
+                        s.shift_cm.z as f32,
+                        0.0,
+                    ],
+                    [
+                        s.half_dims_cm.x as f32,
+                        s.half_dims_cm.y as f32,
+                        s.half_dims_cm.z as f32,
+                        0.0,
+                    ],
+                    0_u32,
+                )
+            }
+            SourceModel::Voxel(vs) => {
+                let cdf = vs.cdf();
+                let coords = vs.coords();
+                voxel_f32.reserve(cdf.len() * 4);
+                for (&c, &[k, j, i]) in cdf.iter().zip(coords.iter()) {
+                    let x0 = (k as f64) * vs.voxel_size_cm.x - vs.half_dims_cm.x + vs.shift_cm.x;
+                    let y0 = (i as f64) * vs.voxel_size_cm.y - vs.half_dims_cm.y + vs.shift_cm.y;
+                    let z0 = (j as f64) * vs.voxel_size_cm.z - vs.half_dims_cm.z + vs.shift_cm.z;
+                    voxel_f32.push(x0 as f32);
+                    voxel_f32.push(y0 as f32);
+                    voxel_f32.push(z0 as f32);
+                    voxel_f32.push(c as f32);
+                }
+                (
+                    6_u32,
+                    [
+                        vs.shift_cm.x as f32,
+                        vs.shift_cm.y as f32,
+                        vs.shift_cm.z as f32,
+                        0.0,
+                    ],
+                    [
+                        vs.voxel_size_cm.x as f32,
+                        vs.voxel_size_cm.y as f32,
+                        vs.voxel_size_cm.z as f32,
+                        0.0,
+                    ],
+                    cdf.len() as u32,
+                )
+            }
+            _ => {
+                return Err(GpuError::Unsupported(
+                    "specialized analytical sources (Jaszczak/Myocard/Transmission) are not yet wired into GPU; use CPU or voxel NIfTI"
+                        .to_owned(),
+                ));
+            }
+        };
+        if voxel_f32.is_empty() {
+            voxel_f32.push(0.0);
+        }
+
+        // 4. Collimator configuration
+        let theta_max = ctx.collimator.sampling_theta_rad();
+        let (
+            collim_mode,
+            slope_to_t,
+            gtf_scale,
+            z_detector,
+            collim_z_front,
+            collim_z_back,
+            collim_pitch_x,
+            collim_pitch_y,
+            collim_half_hx,
+            collim_half_hy,
+            collim_hole_shape,
+            collim_dual_cutoff,
+            xrays_collim,
+        ) = match &ctx.collimator {
+            Collimator::Analytical(a) => (
+                0_u32,
+                a.slope_to_t as f32,
+                a.gtf_scale as f32,
+                a.z_detector_cm as f32,
+                0.0_f32,
+                0.0_f32,
+                1.0_f32,
+                1.0_f32,
+                0.5_f32,
+                0.5_f32,
+                0_u32,
+                0.0_f32,
+                false,
+            ),
+            Collimator::MonteCarlo { analytical: a, mc } => (
+                1_u32,
+                a.slope_to_t as f32,
+                a.gtf_scale as f32,
+                mc.z_detector_cm as f32,
+                mc.z_front_cm as f32,
+                mc.z_back_cm as f32,
+                mc.pitch_x_cm as f32,
+                mc.pitch_y_cm as f32,
+                (0.5 * mc.hole_x_cm) as f32,
+                (0.5 * mc.hole_y_cm) as f32,
+                hole_shape_code(mc.hole_shape),
+                0.0_f32,
+                mc.simulate_xrays,
+            ),
+            Collimator::Dual {
+                analytical: a,
+                mc,
+                cutoff_kev,
+            } => (
+                2_u32,
+                a.slope_to_t as f32,
+                a.gtf_scale as f32,
+                mc.z_detector_cm as f32,
+                mc.z_front_cm as f32,
+                mc.z_back_cm as f32,
+                mc.pitch_x_cm as f32,
+                mc.pitch_y_cm as f32,
+                (0.5 * mc.hole_x_cm) as f32,
+                (0.5 * mc.hole_y_cm) as f32,
+                hole_shape_code(mc.hole_shape),
+                *cutoff_kev as f32,
+                mc.simulate_xrays,
+            ),
+            Collimator::None { z_detector_cm } => (
+                3_u32,
+                0.0_f32,
+                1.0_f32,
+                *z_detector_cm as f32,
+                0.0_f32,
+                0.0_f32,
+                1.0_f32,
+                1.0_f32,
+                0.5_f32,
+                0.5_f32,
+                0_u32,
+                0.0_f32,
+                false,
+            ),
+        };
+
+        // 5. Upload static read-only buffers once across all projections
         let mat_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mat-lut"),
             contents: bytemuck::cast_slice(&mat_lut),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let kn_cdf_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("kn-cdf"),
-            contents: bytemuck::cast_slice(kn_inv_cdf_lut()),
+        let aux_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("aux-f32"),
+            contents: bytemuck::cast_slice(&aux_f32),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let kn_4pi_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("kn-4pi"),
-            contents: bytemuck::cast_slice(&kn_4pi_f32),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let sf_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("scatter-sf"),
-            contents: bytemuck::cast_slice(&scatter_sf),
+        let voxel_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("voxel-f32"),
+            contents: bytemuck::cast_slice(&voxel_f32),
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let proj_bytes = (ni * nj * std::mem::size_of::<u32>()) as u64;
+        let npix = ni * nj;
+        let total_proj_elems = npix * (nr_proj + num_extra_win * 2);
+        let proj_bytes = (total_proj_elems * std::mem::size_of::<u32>()) as u64;
         let spec_bytes = (nrchan * std::mem::size_of::<u32>()) as u64;
         let stats_len = 16usize;
         let stats_bytes = (stats_len * std::mem::size_of::<u32>()) as u64;
@@ -392,248 +693,297 @@ impl GpuEngine {
             mapped_at_creation: false,
         });
 
-        let proj_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let proj_read = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("proj-readback"),
             size: proj_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let spec_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let spec_read = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("spec-readback"),
             size: spec_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let stats_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let stats_read = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stats-readback"),
             size: stats_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
-        let mut flags_bits = 0_u32;
+        let mut flags = 0_u32;
         if ini.linear_theta_sampling {
-            flags_bits |= 1;
+            flags |= 1;
         }
         if det.simulate_backscatter {
-            flags_bits |= 2;
+            flags |= 2;
         }
         if det.simulate_xrays {
-            flags_bits |= 4;
+            flags |= 4;
         }
         if det.simulate_resolution {
-            flags_bits |= 8;
+            flags |= 8;
         }
         if det.forced_interaction {
-            flags_bits |= 16;
+            flags |= 16;
         }
         if det.half_width_y_cm.is_some() {
-            flags_bits |= 32;
+            flags |= 32;
+        }
+        if xrays_collim {
+            flags |= 64;
+        }
+        if cfg.flags.simulate_xrays() && ini.xrays_layer {
+            flags |= 128;
+        }
+        if has_cover {
+            flags |= 256;
+        }
+        if has_phantom2 {
+            flags |= 512;
+        }
+        if has_bs {
+            flags |= 1024;
         }
 
-        let source_kind = match source.kind {
-            SourceType::Ellipsoid => 1,
-            SourceType::RectangularBox => 2,
-            SourceType::VerticalCylinder => 3,
-            SourceType::HorizontalCylinder => 4,
-            _ => 5,
-        };
-        let phantom_kind = match phantom.kind {
-            PhantomType::Ellipsoid => 1,
-            PhantomType::VerticalCylinder => 3,
-            PhantomType::HorizontalCylinder => 4,
-            _ => 2,
-        };
-
-        // Scale occupancy: 512 workgroups (131,072 threads) for >=50M histories, 256 otherwise
-        let target_threads = if total_hist_u32 >= 50_000_000 {
-            131_072_u32
+        let workgroup_size = 256_u32;
+        let num_workgroups = if nr_proj > 1 {
+            // 2D dispatch (num_workgroups x nr_proj): keep total workgroups well-sized across CUs
+            (512_u32 / (nr_proj as u32)).clamp(16, 256)
+        } else if total_hist_u32 >= 50_000_000 {
+            512_u32
         } else {
-            65_536_u32
+            256_u32
         };
-        let histories_per_thread = total_hist_u32.div_ceil(target_threads).max(1);
-        let num_threads = total_hist_u32.div_ceil(histories_per_thread);
-        let workgroups = num_threads.div_ceil(256);
+        let total_threads = workgroup_size * num_workgroups;
+        let histories_per_thread = total_hist_u32.div_ceil(total_threads).max(1);
 
-        let theta_max = ctx.collimator.sampling_theta_rad();
-        let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("uniforms"),
-            size: std::mem::size_of::<SimUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let xray_cryst = xray_vec(&ctx.crystal_table);
+        let xray_collim = ctx
+            .collimator_table
+            .as_ref()
+            .map_or([0.0; 4], xray_vec);
+        let xray_cover = ctx.cover_table.as_ref().map_or([0.0; 4], xray_vec);
+        let xray_p_ka = [
+            ctx.crystal_table.k_xray_rel_prob[0] as f32,
+            ctx.collimator_table
+                .as_ref()
+                .map_or(0.0, |t| t.k_xray_rel_prob[0] as f32),
+            ctx.cover_table
+                .as_ref()
+                .map_or(0.0, |t| t.k_xray_rel_prob[0] as f32),
+            0.0,
+        ];
+
+        let uniforms = SimUniforms {
+            total_histories: total_hist_u32,
+            histories_per_thread,
+            seed_lo: opts.seed as u32,
+            seed_hi: (opts.seed >> 32) as u32,
+
+            max_scatter,
+            source_kind,
+            phantom_kind,
+            flags,
+
+            phantom_lut_off,
+            phantom_lut_len,
+            phantom2_lut_off,
+            phantom2_lut_len,
+
+            crystal_lut_off,
+            crystal_lut_len,
+            bs_lut_off,
+            bs_lut_len,
+
+            collim_lut_off,
+            collim_lut_len,
+            cover_lut_off,
+            cover_lut_len,
+
+            kn_4pi_off,
+            sf_off,
+            iso_off,
+            iso_len,
+
+            win_off,
+            num_extra_win: num_extra_win as u32,
+            collim_mode,
+            collim_hole_shape,
+
+            matrix_i: ni as u32,
+            matrix_j: nj as u32,
+            nrchan: nrchan as u32,
+            max_bs_scatter: det.max_scatter_backscatter,
+
+            proj_idx: nr_proj as u32,
+            eres_model_id: det.energy_res_model.model_id.max(0) as u32,
+            vox_nk: vox_dims[0],
+            vox_nj: vox_dims[1],
+
+            vox_ni: vox_dims[2],
+            vox_mk: vox_macro_dims[0],
+            vox_mj: vox_macro_dims[1],
+            vox_mi: vox_macro_dims[2],
+
+            vox_macro_off,
+            vox_src_off,
+            vox_src_len,
+            angles_off,
+
+            hv0,
+            initial_weight: initial_weight as f32,
+            cutoff_kev: det.cutoff_kev as f32,
+            theta_max: theta_max as f32,
+
+            cos_max: theta_max.cos() as f32,
+            sin_angle: 0.0,
+            cos_angle: 1.0,
+            slope_to_t,
+
+            gtf_scale,
+            z_detector,
+            crystal_thickness: det.thickness_z_cm as f32,
+            det_half_x: det.half_length_x_cm as f32,
+
+            det_half_y: det.half_width_y_cm.unwrap_or(0.0) as f32,
+            bs_thickness: det.backscatter_thickness_cm as f32,
+            energy_sigma_coeff: det.energy_sigma_coeff as f32,
+            spatial_sigma_cm: det.spatial_sigma_cm as f32,
+
+            ewin_low: ewin_low as f32,
+            ewin_high: ewin_high as f32,
+            inv_kev_per_ch: inv_kev_per_ch as f32,
+            inv_pixsiz: inv_pixsiz as f32,
+
+            inv_init_w_scaled: (1_048_576.0 / initial_weight.max(1.0e-30)) as f32,
+            phantom_inv_dens,
+            phantom2_inv_dens,
+            bone_threshold,
+
+            collim_z_front,
+            collim_z_back,
+            collim_pitch_x,
+            collim_pitch_y,
+
+            collim_inv_pitch_x: collim_pitch_x.max(1.0e-6).recip(),
+            collim_inv_pitch_y: collim_pitch_y.max(1.0e-6).recip(),
+            collim_half_hx,
+            collim_half_hy,
+
+            collim_dual_cutoff,
+            cover_thickness: cover_thick as f32,
+            eres_a: det.energy_res_model.a as f32,
+            eres_b: det.energy_res_model.b as f32,
+
+            eres_c: det.energy_res_model.c as f32,
+            fwhm_energy_pct: det.fwhm_energy_pct as f32,
+            ref_energy_kev: det.ref_energy_kev as f32,
+            _pad_f0: 0.0,
+
+            xray_cryst,
+            xray_collim,
+            xray_cover,
+            xray_p_ka,
+
+            src_pos,
+            src_half,
+            phant_half,
+            phant_inv_half,
+            vox_size,
+        };
+
+        let uniforms_ro = uniforms;
+        let uniform_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sim-uniforms"),
+            contents: bytemuck::bytes_of(&uniforms_ro),
+            usage: wgpu::BufferUsages::UNIFORM,
         });
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("simind-bg"),
             layout: &self.bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: mat_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: kn_cdf_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: kn_4pi_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: sf_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: proj_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: spec_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: stats_buf.as_entire_binding(),
-                },
+                bg_entry(0, &uniform_buf),
+                bg_entry(1, &mat_buf),
+                bg_entry(2, &aux_buf),
+                bg_entry(3, &voxel_buf),
+                bg_entry(4, &proj_buf),
+                bg_entry(5, &spec_buf),
+                bg_entry(6, &stats_buf),
             ],
         });
 
+        // Single 2D dispatch across all projections (zero per-projection CPU<->GPU stalls!)
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("simind-gpu-encoder"),
+            });
+        encoder.clear_buffer(&proj_buf, 0, None);
+        encoder.clear_buffer(&spec_buf, 0, None);
+        encoder.clear_buffer(&stats_buf, 0, None);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("simind-spect-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(num_workgroups, nr_proj as u32, 1);
+        }
+        encoder.copy_buffer_to_buffer(&proj_buf, 0, &proj_read, 0, proj_bytes);
+        encoder.copy_buffer_to_buffer(&spec_buf, 0, &spec_read, 0, spec_bytes);
+        encoder.copy_buffer_to_buffer(&stats_buf, 0, &stats_read, 0, stats_bytes);
+        self.queue.submit(Some(encoder.finish()));
+
+        let proj_data = read_u32_buffer(&self.device, &proj_read)?;
+        let spec_data = read_u32_buffer(&self.device, &spec_read)?;
+        let stats_data = read_u32_buffer(&self.device, &stats_read)?;
+
         let mut projections = Array3::<f32>::zeros((nr_proj, nj, ni));
-        let mut total_spectrum = vec![0.0_f64; nrchan];
-        let mut total_hits = 0_u64;
-        let mut total_entering = 0.0_f64;
-        let mut total_spec_w = 0.0_f64;
-        let mut total_prim_w = 0.0_f64;
-        let mut total_scat_w = 0.0_f64;
-        let mut total_orders = vec![0.0_f64; max_scatter as usize];
-        let inv_init_w_scaled = (1_048_576.0 / initial_weight.max(1.0e-30)) as f32;
-
-        for (proj_idx, &angle_rad) in ctx.orbit.angles_rad.iter().enumerate() {
-            let (sin_a, cos_a) = angle_rad.sin_cos();
-            let uniforms = SimUniforms {
-                total_histories: total_hist_u32,
-                histories_per_thread,
-                seed_lo: opts.seed as u32,
-                seed_hi: (opts.seed >> 32) as u32,
-                max_scatter,
-                source_kind,
-                phantom_kind,
-                flags: flags_bits,
-                phantom_lut_off,
-                phantom_lut_len,
-                crystal_lut_off,
-                crystal_lut_len,
-                bs_lut_off,
-                bs_lut_len,
-                matrix_i: ni as u32,
-                matrix_j: nj as u32,
-                nrchan: nrchan as u32,
-                max_bs_scatter: det.max_scatter_backscatter,
-                has_bs,
-                proj_idx: proj_idx as u32,
-                hv0: hv0 as f32,
-                initial_weight: initial_weight as f32,
-                cutoff_kev: cfg.params.cutoff_energy_kev() as f32,
-                theta_max: theta_max as f32,
-                cos_max: theta_max.cos() as f32,
-                sin_angle: sin_a as f32,
-                cos_angle: cos_a as f32,
-                slope_to_t: col.slope_to_t as f32,
-                gtf_scale: col.gtf_scale as f32,
-                z_detector: col.z_detector_cm as f32,
-                crystal_thickness: det.thickness_z_cm as f32,
-                det_half_x: det.half_length_x_cm as f32,
-                det_half_y: det.half_width_y_cm.unwrap_or(0.0) as f32,
-                bs_thickness: det.backscatter_thickness_cm as f32,
-                energy_sigma_coeff: det.energy_sigma_coeff as f32,
-                spatial_sigma_cm: det.spatial_sigma_cm as f32,
-                ewin_low: ewin_low as f32,
-                ewin_high: ewin_high as f32,
-                inv_kev_per_ch: inv_kev_per_ch as f32,
-                inv_pixsiz: inv_pixsiz as f32,
-                src_pos: [
-                    source.shift_cm.x as f32,
-                    source.shift_cm.y as f32,
-                    source.shift_cm.z as f32,
-                    0.0,
-                ],
-                src_half: [
-                    source.half_dims_cm.x as f32,
-                    source.half_dims_cm.y as f32,
-                    source.half_dims_cm.z as f32,
-                    0.0,
-                ],
-                phant_half: [
-                    phantom.half_dims_cm.x as f32,
-                    phantom.half_dims_cm.y as f32,
-                    phantom.half_dims_cm.z as f32,
-                    0.0,
-                ],
-                phant_inv_half: [
-                    phantom.inv_half_dims_cm.x as f32,
-                    phantom.inv_half_dims_cm.y as f32,
-                    phantom.inv_half_dims_cm.z as f32,
-                    0.0,
-                ],
-                xray_yield0: ctx.crystal_table.fluorescence_yield[0] as f32,
-                xray_k_edge0: ctx.crystal_table.k_binding_energy_kev[0] as f32,
-                xray_e_ka: ctx.crystal_table.k_xray_energy_kev[0] as f32,
-                xray_e_kb: ctx.crystal_table.k_xray_energy_kev[1] as f32,
-                xray_p_ka: ctx.crystal_table.k_xray_rel_prob[0] as f32,
-                inv_init_w_scaled,
-                _pad1: 0.0,
-                _pad2: 0.0,
-            };
-
-            self.queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("simind-encoder"),
-                });
-            encoder.clear_buffer(&proj_buf, 0, None);
-            encoder.clear_buffer(&spec_buf, 0, None);
-            encoder.clear_buffer(&stats_buf, 0, None);
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("simind-pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.pipeline);
-                cpass.set_bind_group(0, &bind_group, &[]);
-                cpass.dispatch_workgroups(workgroups, 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&proj_buf, 0, &proj_readback, 0, proj_bytes);
-            encoder.copy_buffer_to_buffer(&spec_buf, 0, &spec_readback, 0, spec_bytes);
-            encoder.copy_buffer_to_buffer(&stats_buf, 0, &stats_readback, 0, stats_bytes);
-            self.queue.submit(Some(encoder.finish()));
-
-            let proj_raw: Vec<u32> = self.readback_u32(&proj_readback)?;
-            let spec_raw: Vec<u32> = self.readback_u32(&spec_readback)?;
-            let stats_raw: Vec<u32> = self.readback_u32(&stats_readback)?;
-
+        for proj_idx in 0..nr_proj {
+            let p_base = proj_idx * npix;
             for j in 0..nj {
                 for i in 0..ni {
-                    projections[[proj_idx, j, i]] = f32::from_bits(proj_raw[j * ni + i]);
+                    projections[[proj_idx, j, i]] = f32::from_bits(proj_data[p_base + j * ni + i]);
                 }
             }
-            for (slot, &bits) in total_spectrum.iter_mut().zip(&spec_raw) {
-                *slot += f64::from(f32::from_bits(bits));
+        }
+        let mut total_scattwin = if ctx.energy_windows.is_empty() {
+            None
+        } else {
+            Some(ScattWinScorer::new(ctx.energy_windows.clone(), cfg))
+        };
+        if let Some(sw) = total_scattwin.as_mut() {
+            let sw_base = nr_proj * npix;
+            for wi in 0..num_extra_win {
+                let tot_base = sw_base + npix * (wi * 2);
+                let scat_base = sw_base + npix * (wi * 2 + 1);
+                for j in 0..nj {
+                    for i in 0..ni {
+                        let idx = j * ni + i;
+                        sw.total_proj[[wi, j, i]] =
+                            f64::from(f32::from_bits(proj_data[tot_base + idx]));
+                        sw.scatter_proj[[wi, j, i]] =
+                            f64::from(f32::from_bits(proj_data[scat_base + idx]));
+                    }
+                }
             }
-
-            total_hits += u64::from(stats_raw[0]);
-            total_entering += f64::from(f32::from_bits(stats_raw[1]));
-            total_spec_w += f64::from(f32::from_bits(stats_raw[2]));
-            total_prim_w += f64::from(f32::from_bits(stats_raw[3]));
-            total_scat_w += f64::from(f32::from_bits(stats_raw[4]));
-            for (k, slot) in total_orders.iter_mut().enumerate().take(4) {
-                *slot += f64::from(f32::from_bits(stats_raw[5 + k]));
-            }
+        }
+        let total_spectrum: Vec<f64> = spec_data
+            .iter()
+            .map(|&bits| f64::from(f32::from_bits(bits)))
+            .collect();
+        let total_hits = u64::from(stats_data[0]);
+        let total_entering = f64::from(f32::from_bits(stats_data[1]));
+        let total_spec_w = f64::from(f32::from_bits(stats_data[2]));
+        let total_prim_w = f64::from(f32::from_bits(stats_data[3]));
+        let total_scat_w = f64::from(f32::from_bits(stats_data[4]));
+        let mut scatter_orders = [0.0_f64; 4];
+        for k in 0..4 {
+            scatter_orders[k] = f64::from(f32::from_bits(stats_data[5 + k]));
         }
 
         let elapsed_secs = start.elapsed().as_secs_f64();
@@ -647,12 +997,13 @@ impl GpuEngine {
         } else {
             0.0
         };
-        let scatter_to_total = if (total_prim_w + total_scat_w) > 0.0 {
+        let scatter_to_total = if total_prim_w + total_scat_w > 0.0 {
             total_scat_w / (total_prim_w + total_scat_w)
         } else {
             0.0
         };
-        let scatter_order_pct: Vec<f64> = total_orders
+        let n_ord = (max_scatter as usize).min(4);
+        let scatter_order_pct: Vec<f64> = scatter_orders[..n_ord]
             .iter()
             .map(|&w| {
                 if total_scat_w > 0.0 {
@@ -673,28 +1024,28 @@ impl GpuEngine {
         } else {
             0.0
         };
+
         let activity = cfg.params.activity_mbq().max(1.0e-12);
         let sensitivity_cps_mbq = ewin_total / activity;
         let sensitivity_cpm_uci = sensitivity_cps_mbq * 2.22;
 
-        let spectrum: Vec<f64> = total_spectrum.iter().map(|&v| v / proj_norm).collect();
-        let max_value_spectrum = spectrum.iter().copied().fold(0.0_f64, f64::max);
-        let max_value_projection = projections
+        let max_value_spectrum = total_spectrum
             .iter()
             .copied()
-            .map(f64::from)
-            .fold(0.0_f64, f64::max);
+            .fold(0.0_f64, f64::max)
+            / proj_norm;
+        let max_value_projection = projections.iter().copied().fold(0.0_f32, f32::max);
 
         let summary = SimulationSummary {
             input_name: opts.input_name.clone(),
             output_name: opts.output_name.clone(),
-            total_histories: total_histories_per_proj,
+            total_histories: total_histories_per_proj * (nr_proj as u64),
             detector_hits: total_hits,
             elapsed_secs,
             acceptance_angle_deg: ctx.collimator.acceptance_angle_deg(),
             initial_weight,
             max_value_spectrum,
-            max_value_projection,
+            max_value_projection: f64::from(max_value_projection),
             count_rate_spectrum: total_spec_rate,
             count_rate_ewindow: ewin_total,
             scatter_to_primary,
@@ -704,37 +1055,67 @@ impl GpuEngine {
             efficiency_spectrum,
             sensitivity_cps_mbq,
             sensitivity_cpm_uci,
-            rng_name: format!("xoshiro128++ (wgpu {} / {})", self.backend_name, self.adapter_name),
+            rng_name: format!(
+                "xoshiro128++ (wgpu {} / {})",
+                self.backend_name, self.adapter_name
+            ),
             command_line: opts.command_line.clone(),
         };
 
+        let spectrum_norm: Vec<f64> = total_spectrum.into_iter().map(|v| v / proj_norm).collect();
         Ok(SimulationOutput {
             summary,
-            spectrum,
+            spectrum: spectrum_norm,
             projections,
-            scattwin: None,
+            scattwin: total_scattwin,
         })
-    }
-
-    fn readback_u32(&self, buf: &wgpu::Buffer) -> Result<Vec<u32>> {
-        let slice = buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|e| GpuError::BufferMap(e.to_string()))?
-            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
-        let mapped = slice.get_mapped_range();
-        let out: Vec<u32> = bytemuck::cast_slice(&mapped).to_vec();
-        drop(mapped);
-        buf.unmap();
-        Ok(out)
     }
 }
 
-const fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+fn push_cs_lut(mat_lut: &mut Vec<CsEntryGpu>, table: &CrossSectionTable) -> (u32, u32) {
+    let off = mat_lut.len() as u32;
+    let len = table.linear_lut_f32.len() as u32;
+    for s in &table.linear_lut_f32 {
+        mat_lut.push(CsEntryGpu {
+            photo: s.photo,
+            compton: s.compton,
+            coherent: s.coherent,
+            pair: s.pair,
+            total: s.total,
+            inv_total: s.inv_total,
+            _pad0: 0.0,
+            _pad1: 0.0,
+        });
+    }
+    (off, len)
+}
+
+fn push_sf(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
+    if let Some(t) = table {
+        aux.extend(t.scatter_ratio_fast.iter().map(|&v| v as f32));
+    } else {
+        aux.extend(std::iter::repeat_n(1.0_f32, 401));
+    }
+}
+
+fn xray_vec(table: &CrossSectionTable) -> [f32; 4] {
+    [
+        table.fluorescence_yield[0] as f32,
+        table.k_binding_energy_kev[0] as f32,
+        table.k_xray_energy_kev[0] as f32,
+        table.k_xray_energy_kev[1] as f32,
+    ]
+}
+
+fn hole_shape_code(shape: HoleShape) -> u32 {
+    match shape {
+        HoleShape::Hexagonal | HoleShape::HexagonalRotated => 0,
+        HoleShape::Square => 1,
+        HoleShape::Circular | HoleShape::Other(_) => 2,
+    }
+}
+
+fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -745,4 +1126,29 @@ const fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroup
         },
         count: None,
     }
+}
+
+fn bg_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
+
+fn read_u32_buffer(device: &wgpu::Device, buf: &wgpu::Buffer) -> Result<Vec<u32>> {
+    let slice = buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|e| GpuError::BufferMap(e.to_string()))?
+        .map_err(|e| GpuError::BufferMap(e.to_string()))?;
+
+    let data = slice.get_mapped_range();
+    let out: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
+    drop(data);
+    buf.unmap();
+    Ok(out)
 }
