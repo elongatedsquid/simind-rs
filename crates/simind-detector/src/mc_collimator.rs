@@ -3,14 +3,16 @@
 
 use crate::collimator::AnalyticalCollimator;
 use simind_core::{
-    CollimatorRoutine, CrossSectionTable, HoleShape, IniConfig, InteractionKind, Photon, SimConfig,
-    SimRng,
+    fast_ln, CollimatorRoutine, CrossSectionTable, HoleShape, IniConfig, InteractionKind, Photon,
+    SimConfig, SimRng,
 };
 use simind_physics::{
-    compton_scatter, rayleigh_scatter, rotate_direction, sample_interaction, sample_isotropic,
-    sample_k_xray,
+    compton_scatter_trig_lut, kn_inv_cdf_lut, rayleigh_scatter, rotate_direction_trig,
+    sample_interaction, sample_isotropic, sample_k_xray,
 };
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::PI;
+
+const HALF_SQRT3: f64 = 0.866_025_403_784_438_6;
 
 /// Full Monte Carlo parallel-hole collimator ray-tracer (`collim_1_`).
 #[derive(Debug, Clone)]
@@ -23,6 +25,10 @@ pub struct MonteCarloCollimator {
     pub hole_y_cm: f64,
     pub pitch_x_cm: f64,
     pub pitch_y_cm: f64,
+    inv_pitch_x: f64,
+    inv_pitch_y: f64,
+    half_hole_x: f64,
+    half_hole_y: f64,
     pub simulate_xrays: bool,
     pub exclude_mask: u8,
     pub cutoff_kev: f64,
@@ -61,6 +67,8 @@ impl MonteCarloCollimator {
             _ => (hole_x_cm + sx, hole_y_cm + sy),
         };
 
+        let pitch_x_cm = pitch_x_cm.max(1.0e-6);
+        let pitch_y_cm = pitch_y_cm.max(1.0e-6);
         Self {
             z_front_cm,
             z_back_cm,
@@ -68,8 +76,12 @@ impl MonteCarloCollimator {
             hole_shape: p.hole_shape(),
             hole_x_cm,
             hole_y_cm,
-            pitch_x_cm: pitch_x_cm.max(1.0e-6),
-            pitch_y_cm: pitch_y_cm.max(1.0e-6),
+            pitch_x_cm,
+            pitch_y_cm,
+            inv_pitch_x: pitch_x_cm.recip(),
+            inv_pitch_y: pitch_y_cm.recip(),
+            half_hole_x: 0.5 * hole_x_cm,
+            half_hole_y: 0.5 * hole_y_cm,
             simulate_xrays: cfg.flags.simulate_xrays() && ini.xrays_collimator,
             exclude_mask: ini.exclude_interactions[5],
             cutoff_kev: p.cutoff_energy_kev(),
@@ -77,20 +89,19 @@ impl MonteCarloCollimator {
     }
 
     /// Return `true` if `(x, y)` lies inside the solid collimator septa (`outside_hole_`).
-    #[inline]
+    #[inline(always)]
     pub fn in_septa(&self, x: f64, y: f64) -> bool {
+        // Division-free periodic cell wrap into [-pitch/2, +pitch/2)
+        let lx = (x - (x * self.inv_pitch_x).floor() * self.pitch_x_cm) - 0.5 * self.pitch_x_cm;
+        let ly = (y - (y * self.inv_pitch_y).floor() * self.pitch_y_cm) - 0.5 * self.pitch_y_cm;
+
         match self.hole_shape {
             HoleShape::Hexagonal | HoleShape::HexagonalRotated => {
-                // Centered rectangular unit cell containing 2 hex holes:
-                // one at (0, 0) and one at (pitch_x/2, pitch_y/2).
-                let lx = (x.rem_euclid(self.pitch_x_cm)) - 0.5 * self.pitch_x_cm;
-                let ly = (y.rem_euclid(self.pitch_y_cm)) - 0.5 * self.pitch_y_cm;
-                let r_in = 0.5 * self.hole_x_cm;
+                let r_in = self.half_hole_x;
                 let inside_hex = |dx: f64, dy: f64| -> bool {
                     let ax = dx.abs();
                     let ay = dy.abs();
-                    // Regular hexagon with flat-to-flat diameter = hole_x_cm
-                    ax <= r_in && (0.5 * ax + 0.5 * 3.0_f64.sqrt() * ay) <= r_in
+                    ax <= r_in && (0.5 * ax + HALF_SQRT3 * ay) <= r_in
                 };
                 let c2x = if lx >= 0.0 {
                     lx - 0.5 * self.pitch_x_cm
@@ -104,16 +115,9 @@ impl MonteCarloCollimator {
                 };
                 !(inside_hex(lx, ly) || inside_hex(c2x, c2y))
             }
-            HoleShape::Square => {
-                let lx = (x.rem_euclid(self.pitch_x_cm)) - 0.5 * self.pitch_x_cm;
-                let ly = (y.rem_euclid(self.pitch_y_cm)) - 0.5 * self.pitch_y_cm;
-                !(lx.abs() <= 0.5 * self.hole_x_cm && ly.abs() <= 0.5 * self.hole_y_cm)
-            }
+            HoleShape::Square => !(lx.abs() <= self.half_hole_x && ly.abs() <= self.half_hole_y),
             HoleShape::Circular | HoleShape::Other(_) => {
-                let lx = (x.rem_euclid(self.pitch_x_cm)) - 0.5 * self.pitch_x_cm;
-                let ly = (y.rem_euclid(self.pitch_y_cm)) - 0.5 * self.pitch_y_cm;
-                let r = 0.5 * self.hole_x_cm;
-                lx * lx + ly * ly > r * r
+                lx * lx + ly * ly > self.half_hole_x * self.half_hole_x
             }
         }
     }
@@ -141,6 +145,7 @@ impl MonteCarloCollimator {
 
         let mut penetrated = false;
         let mut scattered = false;
+        let kn_cdf = kn_inv_cdf_lut();
 
         for _ in 0..256 {
             if photon.energy_kev <= self.cutoff_kev || photon.weight <= 0.0 {
@@ -150,7 +155,7 @@ impl MonteCarloCollimator {
             if cs.total <= 0.0 {
                 break;
             }
-            let step = -rng.uniform().max(1.0e-30).ln() / cs.total;
+            let step = -fast_ln(rng.uniform().max(1.0e-30)) * cs.inv_total;
             let next_z = photon.pos.z + photon.dir.z * step;
 
             // Exited back of collimator toward detector
@@ -187,15 +192,16 @@ impl MonteCarloCollimator {
                     return false;
                 }
                 InteractionKind::Compton => {
-                    let (cos_t, new_e) =
-                        compton_scatter(photon.energy_kev, collimator_table, rng);
+                    let (cos_t, new_e, c_phi, s_phi) =
+                        compton_scatter_trig_lut(photon.energy_kev, collimator_table, kn_cdf, rng);
                     photon.energy_kev = new_e;
-                    photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                    photon.dir = rotate_direction_trig(photon.dir, cos_t, c_phi, s_phi);
                     scattered = true;
                 }
                 InteractionKind::Rayleigh => {
                     let cos_t = rayleigh_scatter(photon.energy_kev, collimator_table, rng);
-                    photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                    let (c_phi, s_phi) = rng.unit_circle();
+                    photon.dir = rotate_direction_trig(photon.dir, cos_t, c_phi, s_phi);
                     scattered = true;
                 }
                 InteractionKind::PairProduction => return false,

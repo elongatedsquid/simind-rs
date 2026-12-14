@@ -2,7 +2,7 @@
 
 use simind_core::{fast_ln, CrossSectionTable, InteractionKind, Photon, SimRng};
 use simind_physics::{
-    compton_scatter, rayleigh_scatter, rotate_direction_trig, sample_interaction,
+    compton_scatter_trig, rayleigh_scatter, rotate_direction_trig, sample_interaction,
 };
 
 /// Transport a photon that has exited the back of the crystal (`z = z_crystal_back`)
@@ -54,8 +54,8 @@ pub fn transport_backscatter<R: SimRng>(
         match sample_interaction(cs, rng) {
             InteractionKind::Photoelectric | InteractionKind::PairProduction => return false,
             InteractionKind::Compton => {
-                let (cos_t, new_e) = compton_scatter(photon.energy_kev, table, rng);
-                let (c_phi, s_phi) = rng.unit_circle();
+                let (cos_t, new_e, c_phi, s_phi) =
+                    compton_scatter_trig(photon.energy_kev, table, rng);
                 photon.energy_kev = new_e;
                 photon.dir = rotate_direction_trig(photon.dir, cos_t, c_phi, s_phi);
                 photon.backscatter_order += 1;
