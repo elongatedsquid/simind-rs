@@ -3,13 +3,13 @@
 use crate::backscatter::transport_backscatter;
 use glam::DVec3;
 use simind_core::{
-    CrossSectionTable, EnergyResModel, IniConfig, InteractionKind, Photon, SimConfig, SimRng,
+    fast_exp, fast_ln, CrossSectionTable, EnergyResModel, IniConfig, InteractionKind, Photon,
+    SimConfig, SimRng,
 };
 use simind_physics::{
-    compton_scatter, pair_production_photon, rayleigh_scatter, rotate_direction,
+    compton_scatter, pair_production_photon, rayleigh_scatter, rotate_direction_trig,
     sample_interaction, sample_isotropic, sample_k_xray, ELECTRON_REST_MASS_KEV,
 };
-use std::f64::consts::TAU;
 
 /// Conversion factor from FWHM to Gaussian standard deviation: $1 / (2 \sqrt{2 \ln 2})$.
 const FWHM_TO_SIGMA: f64 = 1.0 / 2.354_820_045_030_949_3;
@@ -86,11 +86,19 @@ impl ScintillationDetector {
     }
 
     /// Transport a photon entering the crystal at `z = z_front_cm` (`MAIN__` lines 822–920 + `crystal_`).
+    ///
+    /// Spatial resolution blurring (`fwhm_spatial_cm`) is only applied when the blurred energy
+    /// falls inside `[ewin_low_kev, ewin_high_kev]` (or when `always_blur_xy` is true, e.g. for
+    /// multi-window `scattwin`), matching `crystal_` and avoiding wasted normal draws on out-of-window hits.
+    #[expect(clippy::too_many_arguments, reason = "hot crystal transport kernel")]
     pub fn transport<R: SimRng>(
         &self,
         photon: &mut Photon,
         crystal_table: &CrossSectionTable,
         backscatter_table: Option<&CrossSectionTable>,
+        ewin_low_kev: f64,
+        ewin_high_kev: f64,
+        always_blur_xy: bool,
         rng: &mut R,
     ) -> Option<DetectionOutcome> {
         if !self.inside_aperture(photon.pos.x, photon.pos.y) || photon.dir.z <= 0.0 {
@@ -114,15 +122,15 @@ impl ScintillationDetector {
                 // Forced first interaction in crystal (Flag 13):
                 // Path to back face along current ray
                 let max_path = (z_back - photon.pos.z) / photon.dir.z;
-                let p_interact = 1.0 - (-cs.total * max_path).exp();
+                let p_interact = 1.0 - fast_exp(-cs.total * max_path);
                 if p_interact <= 0.0 {
                     break;
                 }
                 photon.weight *= p_interact;
                 let u = rng.uniform();
-                -(1.0 - u * p_interact).max(1.0e-30).ln() / cs.total
+                -fast_ln((1.0 - u * p_interact).max(1.0e-30)) * cs.inv_total
             } else {
-                -rng.uniform().max(1.0e-30).ln() / cs.total
+                -fast_ln(rng.uniform().max(1.0e-30)) * cs.inv_total
             };
             first_step = false;
 
@@ -182,13 +190,15 @@ impl ScintillationDetector {
                 }
                 InteractionKind::Compton => {
                     let (cos_t, new_e) = compton_scatter(photon.energy_kev, crystal_table, rng);
+                    let (c_phi, s_phi) = rng.unit_circle();
                     photon.deposit_energy(photon.energy_kev - new_e);
                     photon.energy_kev = new_e;
-                    photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                    photon.dir = rotate_direction_trig(photon.dir, cos_t, c_phi, s_phi);
                 }
                 InteractionKind::Rayleigh => {
                     let cos_t = rayleigh_scatter(photon.energy_kev, crystal_table, rng);
-                    photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                    let (c_phi, s_phi) = rng.unit_circle();
+                    photon.dir = rotate_direction_trig(photon.dir, cos_t, c_phi, s_phi);
                 }
                 InteractionKind::PairProduction => {
                     let (dep, dir) = pair_production_photon(photon.energy_kev, rng);
@@ -211,12 +221,16 @@ impl ScintillationDetector {
                 self.fwhm_energy_pct,
                 self.ref_energy_kev,
             );
-            let e_blur = (photon.deposited_energy_kev + rng.normal() * fwhm_e * FWHM_TO_SIGMA)
-                .max(0.0);
-            let sigma_xy = self.fwhm_spatial_cm * FWHM_TO_SIGMA;
-            let x_blur = centroid.x + rng.normal() * sigma_xy;
-            let y_blur = centroid.y + rng.normal() * sigma_xy;
-            (e_blur, x_blur, y_blur)
+            let e_blur =
+                (photon.deposited_energy_kev + rng.normal() * fwhm_e * FWHM_TO_SIGMA).max(0.0);
+            if always_blur_xy || (e_blur >= ewin_low_kev && e_blur <= ewin_high_kev) {
+                let sigma_xy = self.fwhm_spatial_cm * FWHM_TO_SIGMA;
+                let x_blur = centroid.x + rng.normal() * sigma_xy;
+                let y_blur = centroid.y + rng.normal() * sigma_xy;
+                (e_blur, x_blur, y_blur)
+            } else {
+                (e_blur, centroid.x, centroid.y)
+            }
         } else {
             (photon.deposited_energy_kev, centroid.x, centroid.y)
         };

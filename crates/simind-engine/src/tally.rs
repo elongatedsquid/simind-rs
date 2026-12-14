@@ -47,17 +47,17 @@ impl Tally {
     pub fn record_detection(
         &mut self,
         outcome: &DetectionOutcome,
-        kev_per_channel: f64,
+        inv_kev_per_channel: f64,
         ewin_low_kev: f64,
         ewin_high_kev: f64,
-        pixel_size_cm: f64,
+        inv_pixel_size_cm: f64,
     ) {
         self.detector_hits += 1;
         self.total_spectrum_weight += outcome.weight;
 
         // Bin energy spectrum
-        if kev_per_channel > 0.0 {
-            let bin = (outcome.detected_energy_kev / kev_per_channel).floor() as isize;
+        if inv_kev_per_channel > 0.0 {
+            let bin = (outcome.detected_energy_kev * inv_kev_per_channel) as isize;
             if bin >= 0 && (bin as usize) < self.spectrum.len() {
                 self.spectrum[bin as usize] += outcome.weight;
             }
@@ -79,9 +79,9 @@ impl Tally {
 
             // Bin 2D projection pixel
             let (nj, ni) = self.projection.dim();
-            let i = ((outcome.detected_xy_cm[0] / pixel_size_cm) + (ni as f64) * 0.5).floor()
+            let i = ((outcome.detected_xy_cm[0] * inv_pixel_size_cm) + (ni as f64) * 0.5).floor()
                 as isize;
-            let j = ((outcome.detected_xy_cm[1] / pixel_size_cm) + (nj as f64) * 0.5).floor()
+            let j = ((outcome.detected_xy_cm[1] * inv_pixel_size_cm) + (nj as f64) * 0.5).floor()
                 as isize;
             if i >= 0 && (i as usize) < ni && j >= 0 && (j as usize) < nj {
                 self.projection[[j as usize, i as usize]] += outcome.weight;

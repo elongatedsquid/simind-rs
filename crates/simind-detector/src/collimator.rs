@@ -17,6 +17,10 @@ pub struct AnalyticalCollimator {
     pub equiv_hole_radius_cm: f64,
     /// Unit-cell area `A_cell` (cm^2) for open-area fraction normalization.
     pub unit_cell_area_cm2: f64,
+    /// Precomputed `L / (2 * R_eff)` to convert lateral slope directly into `t` without division.
+    pub slope_to_t: f64,
+    /// Precomputed `2 * R_eff^2 / A_cell` for single-multiply GTF evaluation.
+    pub gtf_scale: f64,
     /// Maximum acceptance polar angle `theta_max` (radians).
     pub theta_max_rad: f64,
 }
@@ -72,13 +76,18 @@ impl AnalyticalCollimator {
 
         let equiv_hole_radius_cm = (hole_area / PI).sqrt();
         let theta_max_rad = (max_diam / length_cm).atan();
+        let unit_cell_area_cm2 = cell_area.max(1.0e-12);
+        let slope_to_t = length_cm / (2.0 * equiv_hole_radius_cm).max(1.0e-12);
+        let gtf_scale = (2.0 * equiv_hole_radius_cm * equiv_hole_radius_cm) / unit_cell_area_cm2;
 
         Self {
             z_detector_cm,
             z_collimator_front_cm,
             length_cm,
             equiv_hole_radius_cm,
-            unit_cell_area_cm2: cell_area.max(1.0e-12),
+            unit_cell_area_cm2,
+            slope_to_t,
+            gtf_scale,
             theta_max_rad,
         }
     }
@@ -101,13 +110,10 @@ impl AnalyticalCollimator {
         }
 
         // Lateral displacement across the collimator length L:
-        // d_lat = L * sqrt((u/w)^2 + (v/w)^2) = L * tan(theta)
-        let slope_x = photon.dir.x / photon.dir.z;
-        let slope_y = photon.dir.y / photon.dir.z;
-        let d_lat = self.length_cm * (slope_x * slope_x + slope_y * slope_y).sqrt();
-
-        let r = self.equiv_hole_radius_cm;
-        let t = d_lat / (2.0 * r);
+        let inv_w = photon.dir.z.recip();
+        let slope_x = photon.dir.x * inv_w;
+        let slope_y = photon.dir.y * inv_w;
+        let t = self.slope_to_t * (slope_x * slope_x + slope_y * slope_y).sqrt();
         if t >= 1.0 {
             photon.weight = 0.0;
             return false;
@@ -115,8 +121,17 @@ impl AnalyticalCollimator {
 
         // Overlap area of two circles of radius R separated by 2*R*t:
         // A_overlap = 2 * R^2 * (acos(t) - t * sqrt(1 - t^2))
-        let overlap_area = 2.0 * r * r * (t.acos() - t * (1.0 - t * t).max(0.0).sqrt());
-        let gtf = overlap_area / self.unit_cell_area_cm2;
+        // Using Abramowitz & Stegun 4.4.46 minimax acos(t) on [0, 1] (max err < 2e-8, avoids libm acos).
+        let sqrt_1mt = (1.0 - t).sqrt();
+        let acos_t = sqrt_1mt
+            * (1.570_796_305_0
+                + t * (-0.214_598_801_6
+                    + t * (0.088_978_987_4
+                        + t * (-0.050_174_304_6
+                            + t * (0.030_891_881_0
+                                + t * (-0.017_088_125_6
+                                    + t * (0.006_670_090_1 - 0.001_262_491_1 * t)))))));
+        let gtf = self.gtf_scale * (acos_t - t * (1.0 - t * t).max(0.0).sqrt());
 
         // Project photon position onto detector front face (z = z_detector_cm)
         let dz = self.z_detector_cm - photon.pos.z;

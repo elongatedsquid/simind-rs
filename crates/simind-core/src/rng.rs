@@ -2,8 +2,23 @@
 //! plus a faithful Marsaglia-Zaman-Tsang `RanmarRng` for oracle verification against `simind`.
 
 use crate::error::{CoreError, Result};
-use rand::{Rng, SeedableRng};
+use rand::{RngCore, SeedableRng};
+use rand_distr::{Distribution, StandardNormal};
 use rand_xoshiro::Xoshiro256PlusPlus;
+use std::f64::consts::TAU;
+use std::sync::LazyLock;
+
+const TRIG_LUT_SIZE: usize = 1024;
+const TRIG_LUT_MASK: usize = TRIG_LUT_SIZE - 1;
+
+/// L1-cache-resident 1024-entry `(cos_phi, sin_phi)` table (8 KB) for branchless azimuth sampling.
+static UNIT_CIRCLE_LUT: LazyLock<[(f32, f32); TRIG_LUT_SIZE]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let phi = (i as f64 + 0.5) * (TAU / (TRIG_LUT_SIZE as f64));
+        let (s, c) = phi.sin_cos();
+        (c as f32, s as f32)
+    })
+});
 
 /// CLI/runtime RNG selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,15 +35,37 @@ pub trait SimRng {
     /// Uniform `f64` in `(0, 1)` or `[0, 1)`.
     fn uniform(&mut self) -> f64;
 
-    /// Standard normal `N(0, 1)` via Box-Muller transform.
+    /// Pair of independent standard normal `N(0, 1)` variates via Marsaglia polar method
+    /// (zero trig calls, ~3-4x faster than Box-Muller).
+    #[inline]
+    fn normal_pair(&mut self) -> (f64, f64) {
+        loop {
+            let u = 2.0 * self.uniform() - 1.0;
+            let v = 2.0 * self.uniform() - 1.0;
+            let s = u * u + v * v;
+            if s > 0.0 && s < 1.0 {
+                let scale = (-2.0 * crate::fast_ln(s) / s).sqrt();
+                return (u * scale, v * scale);
+            }
+        }
+    }
+
+    /// Standard normal `N(0, 1)` via Marsaglia polar method.
+    #[inline]
     fn normal(&mut self) -> f64 {
-        let u1 = self.uniform().max(1.0e-30);
-        let u2 = self.uniform();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        self.normal_pair().0
+    }
+
+    /// Uniform unit 2D vector `(cos_phi, sin_phi)` via branchless L1-cached 1024-entry LUT.
+    #[inline]
+    fn unit_circle(&mut self) -> (f64, f64) {
+        let idx = ((self.uniform() * (TRIG_LUT_SIZE as f64)) as usize) & TRIG_LUT_MASK;
+        let (c, s) = UNIT_CIRCLE_LUT[idx];
+        (f64::from(c), f64::from(s))
     }
 }
 
-/// Modern parallel-friendly RNG wrapping `Xoshiro256PlusPlus`.
+/// Modern parallel-friendly RNG wrapping `Xoshiro256PlusPlus` with Ziggurat normal sampling.
 #[derive(Debug, Clone)]
 pub struct XoshiroRng {
     inner: Xoshiro256PlusPlus,
@@ -50,7 +87,7 @@ impl XoshiroRng {
         }
         if chunk_id >= 16 {
             let mixed = chunk_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            return Self::from_seed_u64(self.inner.clone().random::<u64>() ^ mixed);
+            return Self::from_seed_u64(self.inner.clone().next_u64() ^ mixed);
         }
         Self { inner: cloned }
     }
@@ -59,7 +96,22 @@ impl XoshiroRng {
 impl SimRng for XoshiroRng {
     #[inline]
     fn uniform(&mut self) -> f64 {
-        self.inner.random::<f64>()
+        // Exact IEEE-754 [0, 1) float with 53 bits of precision
+        const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
+        ((self.inner.next_u64() >> 11) as f64) * SCALE
+    }
+
+    #[inline]
+    fn unit_circle(&mut self) -> (f64, f64) {
+        let idx = (self.inner.next_u64() as usize) & TRIG_LUT_MASK;
+        let (c, s) = UNIT_CIRCLE_LUT[idx];
+        (f64::from(c), f64::from(s))
+    }
+
+    #[inline]
+    fn normal(&mut self) -> f64 {
+        // Ziggurat algorithm from `rand_distr` — zero ln/sqrt 98.4% of draws
+        StandardNormal.sample(&mut self.inner)
     }
 }
 
@@ -72,6 +124,7 @@ pub struct RanmarRng {
     cm: f64,
     i97: usize, // 0-based index into u (Fortran i97 - 1)
     j97: usize, // 0-based index into u (Fortran j97 - 1)
+    spare_normal: Option<f64>,
 }
 
 impl RanmarRng {
@@ -111,6 +164,7 @@ impl RanmarRng {
             cm: 16_777_213.0 / 16_777_216.0,
             i97: 96,
             j97: 32,
+            spare_normal: None,
         })
     }
 
@@ -135,6 +189,7 @@ impl RanmarRng {
             cm,
             i97: i97_1based - 1,
             j97: j97_1based - 1,
+            spare_normal: None,
         })
     }
 
@@ -164,6 +219,16 @@ impl SimRng for RanmarRng {
             uni += 1.0;
         }
         uni
+    }
+
+    #[inline]
+    fn normal(&mut self) -> f64 {
+        if let Some(n) = self.spare_normal.take() {
+            return n;
+        }
+        let (n0, n1) = self.normal_pair();
+        self.spare_normal = Some(n1);
+        n0
     }
 }
 

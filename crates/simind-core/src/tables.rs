@@ -13,17 +13,21 @@ pub struct CrossSectionSample {
     pub coherent: f64,
     pub pair: f64,
     pub total: f64,
+    /// Precomputed `1.0 / total` (or `0.0` if `total == 0.0`) to avoid divisions in hot loops.
+    pub inv_total: f64,
 }
 
 impl CrossSectionSample {
     #[inline]
     pub fn new(photo: f64, compton: f64, coherent: f64, pair: f64) -> Self {
+        let total = photo + compton + coherent + pair;
         Self {
             photo,
             compton,
             coherent,
             pair,
-            total: photo + compton + coherent + pair,
+            total,
+            inv_total: if total > 0.0 { total.recip() } else { 0.0 },
         }
     }
 }
@@ -47,14 +51,42 @@ pub struct CrossSectionTable {
     pub scatter_functions: Vec<f64>,
     /// Atomic form factor `F(x, Z)`.
     pub form_factors: Vec<f64>,
-    /// Linear attenuation coefficients (cm^-1) on the 0.5 keV grid (0..=3023.5 keV).
+    /// Mass attenuation coefficients (cm^2/g) on the 0.5 keV grid (0..=3023.5 keV).
     pub photo: Vec<f64>,
     pub compton: Vec<f64>,
     pub coherent: Vec<f64>,
     pub pair: Vec<f64>,
+    /// Pre-multiplied, interleaved linear attenuation LUT (cm^-1) for single-cache-line lookup.
+    pub linear_lut: Vec<CrossSectionSample>,
+    /// Precomputed uniform-grid incoherent scatter ratio `S(x, Z) / Z` for `x in [0, 2.0]` (401 bins, dx=0.005).
+    pub scatter_ratio_fast: Vec<f64>,
 }
 
 impl CrossSectionTable {
+    /// Rebuild the interleaved `linear_lut` (already multiplied by `density_g_cm3`)
+    /// and the $O(1)$ `scatter_ratio_fast` table.
+    pub fn rebuild_lut(&mut self) {
+        let rho = self.density_g_cm3;
+        self.linear_lut.clear();
+        self.linear_lut.reserve(self.photo.len());
+        for i in 0..self.photo.len() {
+            self.linear_lut.push(CrossSectionSample::new(
+                self.photo[i] * rho,
+                self.compton[i] * rho,
+                self.coherent[i] * rho,
+                self.pair[i] * rho,
+            ));
+        }
+        let z_eff = self.effective_z.max(1.0);
+        self.scatter_ratio_fast = (0..=400)
+            .map(|i| {
+                let x = f64::from(i) * 0.005;
+                (interp_monotonic(&self.x_momentum, &self.scatter_functions, x) / z_eff)
+                    .clamp(0.0, 1.0)
+            })
+            .collect();
+    }
+
     /// Validate internal table lengths.
     pub fn validate(&self) -> Result<()> {
         let n_e = self.photo.len();
@@ -74,36 +106,40 @@ impl CrossSectionTable {
         Ok(())
     }
 
-    /// Interpolate cross-sections at `energy_kev` (matching `tsnitt_`), applying optional
-    /// interaction exclusion mask (`0=none, 1=Coherent, 2=Compton, 3=Pair, 4=All`).
+    /// Fast nearest-0.5-keV-bin lookup of linear attenuation cross-sections (cm^-1, matching `tsnitt_`).
     #[inline]
     pub fn lookup(&self, energy_kev: f64, exclude_mask: u8) -> CrossSectionSample {
-        let max_idx = self.photo.len().saturating_sub(1);
-        let pos = (energy_kev / CR4_ENERGY_STEP_KEV).clamp(0.0, max_idx as f64);
-        let i0 = (pos.floor() as usize).min(max_idx);
-        let i1 = (i0 + 1).min(max_idx);
-        let frac = pos - (i0 as f64);
+        let lut = &self.linear_lut;
+        let max_idx = lut.len().saturating_sub(1);
+        let idx = ((energy_kev * (1.0 / CR4_ENERGY_STEP_KEV) + 0.5) as usize).min(max_idx);
+        let mut s = lut[idx];
 
-        let rho = self.density_g_cm3;
-        let lerp = |a: f64, b: f64| (a + frac * (b - a)) * rho;
-        let photo = lerp(self.photo[i0], self.photo[i1]);
-        let mut compton = lerp(self.compton[i0], self.compton[i1]);
-        let mut coherent = lerp(self.coherent[i0], self.coherent[i1]);
-        let mut pair = lerp(self.pair[i0], self.pair[i1]);
-
-        match exclude_mask {
-            1 => coherent = 0.0,
-            2 => compton = 0.0,
-            3 => pair = 0.0,
-            4 => {
-                coherent = 0.0;
-                compton = 0.0;
-                pair = 0.0;
+        if exclude_mask != 0 {
+            match exclude_mask {
+                1 => s.coherent = 0.0,
+                2 => s.compton = 0.0,
+                3 => s.pair = 0.0,
+                4 => {
+                    s.coherent = 0.0;
+                    s.compton = 0.0;
+                    s.pair = 0.0;
+                }
+                _ => {}
             }
-            _ => {}
+            s.total = s.photo + s.compton + s.coherent + s.pair;
+            s.inv_total = if s.total > 0.0 { s.total.recip() } else { 0.0 };
         }
+        s
+    }
 
-        CrossSectionSample::new(photo, compton, coherent, pair)
+    /// Fast $O(1)$ lookup of incoherent scatter ratio `S(x, Z) / Z` in `[0, 1]`.
+    #[inline]
+    pub fn scatter_ratio(&self, x: f64) -> f64 {
+        if x >= 2.0 {
+            return 1.0;
+        }
+        let idx = ((x * 200.0) as usize).min(self.scatter_ratio_fast.len().saturating_sub(1));
+        self.scatter_ratio_fast[idx]
     }
 
     /// Interpolate incoherent scatter function `S(x, Z)` at momentum transfer `x`.

@@ -12,7 +12,7 @@ pub mod voxel;
 
 pub use geometry::{
     path_to_box, path_to_ellipsoid, path_to_horiz_cylinder, path_to_vert_cylinder,
-    rotate_direction, sample_cone_direction, sample_isotropic,
+    rotate_direction, rotate_direction_trig, sample_cone_direction, sample_isotropic,
 };
 pub use interactions::{
     compton_scatter, forced_compton_weight, forced_rayleigh_weight, pair_production_photon,

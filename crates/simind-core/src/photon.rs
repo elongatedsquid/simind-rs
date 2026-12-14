@@ -89,7 +89,9 @@ impl Photon {
     /// Compute energy-weighted interaction centroid in the crystal.
     #[inline]
     pub fn interaction_centroid(&self) -> DVec3 {
-        if self.deposited_energy_kev > 0.0 {
+        if self.crystal_interactions <= 1 {
+            self.pos
+        } else if self.deposited_energy_kev > 0.0 {
             self.centroid_pos_sum / self.deposited_energy_kev
         } else {
             self.pos

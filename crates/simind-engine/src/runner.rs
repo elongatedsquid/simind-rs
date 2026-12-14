@@ -6,19 +6,18 @@ use glam::DVec3;
 use ndarray::Array3;
 use rayon::prelude::*;
 use simind_core::{
-    CrossSectionTable, EnergyResModel, EnergyWindow, IniConfig, Photon, RanmarRng, RngKind,
-    SimConfig, SimRng, XoshiroRng,
+    fast_exp, fast_ln, CrossSectionTable, EnergyResModel, EnergyWindow, IniConfig, Photon,
+    RanmarRng, RngKind, SimConfig, SimRng, XoshiroRng,
 };
 use simind_detector::{layer::transport_cover_layer, Collimator, ScintillationDetector};
 use simind_io::output::SimulationSummary;
 use simind_physics::{
     compton_scatter, forced_compton_weight, forced_rayleigh_weight, rayleigh_scatter,
-    rotate_direction, sample_cone_direction, sample_isotropic, AnalyticalPhantom, AnalyticalSource,
-    IsotopeSampler, JaszczakSource, MyocardSource, SpectOrbit, TransmissionSource, VoxelPhantom,
-    VoxelSource,
+    rotate_direction_trig, sample_cone_direction, sample_isotropic, AnalyticalPhantom,
+    AnalyticalSource, IsotopeSampler, JaszczakSource, MyocardSource, SpectOrbit,
+    TransmissionSource, VoxelPhantom, VoxelSource,
 };
 use simind_scoring::ScattWinScorer;
-use std::f64::consts::TAU;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -196,8 +195,12 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
     };
 
     let (ewin_low, ewin_high) = cfg.params.resolved_energy_window_kev();
-    let kev_per_ch = cfg.params.kev_per_channel();
-    let pixsiz = cfg.params.pixel_size_cm();
+    let inv_kev_per_ch = if cfg.params.kev_per_channel() > 0.0 {
+        cfg.params.kev_per_channel().recip()
+    } else {
+        0.0
+    };
+    let inv_pixsiz = cfg.params.pixel_size_cm().max(1.0e-12).recip();
 
     let nr_proj = ctx.orbit.angles_rad.len();
     let ni = cfg.params.matrix_size_i();
@@ -245,8 +248,8 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
                             max_scatter,
                             ewin_low,
                             ewin_high,
-                            kev_per_ch,
-                            pixsiz,
+                            inv_kev_per_ch,
+                            inv_pixsiz,
                             &mut rng,
                             &mut tally,
                             sw.as_mut(),
@@ -267,8 +270,8 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
                             max_scatter,
                             ewin_low,
                             ewin_high,
-                            kev_per_ch,
-                            pixsiz,
+                            inv_kev_per_ch,
+                            inv_pixsiz,
                             &mut rng,
                             &mut tally,
                             sw.as_mut(),
@@ -426,6 +429,14 @@ fn simulate_chunk<R: SimRng>(
     let cover_excl = ini.exclude_interactions[2];
     let cover_xrays = cfg.flags.simulate_xrays() && ini.xrays_layer;
 
+    let analytical_cos_min = match &ctx.collimator {
+        Collimator::Analytical(a) => {
+            let max_tan = a.slope_to_t.recip();
+            (1.0 + max_tan * max_tan).sqrt().recip()
+        }
+        _ => -1.0,
+    };
+
     for _ in 0..n_histories {
         let origin_phant = ctx.source.sample_position(rng);
         let hv0 = ctx.isotope.sample_energy_kev(rng);
@@ -433,34 +444,41 @@ fn simulate_chunk<R: SimRng>(
         // 1. Primary (unscattered) forced-detection branch
         {
             let (dir_cam, w_cone) = sample_cone_direction(rng, theta_max, linear_theta);
-            let dir_phant = SpectOrbit::rotate_around_x(dir_cam, -angle_rad);
-            let tau = ctx.phantom.optical_depth_to_exit(
-                origin_phant,
-                dir_phant,
-                hv0,
-                &ctx.phantom_table,
-                ctx.phantom_secondary_table.as_ref(),
-                phantom_excl1,
-                phantom_excl2,
-            );
-            let pos_cam = SpectOrbit::rotate_around_x(origin_phant, angle_rad);
-            let mut primary = Photon::new(pos_cam, dir_cam, hv0, initial_weight * w_cone * (-tau).exp());
-            trace_to_detector(
-                ctx,
-                &mut primary,
-                use_cover,
-                cover_thick,
-                cover_excl,
-                cover_xrays,
-                cutoff_kev,
-                kev_per_ch,
-                ewin_low,
-                ewin_high,
-                pixsiz,
-                rng,
-                tally,
-                scattwin.as_deref_mut(),
-            );
+            if dir_cam.z > analytical_cos_min {
+                let dir_phant = SpectOrbit::rotate_around_x(dir_cam, -angle_rad);
+                let tau = ctx.phantom.optical_depth_to_exit(
+                    origin_phant,
+                    dir_phant,
+                    hv0,
+                    &ctx.phantom_table,
+                    ctx.phantom_secondary_table.as_ref(),
+                    phantom_excl1,
+                    phantom_excl2,
+                );
+                let pos_cam = SpectOrbit::rotate_around_x(origin_phant, angle_rad);
+                let mut primary = Photon::new(
+                    pos_cam,
+                    dir_cam,
+                    hv0,
+                    initial_weight * w_cone * fast_exp(-tau),
+                );
+                trace_to_detector(
+                    ctx,
+                    &mut primary,
+                    use_cover,
+                    cover_thick,
+                    cover_excl,
+                    cover_xrays,
+                    cutoff_kev,
+                    kev_per_ch,
+                    ewin_low,
+                    ewin_high,
+                    pixsiz,
+                    rng,
+                    tally,
+                    scattwin.as_deref_mut(),
+                );
+            }
         }
 
         // 2. Phantom scatter loop (orders 1..=max_scatter)
@@ -485,11 +503,11 @@ fn simulate_chunk<R: SimRng>(
             if tau_exit <= 1.0e-12 {
                 break;
             }
-            let p_interact = 1.0 - (-tau_exit).exp();
+            let p_interact = 1.0 - fast_exp(-tau_exit);
             if p_interact <= 0.0 {
                 break;
             }
-            let target_tau = -(1.0 - rng.uniform() * p_interact).max(1.0e-30).ln();
+            let target_tau = -fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30));
 
             let (new_pos, is_secondary) = match &ctx.phantom {
                 PhantomModel::Analytical(_) => {
@@ -497,7 +515,7 @@ fn simulate_chunk<R: SimRng>(
                     if cs.total <= 0.0 {
                         break;
                     }
-                    (analog.pos + analog.dir * (target_tau / cs.total), false)
+                    (analog.pos + analog.dir * (target_tau * cs.inv_total), false)
                 }
                 PhantomModel::Voxel(v) => {
                     let Some((pos_hit, is_bone)) = v.step_by_optical_depth(
@@ -533,68 +551,72 @@ fn simulate_chunk<R: SimRng>(
             if cs.total <= 0.0 || mu_scatter <= 0.0 {
                 break;
             }
-            analog.weight *= p_interact * (mu_scatter / cs.total);
+            analog.weight *= p_interact * (mu_scatter * cs.inv_total);
 
             let is_compton = rng.uniform() * mu_scatter < cs.compton;
 
             // 2a. Branch a forced-detection photon toward collimator/detector
             {
                 let (dir_cam, w_cone) = sample_cone_direction(rng, theta_max, linear_theta);
-                let dir_phant = SpectOrbit::rotate_around_x(dir_cam, -angle_rad);
-                let cos_t = analog.dir.dot(dir_phant);
+                if dir_cam.z > analytical_cos_min {
+                    let dir_phant = SpectOrbit::rotate_around_x(dir_cam, -angle_rad);
+                    let cos_t = analog.dir.dot(dir_phant);
 
-                let (forced_e, pdf_4pi) = if is_compton {
-                    forced_compton_weight(analog.energy_kev, cos_t)
-                } else {
-                    (
-                        analog.energy_kev,
-                        forced_rayleigh_weight(analog.energy_kev, cos_t, active_tbl),
-                    )
-                };
+                    let (forced_e, pdf_4pi) = if is_compton {
+                        forced_compton_weight(analog.energy_kev, cos_t)
+                    } else {
+                        (
+                            analog.energy_kev,
+                            forced_rayleigh_weight(analog.energy_kev, cos_t, active_tbl),
+                        )
+                    };
 
-                let forced_w = analog.weight * w_cone * pdf_4pi;
-                if forced_e > cutoff_kev && forced_w > 0.0 {
-                    let tau_out = ctx.phantom.optical_depth_to_exit(
-                        analog.pos,
-                        dir_phant,
-                        forced_e,
-                        &ctx.phantom_table,
-                        ctx.phantom_secondary_table.as_ref(),
-                        phantom_excl1,
-                        phantom_excl2,
-                    );
-                    let pos_cam = SpectOrbit::rotate_around_x(analog.pos, angle_rad);
-                    let mut forced = Photon::new(pos_cam, dir_cam, forced_e, forced_w * (-tau_out).exp());
-                    forced.initial_energy_kev = hv0;
-                    forced.scatter_order = order;
-                    trace_to_detector(
-                        ctx,
-                        &mut forced,
-                        use_cover,
-                        cover_thick,
-                        cover_excl,
-                        cover_xrays,
-                        cutoff_kev,
-                        kev_per_ch,
-                        ewin_low,
-                        ewin_high,
-                        pixsiz,
-                        rng,
-                        tally,
-                        scattwin.as_deref_mut(),
-                    );
+                    let forced_w = analog.weight * w_cone * pdf_4pi;
+                    if forced_e > cutoff_kev && forced_w > 0.0 {
+                        let tau_out = ctx.phantom.optical_depth_to_exit(
+                            analog.pos,
+                            dir_phant,
+                            forced_e,
+                            &ctx.phantom_table,
+                            ctx.phantom_secondary_table.as_ref(),
+                            phantom_excl1,
+                            phantom_excl2,
+                        );
+                        let pos_cam = SpectOrbit::rotate_around_x(analog.pos, angle_rad);
+                        let mut forced =
+                            Photon::new(pos_cam, dir_cam, forced_e, forced_w * fast_exp(-tau_out));
+                        forced.initial_energy_kev = hv0;
+                        forced.scatter_order = order;
+                        trace_to_detector(
+                            ctx,
+                            &mut forced,
+                            use_cover,
+                            cover_thick,
+                            cover_excl,
+                            cover_xrays,
+                            cutoff_kev,
+                            kev_per_ch,
+                            ewin_low,
+                            ewin_high,
+                            pixsiz,
+                            rng,
+                            tally,
+                            scattwin.as_deref_mut(),
+                        );
+                    }
                 }
             }
 
             // 2b. Continue analog photon to next scatter order
             if order < max_scatter {
+                let (c_phi, s_phi) = rng.unit_circle();
                 if is_compton {
                     let (cos_t, new_e) = compton_scatter(analog.energy_kev, active_tbl, rng);
                     analog.energy_kev = new_e;
-                    analog.dir = rotate_direction(analog.dir, cos_t, TAU * rng.uniform());
+                    analog.dir = rotate_direction_trig(analog.dir, cos_t, c_phi, s_phi);
                 } else {
                     let cos_t = rayleigh_scatter(analog.energy_kev, active_tbl, rng);
-                    analog.dir = rotate_direction(analog.dir, cos_t, TAU * rng.uniform());
+                    analog.dir = rotate_direction_trig(analog.dir, cos_t, c_phi, s_phi);
                 }
                 analog.scatter_order = order;
             }
@@ -653,10 +675,14 @@ fn trace_to_detector<R: SimRng>(
 
     tally.entering_crystal_weight += photon.weight;
 
+    let always_blur_xy = scattwin.is_some();
     if let Some(outcome) = ctx.detector.transport(
         photon,
         &ctx.crystal_table,
         ctx.backscatter_table.as_ref(),
+        ewin_low,
+        ewin_high,
+        always_blur_xy,
         rng,
     ) {
         tally.record_detection(&outcome, kev_per_ch, ewin_low, ewin_high, pixsiz);

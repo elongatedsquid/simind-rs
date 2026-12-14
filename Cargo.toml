@@ -51,9 +51,16 @@ clap = { version = "4", features = ["derive", "env"] }
 glam = "0.29"
 ndarray = "0.16"
 rand = "0.9"
+rand_distr = "0.5"
 rand_xoshiro = "0.7"
 rayon = "1"
 rustfft = "6"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

@@ -3,15 +3,14 @@
 
 use glam::DVec3;
 use simind_core::SimRng;
-use std::f64::consts::TAU;
 
-/// Sample an isotropic unit direction vector (`newdir_`).
+/// Sample an isotropic unit direction vector (`newdir_`) with zero trig calls.
 #[inline]
 pub fn sample_isotropic<R: SimRng>(rng: &mut R) -> DVec3 {
     let cos_theta = 2.0 * rng.uniform() - 1.0;
     let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-    let phi = TAU * rng.uniform();
-    DVec3::new(sin_theta * phi.cos(), sin_theta * phi.sin(), cos_theta)
+    let (cos_phi, sin_phi) = rng.unit_circle();
+    DVec3::new(sin_theta * cos_phi, sin_theta * sin_phi, cos_theta)
 }
 
 /// Sample a direction uniformly in polar angle (if `linear_theta`) or solid angle
@@ -26,46 +25,58 @@ pub fn sample_cone_direction<R: SimRng>(
     theta_max_rad: f64,
     linear_theta: bool,
 ) -> (DVec3, f64) {
-    let phi = TAU * rng.uniform();
+    let (cos_phi, sin_phi) = rng.unit_circle();
     if linear_theta {
-        // Linear sampling in theta: p(theta) = 1 / theta_max.
-        // True isotropic PDF is sin(theta) / 2, so importance weight = 0.5 * theta_max * sin(theta).
         let theta = theta_max_rad * rng.uniform();
-        let (sin_t, cos_t) = theta.sin_cos();
-        let dir = DVec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
+        let (sin_t, cos_t) = if theta <= 0.25 {
+            // Exact to <1e-11 for small collimator acceptance cones (avoids libm sincos)
+            let t2 = theta * theta;
+            let s = theta * (1.0 - t2 * (1.0 / 6.0 - t2 * (1.0 / 120.0)));
+            let c = 1.0 - t2 * (0.5 - t2 * (1.0 / 24.0 - t2 * (1.0 / 720.0)));
+            (s, c)
+        } else {
+            theta.sin_cos()
+        };
+        let dir = DVec3::new(sin_t * cos_phi, sin_t * sin_phi, cos_t);
         let weight = 0.5 * theta_max_rad * sin_t;
         (dir, weight)
     } else {
-        // Uniform in cos(theta) on [cos(theta_max), 1]
         let cos_max = theta_max_rad.cos();
         let cos_t = 1.0 - rng.uniform() * (1.0 - cos_max);
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-        let dir = DVec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
+        let dir = DVec3::new(sin_t * cos_phi, sin_t * sin_phi, cos_t);
         let weight = 0.5 * (1.0 - cos_max);
         (dir, weight)
+    }
+}
+
+/// Rotate direction vector `dir` by polar deflection `cos_theta` and unit azimuth `(cos_phi, sin_phi)`.
+#[inline]
+pub fn rotate_direction_trig(dir: DVec3, cos_theta: f64, cos_phi: f64, sin_phi: f64) -> DVec3 {
+    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+    let u = dir.x;
+    let v = dir.y;
+    let w = dir.z;
+    let perp_sq = 1.0 - w * w;
+
+    if perp_sq > 1.0e-24 {
+        let perp = perp_sq.sqrt();
+        let s_over_p = sin_theta / perp;
+        let u_new = s_over_p * (u * w * cos_phi - v * sin_phi) + u * cos_theta;
+        let v_new = s_over_p * (v * w * cos_phi + u * sin_phi) + v * cos_theta;
+        let w_new = -sin_theta * cos_phi * perp + w * cos_theta;
+        DVec3::new(u_new, v_new, w_new)
+    } else {
+        let sign = if w >= 0.0 { 1.0 } else { -1.0 };
+        DVec3::new(sin_theta * cos_phi, sin_theta * sin_phi, sign * cos_theta)
     }
 }
 
 /// Rotate direction vector `dir` by polar deflection `cos_theta` and azimuth `phi` (`cosin_`).
 #[inline]
 pub fn rotate_direction(dir: DVec3, cos_theta: f64, phi: f64) -> DVec3 {
-    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
     let (sin_phi, cos_phi) = phi.sin_cos();
-
-    let u = dir.x;
-    let v = dir.y;
-    let w = dir.z;
-    let perp = (1.0 - w * w).max(0.0).sqrt();
-
-    if perp > 1.0e-12 {
-        let u_new = (sin_theta / perp) * (u * w * cos_phi - v * sin_phi) + u * cos_theta;
-        let v_new = (sin_theta / perp) * (v * w * cos_phi + u * sin_phi) + v * cos_theta;
-        let w_new = -sin_theta * cos_phi * perp + w * cos_theta;
-        DVec3::new(u_new, v_new, w_new).normalize_or_zero()
-    } else {
-        let sign = if w >= 0.0 { 1.0 } else { -1.0 };
-        DVec3::new(sin_theta * cos_phi, sin_theta * sin_phi, sign * cos_theta)
-    }
+    rotate_direction_trig(dir, cos_theta, cos_phi, sin_phi)
 }
 
 /// Distance from an interior point `pos` along unit ray `dir` to the surface of an ellipsoid

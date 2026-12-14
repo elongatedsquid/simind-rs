@@ -5,6 +5,19 @@ use crate::geometry::sample_isotropic;
 use glam::DVec3;
 use simind_core::{CrossSectionSample, CrossSectionTable, InteractionKind, SimRng};
 use std::f64::consts::PI;
+use std::sync::LazyLock;
+
+/// Precomputed `4 * PI / sigma_KN(E)` lookup table on a 0.5 keV grid (0..=3023.5 keV)
+/// to eliminate `ln(1 + 2*alpha)` calls inside `forced_compton_weight`.
+static KN_INV_4PI_LUT: LazyLock<Vec<f64>> = LazyLock::new(|| {
+    (0..6048)
+        .map(|i| {
+            let e = f64::from(i) * 0.5;
+            let alpha = e.max(0.05) / ELECTRON_REST_MASS_KEV;
+            4.0 * PI / total_klein_nishina_cm2(alpha)
+        })
+        .collect()
+});
 
 /// Electron rest mass energy (`m_e * c^2`) in keV.
 pub const ELECTRON_REST_MASS_KEV: f64 = 510.998_95;
@@ -43,7 +56,6 @@ pub fn compton_scatter<R: SimRng>(
     rng: &mut R,
 ) -> (f64, f64) {
     let alpha = energy_kev / ELECTRON_REST_MASS_KEV;
-    let z_eff = table.effective_z.max(1.0);
 
     loop {
         // Kahn's rejection sampling for Klein-Nishina
@@ -81,11 +93,15 @@ pub fn compton_scatter<R: SimRng>(
         };
 
         let cos_t = cos_theta.clamp(-1.0, 1.0);
-        // Apply incoherent scattering function S(x, Z) / Z rejection
-        let sin_half = (0.5 * (1.0 - cos_t)).max(0.0).sqrt();
-        let x_mom = energy_kev * sin_half / HC_KEV_ANGSTROM;
-        let sf_ratio = (table.scatter_function(x_mom) / z_eff).clamp(0.0, 1.0);
-        if rng.uniform() <= sf_ratio {
+        // Fast O(1) incoherent scattering function S(x, Z) / Z rejection:
+        // Only check when momentum transfer x < 2.0 (i.e., energy^2 * (1 - cos_t) < 2 * (2 * 12.398)^2)
+        let one_minus_c = (1.0 - cos_t).max(0.0);
+        if energy_kev * energy_kev * one_minus_c >= 1230.0 {
+            return (cos_t, energy_kev * eps);
+        }
+        let x_mom = energy_kev * (0.5 * one_minus_c).sqrt() * (1.0 / HC_KEV_ANGSTROM);
+        let sf_ratio = table.scatter_ratio(x_mom);
+        if sf_ratio >= 1.0 || rng.uniform() <= sf_ratio {
             return (cos_t, energy_kev * eps);
         }
     }
@@ -129,12 +145,15 @@ pub fn forced_compton_weight(energy_kev: f64, cos_theta: f64) -> (f64, f64) {
     let sin2 = (1.0 - cos_t * cos_t).max(0.0);
     let dsig_domega = 0.5 * R_E_SQ_CM2 * eps * eps * (eps + 1.0 / eps - sin2);
 
-    // Total Klein-Nishina cross-section per electron: sigma_KN(alpha)
-    let sigma_kn = total_klein_nishina_cm2(alpha);
+    // Fast LUT lookup for 4*pi / sigma_KN(alpha) on 0.5 keV grid (eliminates libm ln())
+    let lut = &*KN_INV_4PI_LUT;
+    let pos = (energy_kev * 2.0).clamp(0.0, (lut.len() - 1) as f64);
+    let i0 = pos as usize;
+    let i1 = (i0 + 1).min(lut.len() - 1);
+    let frac = pos - (i0 as f64);
+    let inv_4pi = lut[i0] + frac * (lut[i1] - lut[i0]);
 
-    // Multiply by 4*pi because cone sampling weight is DeltaOmega / (4*pi)
-    let pdf_4pi = 4.0 * PI * dsig_domega / sigma_kn;
-    (new_energy, pdf_4pi)
+    (new_energy, dsig_domega * inv_4pi)
 }
 
 /// Forced coherent (Rayleigh) scattering weight factor (`w_scattering_` coherent branch).

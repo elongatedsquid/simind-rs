@@ -1,8 +1,9 @@
 //! Backscatter compartment behind the crystal (PMT / lightguide slab, `back_scatter_`).
 
-use simind_core::{CrossSectionTable, InteractionKind, Photon, SimRng};
-use simind_physics::{compton_scatter, rayleigh_scatter, rotate_direction, sample_interaction};
-use std::f64::consts::TAU;
+use simind_core::{fast_ln, CrossSectionTable, InteractionKind, Photon, SimRng};
+use simind_physics::{
+    compton_scatter, rayleigh_scatter, rotate_direction_trig, sample_interaction,
+};
 
 /// Transport a photon that has exited the back of the crystal (`z = z_crystal_back`)
 /// through the backscatter slab of thickness `thickness_cm` (`back_scatter_`).
@@ -35,7 +36,7 @@ pub fn transport_backscatter<R: SimRng>(
             return false;
         }
 
-        let step = -rng.uniform().max(1.0e-30).ln() / cs.total;
+        let step = -fast_ln(rng.uniform().max(1.0e-30)) * cs.inv_total;
         let next_z = photon.pos.z + photon.dir.z * step;
 
         // Re-entered crystal through front face of backscatter slab
@@ -54,13 +55,15 @@ pub fn transport_backscatter<R: SimRng>(
             InteractionKind::Photoelectric | InteractionKind::PairProduction => return false,
             InteractionKind::Compton => {
                 let (cos_t, new_e) = compton_scatter(photon.energy_kev, table, rng);
+                let (c_phi, s_phi) = rng.unit_circle();
                 photon.energy_kev = new_e;
-                photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                photon.dir = rotate_direction_trig(photon.dir, cos_t, c_phi, s_phi);
                 photon.backscatter_order += 1;
             }
             InteractionKind::Rayleigh => {
                 let cos_t = rayleigh_scatter(photon.energy_kev, table, rng);
-                photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                let (c_phi, s_phi) = rng.unit_circle();
+                photon.dir = rotate_direction_trig(photon.dir, cos_t, c_phi, s_phi);
                 photon.backscatter_order += 1;
             }
         }

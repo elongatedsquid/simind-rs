@@ -204,7 +204,7 @@ pub fn read_cr4_file(path: impl AsRef<Path>) -> Result<CrossSectionTable> {
         idx += 1;
     }
 
-    let table = CrossSectionTable {
+    let mut table = CrossSectionTable {
         material,
         density_g_cm3,
         effective_z,
@@ -222,8 +222,11 @@ pub fn read_cr4_file(path: impl AsRef<Path>) -> Result<CrossSectionTable> {
         compton,
         coherent,
         pair,
+        linear_lut: Vec::new(),
+        scatter_ratio_fast: Vec::new(),
     };
     table.validate()?;
+    table.rebuild_lut();
     Ok(table)
 }
 

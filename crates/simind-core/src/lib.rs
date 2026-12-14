@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod error;
+pub mod fast_math;
 pub mod photon;
 pub mod rng;
 pub mod tables;
@@ -11,6 +12,7 @@ pub use config::{
     ScorerKind, SimConfig, SmcFlags, SmcParams, SourceType,
 };
 pub use error::{CoreError, Result};
+pub use fast_math::{fast_exp, fast_ln};
 pub use photon::{InteractionKind, Photon};
 pub use rng::{RanmarRng, RngKind, SimRng, XoshiroRng};
 pub use tables::{
