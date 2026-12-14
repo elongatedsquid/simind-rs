@@ -8,5 +8,6 @@ pub mod ini;
 pub mod isd;
 pub mod output;
 pub mod smc;
+pub mod voxel;
 
 pub use error::{IoError, Result};

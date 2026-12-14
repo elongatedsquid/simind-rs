@@ -488,10 +488,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "glam",
  "rayon",
  "simind-core",
+ "simind-detector",
  "simind-engine",
  "simind-io",
+ "simind-physics",
  "tracing",
  "tracing-subscriber",
 ]

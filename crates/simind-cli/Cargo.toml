@@ -13,9 +13,12 @@ workspace = true
 [dependencies]
 simind-core.workspace = true
 simind-io.workspace = true
+simind-physics.workspace = true
+simind-detector.workspace = true
 simind-engine.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+glam.workspace = true
 rayon.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -1,5 +1,9 @@
 //! Trait-based scoring plugin system replacing `score_(code, lun)`.
 
+pub mod scattwin;
+
+pub use scattwin::ScattWinScorer;
+
 use simind_core::Photon;
 
 /// Lifecycle hook trait implemented by all scoring backends (`iscore_routine` 1..=11).

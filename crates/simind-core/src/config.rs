@@ -214,6 +214,58 @@ impl SmcParams {
         let n = self.raw[79] as usize;
         if n == 0 { 512 } else { n }
     }
+    /// Index 31: Density/source map pixel size (cm).
+    pub const fn ct_pixel_size_cm(&self) -> f64 {
+        self.raw[30]
+    }
+    /// Index 33: First slice index in voxel phantom (1-based).
+    pub const fn ct_start_slice(&self) -> usize {
+        let s = self.raw[32] as usize;
+        if s == 0 { 1 } else { s }
+    }
+    /// Index 34: Number of slices in voxel phantom.
+    pub const fn ct_num_slices(&self) -> usize {
+        let n = self.raw[33] as usize;
+        if n == 0 { 1 } else { n }
+    }
+    /// Index 38: Ray-trace step size in voxel phantom (cm).
+    pub const fn ct_step_size_cm(&self) -> f64 {
+        let s = self.raw[37];
+        if s <= 0.0 { 0.2 } else { s }
+    }
+    /// Index 78–79, 81–82: Density and source map matrix sizes (I, J).
+    pub const fn density_matrix_i(&self) -> usize {
+        let n = self.raw[77] as usize;
+        if n == 0 { 128 } else { n }
+    }
+    pub const fn density_matrix_j(&self) -> usize {
+        let n = self.raw[80] as usize;
+        if n == 0 { self.density_matrix_i() } else { n }
+    }
+    pub const fn source_matrix_i(&self) -> usize {
+        let n = self.raw[78] as usize;
+        if n == 0 { 128 } else { n }
+    }
+    pub const fn source_matrix_j(&self) -> usize {
+        let n = self.raw[81] as usize;
+        if n == 0 { self.source_matrix_i() } else { n }
+    }
+    /// Index 45: Zubal code section number.
+    pub const fn zubal_section(&self) -> i32 {
+        self.raw[44] as i32
+    }
+    /// Raw Index 14 (negative values select voxel/Zubal phantoms: -1=smi, -2=zubal .dat, -3=xcat .bin).
+    pub const fn phantom_type_raw(&self) -> i32 {
+        self.raw[13] as i32
+    }
+    /// Raw Index 15 (negative values select voxel/Zubal sources: -1=smi, -2=zubal .dat, -3=xcat .bin).
+    pub const fn source_type_raw(&self) -> i32 {
+        self.raw[14] as i32
+    }
+    /// Whether photon energy should be sampled from an isotope decay table (`Index 1 < 0`).
+    pub const fn is_isotope_mode(&self) -> bool {
+        self.raw[0] < 0.0
+    }
     /// Index 83: Photon cutoff energy (keV).
     pub const fn cutoff_energy_kev(&self) -> f64 {
         self.raw[82]

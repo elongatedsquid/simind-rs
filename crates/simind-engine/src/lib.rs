@@ -3,5 +3,7 @@
 pub mod runner;
 pub mod tally;
 
-pub use runner::{RunOptions, SimulationContext, SimulationOutput, run_simulation};
+pub use runner::{
+    PhantomModel, RunOptions, SimulationContext, SimulationOutput, SourceModel, run_simulation,
+};
 pub use tally::Tally;

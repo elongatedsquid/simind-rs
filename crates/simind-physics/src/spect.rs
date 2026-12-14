@@ -1,0 +1,45 @@
+//! SPECT camera orbit geometry & frame rotations (`spect1_`, `rotate_xyz_`).
+
+use glam::DVec3;
+use simind_core::SimConfig;
+
+/// SPECT projection orbit schedule and frame transformations.
+#[derive(Debug, Clone)]
+pub struct SpectOrbit {
+    /// Projection angles in radians (`psi`).
+    pub angles_rad: Vec<f64>,
+}
+
+impl SpectOrbit {
+    /// Build the projection angle list from `SimConfig` (`Flag 5`, `Index 29`, `Index 30`, `Index 41`).
+    pub fn from_config(cfg: &SimConfig) -> Self {
+        if !cfg.flags.spect_mode() {
+            return Self {
+                angles_rad: vec![cfg.params.start_angle_deg().to_radians()],
+            };
+        }
+        let n = cfg.params.num_projections().max(1);
+        let start_deg = cfg.params.start_angle_deg();
+        let (extent_deg, sign) = match cfg.params.rotation_mode() {
+            1 => (360.0, -1.0),
+            2 => (180.0, 1.0),
+            3 => (180.0, -1.0),
+            _ => (360.0, 1.0),
+        };
+        let step_deg = sign * extent_deg / (n as f64);
+        let angles_rad = (0..n)
+            .map(|i| (start_deg + (i as f64) * step_deg).to_radians())
+            .collect();
+        Self { angles_rad }
+    }
+
+    /// Rotate a 3D vector around the X (axial) axis by `angle_rad` (phantom <-> camera frame).
+    #[inline]
+    pub fn rotate_around_x(v: DVec3, angle_rad: f64) -> DVec3 {
+        if angle_rad == 0.0 {
+            return v;
+        }
+        let (s, c) = angle_rad.sin_cos();
+        DVec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
+    }
+}
