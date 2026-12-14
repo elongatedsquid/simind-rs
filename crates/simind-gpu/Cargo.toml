@@ -1,0 +1,19 @@
+[package]
+name = "simind-gpu"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+simind-core.workspace = true
+simind-detector.workspace = true
+simind-engine.workspace = true
+simind-io.workspace = true
+simind-physics.workspace = true
+bytemuck.workspace = true
+ndarray.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

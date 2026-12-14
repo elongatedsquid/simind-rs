@@ -50,6 +50,10 @@ struct Cli {
     /// Also export ITK `MetaImage` (`projections.mhd` + `projections.raw`).
     #[arg(long)]
     mhd: bool,
+
+    /// Execute the Monte Carlo simulation on the GPU via `wgpu` (Vulkan / Metal / DX12).
+    #[arg(long)]
+    gpu: bool,
 }
 
 fn main() -> Result<()> {
@@ -174,7 +178,14 @@ fn main() -> Result<()> {
         command_line: std::env::args().collect::<Vec<_>>().join(" "),
     };
 
-    let out = run_simulation(&ctx, &opts);
+    let out = if cli.gpu {
+        let gpu = simind_gpu::GpuEngine::new().context("failed to initialize wgpu GPU engine")?;
+        println!("Using GPU: {} ({})", gpu.adapter_name, gpu.backend_name);
+        gpu.run_simulation(&ctx, &opts)
+            .context("GPU simulation failed")?
+    } else {
+        run_simulation(&ctx, &opts)
+    };
 
     fs::create_dir_all(&cli.output)
         .with_context(|| format!("failed to create output dir '{}'", cli.output.display()))?;

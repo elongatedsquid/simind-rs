@@ -7,6 +7,7 @@ members = [
     "crates/simind-detector",
     "crates/simind-scoring",
     "crates/simind-engine",
+    "crates/simind-gpu",
     "crates/simind-cli",
 ]
 
@@ -45,13 +46,16 @@ simind-physics = { path = "crates/simind-physics" }
 simind-detector = { path = "crates/simind-detector" }
 simind-scoring = { path = "crates/simind-scoring" }
 simind-engine = { path = "crates/simind-engine" }
+simind-gpu = { path = "crates/simind-gpu" }
 
 anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
 byteorder = "1"
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 glam = "0.29"
 ndarray = "0.16"
+pollster = "0.4"
 postcard = { version = "1", features = ["use-std"] }
 rand = "0.9"
 rand_xoshiro = "0.7"
@@ -63,6 +67,7 @@ thiserror = "2"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "24"
 wide = "0.7"
 
 [profile.release]
