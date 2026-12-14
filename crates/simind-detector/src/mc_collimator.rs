@@ -2,6 +2,7 @@
 //! penetration, Compton/Rayleigh scatter, and K-X-ray fluorescence, plus `Dual` collimator.
 
 use crate::collimator::AnalyticalCollimator;
+use crate::special_collimators::{FanBeamCollimator, PinholeCollimator, SlitSlatCollimator};
 use simind_core::{
     fast_ln, CollimatorRoutine, CrossSectionTable, HoleShape, IniConfig, InteractionKind, Photon,
     SimConfig, SimRng,
@@ -230,6 +231,9 @@ pub enum Collimator {
         mc: MonteCarloCollimator,
         cutoff_kev: f64,
     },
+    Pinhole(PinholeCollimator),
+    FanBeam(FanBeamCollimator),
+    SlitSlat(SlitSlatCollimator),
     None {
         z_detector_cm: f64,
     },
@@ -261,9 +265,16 @@ impl Collimator {
 
     pub fn acceptance_angle_deg(&self) -> f64 {
         match self {
-            Self::Analytical(a) | Self::MonteCarlo { analytical: a, .. } | Self::Dual { analytical: a, .. } => {
-                a.acceptance_angle_deg()
-            }
+            Self::Analytical(a)
+            | Self::MonteCarlo { analytical: a, .. }
+            | Self::Dual { analytical: a, .. } => a.acceptance_angle_deg(),
+            Self::Pinhole(p) => p.half_cone_rad.to_degrees(),
+            Self::FanBeam(f) => (2.0 * f.equiv_hole_radius_cm / f.length_cm.max(1.0e-6))
+                .atan()
+                .to_degrees(),
+            Self::SlitSlat(s) => (s.slat_gap_x_cm / s.slat_length_cm.max(1.0e-6))
+                .atan()
+                .to_degrees(),
             Self::None { .. } => 90.0,
         }
     }
@@ -274,6 +285,8 @@ impl Collimator {
             Self::MonteCarlo { analytical, mc } | Self::Dual { analytical, mc, .. } => {
                 mc.acceptance_theta_rad(analytical.theta_max_rad)
             }
+            Self::Pinhole(p) => p.half_cone_rad.min(0.49 * PI),
+            Self::FanBeam(_) | Self::SlitSlat(_) => 0.45 * PI,
             Self::None { .. } => 0.5 * PI,
         }
     }
@@ -302,6 +315,9 @@ impl Collimator {
                     analytical.transmit(photon)
                 }
             }
+            Self::Pinhole(p) => p.transmit(photon),
+            Self::FanBeam(f) => f.transmit(photon),
+            Self::SlitSlat(s) => s.transmit(photon),
             Self::None { z_detector_cm } => {
                 if photon.dir.z > 1.0e-12 {
                     let dz = *z_detector_cm - photon.pos.z;

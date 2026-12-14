@@ -95,6 +95,7 @@ fn voxel_nifti_spect_and_scattwin_run_cleanly() {
         orbit,
         collimator,
         detector,
+        czt_detector: None,
         energy_windows: wins,
     });
 

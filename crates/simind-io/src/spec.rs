@@ -48,8 +48,27 @@ impl Default for SimulationSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct JaszczakSphereSpec {
+    pub center_cm: [f64; 3],
+    pub radii_cm: [f64; 3],
+    pub activity_rel: f64,
+}
+
+impl Default for JaszczakSphereSpec {
+    fn default() -> Self {
+        Self {
+            center_cm: [0.0, 0.0, 0.0],
+            radii_cm: [1.0, 1.0, 1.0],
+            activity_rel: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SourceSection {
-    /// `"point"`, `"ellipsoid"`, `"box"`, `"horizontal_cylinder"`, `"vertical_cylinder"`, or `"voxel"`.
+    /// `"point"`, `"ellipsoid"`, `"box"`, `"horizontal_cylinder"`, `"vertical_cylinder"`,
+    /// `"voxel"`, `"jaszczak"`, `"myocardium"`, or `"transmission"`.
     pub kind: String,
     /// Monoenergetic photon energy in keV (used when `isotope` is `None`).
     pub energy_kev: f64,
@@ -61,6 +80,12 @@ pub struct SourceSection {
     pub position_cm: [f64; 3],
     /// Optional `NIfTI` voxel activity volume (`.nii` / `.nii.gz`) when `kind = "voxel"`.
     pub file: Option<String>,
+    /// Jaszczak hot spheres when `kind = "jaszczak"`.
+    pub spheres: Vec<JaszczakSphereSpec>,
+    /// Left-ventricle wall thickness (cm) when `kind = "myocardium"`.
+    pub myocard_wall_thickness_cm: f64,
+    /// Optional perfusion defect angular wedge `[phi_min_deg, phi_max_deg]` when `kind = "myocardium"`.
+    pub myocard_defect_deg: Option<[f64; 2]>,
 }
 
 impl Default for SourceSection {
@@ -74,6 +99,9 @@ impl Default for SourceSection {
             half_dims_cm: [0.0, 0.0, 0.0],
             position_cm: [0.0, 0.0, 0.0],
             file: None,
+            spheres: Vec::new(),
+            myocard_wall_thickness_cm: 1.0,
+            myocard_defect_deg: None,
         }
     }
 }
@@ -120,6 +148,17 @@ pub struct CollimatorSection {
     pub shift_y_cm: Option<f64>,
     /// `"circular"`, `"square"`, `"hexagonal"`, `"hexagonal_rotated"`.
     pub hole_shape: Option<String>,
+    /// Focal length (cm) for `pinhole` (aperture-to-detector) or `fan_beam` collimators.
+    pub focal_length_cm: f64,
+    /// Pinhole aperture radius (cm) when `mode = "pinhole"`.
+    pub aperture_radius_cm: f64,
+    /// Pinhole acceptance half-cone angle (degrees) when `mode = "pinhole"`.
+    pub half_cone_deg: f64,
+    /// Slit-slat parameters when `mode = "slit_slat"`.
+    pub slit_width_cm: f64,
+    pub slat_height_cm: f64,
+    pub slat_gap_cm: f64,
+    pub slat_septa_cm: f64,
 }
 
 impl Default for CollimatorSection {
@@ -137,6 +176,13 @@ impl Default for CollimatorSection {
             shift_x_cm: None,
             shift_y_cm: None,
             hole_shape: None,
+            focal_length_cm: 20.0,
+            aperture_radius_cm: 0.25,
+            half_cone_deg: 30.0,
+            slit_width_cm: 0.3,
+            slat_height_cm: 3.0,
+            slat_gap_cm: 0.2,
+            slat_septa_cm: 0.05,
         }
     }
 }
@@ -144,6 +190,8 @@ impl Default for CollimatorSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DetectorSection {
+    /// `"scintillation"` (default) or `"czt"` (solid-state CZT with Hecht trapping).
+    pub model: String,
     pub crystal: String,
     pub thickness_cm: f64,
     pub half_length_x_cm: f64,
@@ -161,11 +209,17 @@ pub struct DetectorSection {
     pub energy_resolution_fwhm_pct: f64,
     pub intrinsic_spatial_fwhm_cm: f64,
     pub energy_res_model: EnergyResModel,
+    /// CZT anode pixel pitch (cm), electron/hole mean drift paths (cm), and electronic noise FWHM (keV).
+    pub czt_pixel_pitch_cm: f64,
+    pub czt_electron_mpath_cm: f64,
+    pub czt_hole_mpath_cm: f64,
+    pub czt_fwhm_electronic_kev: f64,
 }
 
 impl Default for DetectorSection {
     fn default() -> Self {
         Self {
+            model: "scintillation".to_owned(),
             crystal: "nai".to_owned(),
             thickness_cm: 0.953,
             half_length_x_cm: 25.0,
@@ -182,6 +236,10 @@ impl Default for DetectorSection {
             energy_resolution_fwhm_pct: 8.8,
             intrinsic_spatial_fwhm_cm: 0.34,
             energy_res_model: EnergyResModel::default(),
+            czt_pixel_pitch_cm: 0.246,
+            czt_electron_mpath_cm: 10.0,
+            czt_hole_mpath_cm: 0.5,
+            czt_fwhm_electronic_kev: 3.0,
         }
     }
 }
@@ -220,6 +278,14 @@ pub struct ScoringSection {
     pub energy_window_low_kev: f64,
     pub energy_window_high_kev: f64,
     pub extra_windows: Vec<EnergyWindow>,
+    /// Write per-event list-mode output (`listmode.csv`).
+    pub listmode: bool,
+    /// Write pixel-wise Monte Carlo standard error (`std_error.nii.gz`).
+    pub std_error: bool,
+    /// Write geometric / septal-penetration / septal-scatter split projections (`penetrate_*.nii.gz`).
+    pub penetrate: bool,
+    /// Optional paralyzable dead-time in microseconds (`> 0.0` records pileup loss metrics).
+    pub pileup_dead_time_us: f64,
 }
 
 impl Default for ScoringSection {
@@ -233,6 +299,10 @@ impl Default for ScoringSection {
             energy_window_low_kev: 126.0,
             energy_window_high_kev: 154.0,
             extra_windows: Vec::new(),
+            listmode: false,
+            std_error: false,
+            penetrate: false,
+            pileup_dead_time_us: 0.0,
         }
     }
 }

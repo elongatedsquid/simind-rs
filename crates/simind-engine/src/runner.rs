@@ -12,7 +12,8 @@ use simind_core::{
 };
 use wide::f32x8;
 use simind_detector::{
-    layer::transport_cover_layer, AnalyticalCollimator, Collimator, ScintillationDetector,
+    layer::transport_cover_layer, AnalyticalCollimator, Collimator, CztDetector,
+    ScintillationDetector,
 };
 use simind_io::output::SimulationSummary;
 use simind_physics::{
@@ -113,6 +114,7 @@ pub struct SimulationContext {
     pub orbit: SpectOrbit,
     pub collimator: Collimator,
     pub detector: ScintillationDetector,
+    pub czt_detector: Option<CztDetector>,
     pub energy_windows: Vec<EnergyWindow>,
 }
 
@@ -148,6 +150,7 @@ impl SimulationContext {
             orbit,
             collimator,
             detector,
+            czt_detector: None,
             energy_windows: Vec::new(),
         }
     }
@@ -415,6 +418,7 @@ fn simulate_chunk<R: SimRng>(
         && scattwin.is_none()
         && phantom_excl1 == 0
         && ctx.detector.crystal_exclude_mask == 0
+        && ctx.czt_detector.is_none()
         && radius_delta_cm == 0.0
     {
         simulate_chunk_analytical(
@@ -1221,15 +1225,20 @@ fn trace_to_detector<R: SimRng>(
     tally.entering_crystal_weight += photon.weight;
 
     let always_blur_xy = scattwin.is_some();
-    if let Some(outcome) = ctx.detector.transport(
-        photon,
-        &ctx.crystal_table,
-        ctx.backscatter_table.as_ref(),
-        ewin_low,
-        ewin_high,
-        always_blur_xy,
-        rng,
-    ) {
+    let outcome = if let Some(czt) = &ctx.czt_detector {
+        czt.transport(photon, &ctx.crystal_table, rng)
+    } else {
+        ctx.detector.transport(
+            photon,
+            &ctx.crystal_table,
+            ctx.backscatter_table.as_ref(),
+            ewin_low,
+            ewin_high,
+            always_blur_xy,
+            rng,
+        )
+    };
+    if let Some(outcome) = outcome {
         tally.record_detection(&outcome, kev_per_ch, ewin_low, ewin_high, pixsiz);
         if let Some(sw) = scattwin {
             sw.record_hit(

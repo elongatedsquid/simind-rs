@@ -166,6 +166,7 @@ extra_windows = [
         orbit,
         collimator,
         detector,
+        czt_detector: None,
         energy_windows: vec![
             EnergyWindow {
                 lower_kev: 126.0,
@@ -290,6 +291,7 @@ energy_window_high_kev = 400.0
         orbit,
         collimator,
         detector,
+        czt_detector: None,
         energy_windows: wins,
     });
 

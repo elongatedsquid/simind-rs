@@ -280,6 +280,11 @@ impl GpuEngine {
         opts: &RunOptions,
     ) -> Result<SimulationOutput> {
         let start = Instant::now();
+        if ctx.czt_detector.is_some() {
+            return Err(GpuError::Unsupported(
+                "solid-state CZT detector is currently CPU-only".to_owned(),
+            ));
+        }
 
         let cfg = &ctx.config;
         let ini = &ctx.ini;
@@ -652,6 +657,12 @@ impl GpuEngine {
                 *cutoff_kev as f32,
                 mc.simulate_xrays,
             ),
+            Collimator::Pinhole(_) | Collimator::FanBeam(_) | Collimator::SlitSlat(_) => {
+                return Err(GpuError::Unsupported(
+                    "specialized pinhole/fan-beam/slit-slat collimators are currently CPU-only"
+                        .to_owned(),
+                ));
+            }
             Collimator::None { z_detector_cm } => (
                 3_u32,
                 0.0_f32,

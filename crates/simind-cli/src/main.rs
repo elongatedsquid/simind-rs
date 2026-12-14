@@ -3,14 +3,19 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use glam::DVec3;
-use simind_detector::{Collimator, ScintillationDetector};
+use simind_core::JaszczakSphere;
+use simind_detector::{
+    Collimator, CztDetector, FanBeamCollimator, PinholeCollimator, ScintillationDetector,
+    SlitSlatCollimator,
+};
 use simind_engine::{run_simulation, PhantomModel, RunOptions, SimulationContext, SourceModel};
 use simind_io::{
     read_nifti_f32, write_mhd_f32, write_nifti_f32, write_spectrum_csv, write_summary_json,
     PhysicsDatabase, SimSpec,
 };
 use simind_physics::{
-    AnalyticalPhantom, AnalyticalSource, IsotopeSampler, SpectOrbit, VoxelPhantom, VoxelSource,
+    AnalyticalPhantom, AnalyticalSource, IsotopeSampler, JaszczakSource, MyocardSource,
+    SpectOrbit, TransmissionSource, VoxelPhantom, VoxelSource,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -129,20 +134,57 @@ fn main() -> Result<()> {
         PhantomModel::Analytical(AnalyticalPhantom::from_config(&cfg))
     };
 
-    let source = if spec.source.kind.eq_ignore_ascii_case("voxel") {
-        let rel = spec
-            .source
-            .file
-            .as_deref()
-            .context("voxel source requires `source.file` (.nii / .nii.gz)")?;
-        let (vol, spacing) = read_nifti_f32(base_dir.join(rel))?;
-        SourceModel::Voxel(VoxelSource::from_volume(
-            &vol,
-            DVec3::from(spacing),
-            DVec3::from(spec.source.position_cm),
-        ))
-    } else {
-        SourceModel::Analytical(AnalyticalSource::from_config(&cfg))
+    let source = match spec.source.kind.to_ascii_lowercase().as_str() {
+        "voxel" => {
+            let rel = spec
+                .source
+                .file
+                .as_deref()
+                .context("voxel source requires `source.file` (.nii / .nii.gz)")?;
+            let (vol, spacing) = read_nifti_f32(base_dir.join(rel))?;
+            SourceModel::Voxel(VoxelSource::from_volume(
+                &vol,
+                DVec3::from(spacing),
+                DVec3::from(spec.source.position_cm),
+            ))
+        }
+        "jaszczak" => {
+            let spheres: Vec<JaszczakSphere> = spec
+                .source
+                .spheres
+                .iter()
+                .map(|s| JaszczakSphere {
+                    center_cm: s.center_cm,
+                    radii_cm: s.radii_cm,
+                    activity_rel: s.activity_rel,
+                    wall_or_param: 0.0,
+                })
+                .collect();
+            SourceModel::Jaszczak(JaszczakSource::new(
+                spheres,
+                DVec3::from(spec.source.position_cm),
+            ))
+        }
+        "myocardium" | "myocard" => {
+            let mut m = MyocardSource::new(
+                DVec3::from(spec.source.half_dims_cm),
+                spec.source.myocard_wall_thickness_cm,
+                DVec3::from(spec.source.position_cm),
+            );
+            if let Some([p0, p1]) = spec.source.myocard_defect_deg {
+                m.defect_phi_range = Some((p0.to_radians(), p1.to_radians()));
+            }
+            SourceModel::Myocard(m)
+        }
+        "transmission" => SourceModel::Transmission(TransmissionSource {
+            energy_kev: spec.source.energy_kev.abs(),
+            half_length_x_cm: spec.source.half_dims_cm[0].max(0.5),
+            half_width_y_cm: spec.source.half_dims_cm[1].max(0.5),
+            shift_cm: DVec3::from(spec.source.position_cm),
+            polar_angle_rad: 0.0,
+            azimuth_angle_rad: 0.0,
+        }),
+        _ => SourceModel::Analytical(AnalyticalSource::from_config(&cfg)),
     };
 
     let mut orbit = SpectOrbit::from_config(&cfg);
@@ -152,8 +194,66 @@ fn main() -> Result<()> {
     let max_collim_mu = collimator_table
         .as_ref()
         .map_or(50.0, |t| t.lookup(spec.source.energy_kev.abs().max(20.0), 0).total);
-    let collimator = Collimator::from_config(&cfg, &ini, max_collim_mu);
+    let collimator = match spec.collimator.mode.to_ascii_lowercase().as_str() {
+        "pinhole" => {
+            let z_det = cfg.params.distance_to_detector_cm();
+            let f = spec.collimator.focal_length_cm.max(1.0);
+            Collimator::Pinhole(PinholeCollimator {
+                z_aperture_cm: z_det - f,
+                z_detector_cm: z_det,
+                aperture_radius_cm: spec.collimator.aperture_radius_cm.max(0.01),
+                half_cone_rad: spec.collimator.half_cone_deg.to_radians(),
+                offset_xy_cm: [0.0, 0.0],
+            })
+        }
+        "fan_beam" | "fanbeam" => {
+            let z_det = cfg.params.distance_to_detector_cm();
+            let l = cfg.params.collimator_thickness_cm().max(0.5);
+            let r = 0.5 * cfg.params.collimator_hole_x_cm().max(0.05);
+            let pitch = cfg.params.collimator_hole_x_cm() + cfg.params.collimator_septa_x_cm();
+            Collimator::FanBeam(FanBeamCollimator {
+                z_detector_cm: z_det,
+                length_cm: l,
+                focal_length_cm: spec.collimator.focal_length_cm,
+                equiv_hole_radius_cm: r,
+                unit_cell_area_cm2: (pitch * pitch).max(1.0e-4),
+            })
+        }
+        "slit_slat" | "slitslat" => {
+            let z_det = cfg.params.distance_to_detector_cm();
+            let f = spec.collimator.focal_length_cm.max(1.0);
+            let gap = spec.collimator.slat_gap_cm.max(0.01);
+            let septa = spec.collimator.slat_septa_cm.max(0.0);
+            Collimator::SlitSlat(SlitSlatCollimator {
+                z_slit_cm: z_det - f,
+                z_detector_cm: z_det,
+                slit_half_width_y_cm: 0.5 * spec.collimator.slit_width_cm.max(0.01),
+                slat_length_cm: spec.collimator.slat_height_cm.max(0.1),
+                slat_gap_x_cm: gap,
+                slat_pitch_x_cm: gap + septa,
+            })
+        }
+        _ => Collimator::from_config(&cfg, &ini, max_collim_mu),
+    };
     let detector = ScintillationDetector::from_config(&cfg, &ini, energy_res_model);
+    let czt_detector = if spec.detector.model.eq_ignore_ascii_case("czt") {
+        Some(CztDetector {
+            z_front_cm: detector.z_front_cm,
+            thickness_z_cm: detector.thickness_z_cm,
+            half_length_x_cm: detector.half_length_x_cm,
+            half_width_y_cm: detector.half_width_y_cm.unwrap_or(detector.half_length_x_cm),
+            pixel_pitch_cm: spec.detector.czt_pixel_pitch_cm.max(0.01),
+            electron_mpath_cm: spec.detector.czt_electron_mpath_cm,
+            hole_mpath_cm: spec.detector.czt_hole_mpath_cm,
+            cie_grid: None,
+            fwhm_electronic_kev: spec.detector.czt_fwhm_electronic_kev,
+            simulate_xrays: detector.simulate_xrays,
+            cutoff_kev: detector.cutoff_kev,
+            exclude_mask: detector.crystal_exclude_mask,
+        })
+    } else {
+        None
+    };
 
     let ctx = Arc::new(SimulationContext {
         config: cfg,
@@ -170,6 +270,7 @@ fn main() -> Result<()> {
         orbit,
         collimator,
         detector,
+        czt_detector,
         energy_windows,
     });
 
@@ -184,8 +285,14 @@ fn main() -> Result<()> {
     let out = if cli.gpu {
         let gpu = simind_gpu::GpuEngine::new().context("failed to initialize wgpu GPU engine")?;
         println!("Using GPU: {} ({})", gpu.adapter_name, gpu.backend_name);
-        gpu.run_simulation(&ctx, &opts)
-            .context("GPU simulation failed")?
+        match gpu.run_simulation(&ctx, &opts) {
+            Ok(o) => o,
+            Err(simind_gpu::GpuError::Unsupported(reason)) => {
+                eprintln!("GPU note: {reason}; falling back to multi-core CPU.");
+                run_simulation(&ctx, &opts)
+            }
+            Err(e) => return Err(e).context("GPU simulation failed"),
+        }
     } else {
         run_simulation(&ctx, &opts)
     };

@@ -52,6 +52,7 @@ fn jaszczak_spheres_simulation_runs_and_scores() {
         collimator_table: None,
         cover_table: None,
         backscatter_table: None,
+        czt_detector: None,
         energy_windows: Vec::new(),
     });
 
