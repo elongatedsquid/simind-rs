@@ -97,7 +97,7 @@ struct SimUniforms {
     xray_e_kb: f32,
 
     xray_p_ka: f32,
-    _pad0: f32,
+    inv_init_w_scaled: f32,
     _pad1: f32,
     _pad2: f32,
 }
@@ -445,8 +445,12 @@ impl GpuEngine {
             _ => 2,
         };
 
-        // Choose ~65,536 active GPU threads (256 workgroups × 256 threads) for high occupancy
-        let target_threads = 65_536_u32;
+        // Scale occupancy: 512 workgroups (131,072 threads) for >=50M histories, 256 otherwise
+        let target_threads = if total_hist_u32 >= 50_000_000 {
+            131_072_u32
+        } else {
+            65_536_u32
+        };
         let histories_per_thread = total_hist_u32.div_ceil(target_threads).max(1);
         let num_threads = total_hist_u32.div_ceil(histories_per_thread);
         let workgroups = num_threads.div_ceil(256);
@@ -506,10 +510,7 @@ impl GpuEngine {
         let mut total_prim_w = 0.0_f64;
         let mut total_scat_w = 0.0_f64;
         let mut total_orders = vec![0.0_f64; max_scatter as usize];
-
-        let zero_proj = vec![0_u8; proj_bytes as usize];
-        let zero_spec = vec![0_u8; spec_bytes as usize];
-        let zero_stats = vec![0_u8; stats_bytes as usize];
+        let inv_init_w_scaled = (1_048_576.0 / initial_weight.max(1.0e-30)) as f32;
 
         for (proj_idx, &angle_rad) in ctx.orbit.angles_rad.iter().enumerate() {
             let (sin_a, cos_a) = angle_rad.sin_cos();
@@ -583,21 +584,21 @@ impl GpuEngine {
                 xray_e_ka: ctx.crystal_table.k_xray_energy_kev[0] as f32,
                 xray_e_kb: ctx.crystal_table.k_xray_energy_kev[1] as f32,
                 xray_p_ka: ctx.crystal_table.k_xray_rel_prob[0] as f32,
-                _pad0: 0.0,
+                inv_init_w_scaled,
                 _pad1: 0.0,
                 _pad2: 0.0,
             };
 
             self.queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-            self.queue.write_buffer(&proj_buf, 0, &zero_proj);
-            self.queue.write_buffer(&spec_buf, 0, &zero_spec);
-            self.queue.write_buffer(&stats_buf, 0, &zero_stats);
 
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("simind-encoder"),
                 });
+            encoder.clear_buffer(&proj_buf, 0, None);
+            encoder.clear_buffer(&spec_buf, 0, None);
+            encoder.clear_buffer(&stats_buf, 0, None);
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("simind-pass"),

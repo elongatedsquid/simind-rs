@@ -73,7 +73,7 @@ struct SimUniforms {
     xray_e_kb: f32,
 
     xray_p_ka: f32,
-    _pad0: f32,
+    inv_init_w_scaled: f32,
     _pad1: f32,
     _pad2: f32,
 };
@@ -473,7 +473,20 @@ struct LocalStats {
     ord1: f32,
     ord2: f32,
     ord3: f32,
+    spare_norm: f32,
+    has_spare: u32,
 };
+
+fn next_normal(rng: ptr<function, vec4<u32>>, ls: ptr<function, LocalStats>) -> f32 {
+    if (*ls).has_spare != 0u {
+        (*ls).has_spare = 0u;
+        return (*ls).spare_norm;
+    }
+    let pair = rng_normal_pair(rng);
+    (*ls).spare_norm = pair.y;
+    (*ls).has_spare = 1u;
+    return pair.x;
+}
 
 fn transport_crystal(
     pos_in: vec3<f32>,
@@ -601,7 +614,7 @@ fn transport_crystal(
 
     if (cfg.flags & 8u) != 0u {
         let sigma_e = sqrt(max(deposited, 0.0)) * cfg.energy_sigma_coeff;
-        let n_e = rng_normal_pair(rng).x;
+        let n_e = next_normal(rng, ls);
         det_e = max(deposited + n_e * sigma_e, 0.0);
         if det_e >= cfg.ewin_low && det_e <= cfg.ewin_high {
             let n_xy = rng_normal_pair(rng);
@@ -613,7 +626,7 @@ fn transport_crystal(
     (*ls).hits += 1u;
     (*ls).spec_w += weight;
 
-    let w_rel_u32 = u32(max(weight / max(cfg.initial_weight, 1.0e-30) * FIXED_SCALE + 0.5, 0.0));
+    let w_rel_u32 = u32(max(weight * cfg.inv_init_w_scaled + 0.5, 0.0));
 
     if cfg.inv_kev_per_ch > 0.0 && det_e >= 0.0 {
         let bin = u32(det_e * cfg.inv_kev_per_ch);
@@ -670,15 +683,19 @@ fn main(
     let start_h = gid * cfg.histories_per_thread;
     let n_h = select(0u, min(cfg.histories_per_thread, cfg.total_histories - start_h), start_h < cfg.total_histories);
     var rng = rng_init(cfg.seed_lo, cfg.seed_hi, gid, cfg.proj_idx);
-    var ls = LocalStats(0u, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    var ls = LocalStats(0u, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u);
 
     let linear_theta = (cfg.flags & 1u) != 0u;
+    let small_theta = linear_theta && (cfg.theta_max <= 0.25);
     let cs_hv0 = lookup_cs(cfg.hv0, cfg.phantom_lut_off, cfg.phantom_lut_len);
     let is_zero_angle = abs(cfg.sin_angle) < 1.0e-7;
+    let is_point_src = cfg.source_kind == 5u;
+    let fixed_origin = cfg.src_pos.xyz;
+    let fixed_in_phant = phantom_contains(fixed_origin);
 
     for (var h = 0u; h < n_h; h = h + 1u) {
-        let origin = sample_source_pos(&rng);
-        let in_phant = phantom_contains(origin);
+        let origin = select(sample_source_pos(&rng), fixed_origin, is_point_src);
+        let in_phant = select(phantom_contains(origin), fixed_in_phant, is_point_src);
 
         // 1. Primary forced-detection branch
         {
@@ -686,18 +703,27 @@ fn main(
             let phi = TAU * rng_f32(&rng);
             var sin_t = 0.0;
             var cos_t = 1.0;
+            var inv_w = 1.0;
             var w_cone = 0.0;
-            if linear_theta {
+            if small_theta {
+                let theta = cfg.theta_max * u;
+                let t2 = theta * theta;
+                sin_t = theta * (1.0 - t2 * (0.16666667 - t2 * 0.008333333));
+                cos_t = 1.0 - t2 * (0.5 - t2 * 0.041666668);
+                inv_w = 1.0 + t2 * (0.5 + t2 * 0.20833333);
+                w_cone = 0.5 * cfg.theta_max * sin_t;
+            } else if linear_theta {
                 let theta = cfg.theta_max * u;
                 sin_t = sin(theta);
                 cos_t = cos(theta);
+                inv_w = 1.0 / cos_t;
                 w_cone = 0.5 * cfg.theta_max * sin_t;
             } else {
                 cos_t = 1.0 - u * (1.0 - cfg.cos_max);
                 sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+                inv_w = 1.0 / cos_t;
                 w_cone = 0.5 * (1.0 - cfg.cos_max);
             }
-            let inv_w = 1.0 / cos_t;
             let t = cfg.slope_to_t * sin_t * inv_w;
             if t < 1.0 {
                 let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
@@ -773,18 +799,27 @@ fn main(
                 let phi = TAU * rng_f32(&rng);
                 var sin_t = 0.0;
                 var cos_t_c = 1.0;
+                var inv_w = 1.0;
                 var w_cone = 0.0;
-                if linear_theta {
+                if small_theta {
+                    let theta = cfg.theta_max * u;
+                    let t2 = theta * theta;
+                    sin_t = theta * (1.0 - t2 * (0.16666667 - t2 * 0.008333333));
+                    cos_t_c = 1.0 - t2 * (0.5 - t2 * 0.041666668);
+                    inv_w = 1.0 + t2 * (0.5 + t2 * 0.20833333);
+                    w_cone = 0.5 * cfg.theta_max * sin_t;
+                } else if linear_theta {
                     let theta = cfg.theta_max * u;
                     sin_t = sin(theta);
                     cos_t_c = cos(theta);
+                    inv_w = 1.0 / cos_t_c;
                     w_cone = 0.5 * cfg.theta_max * sin_t;
                 } else {
                     cos_t_c = 1.0 - u * (1.0 - cfg.cos_max);
                     sin_t = sqrt(max(1.0 - cos_t_c * cos_t_c, 0.0));
+                    inv_w = 1.0 / cos_t_c;
                     w_cone = 0.5 * (1.0 - cfg.cos_max);
                 }
-                let inv_w = 1.0 / cos_t_c;
                 let t = cfg.slope_to_t * sin_t * inv_w;
                 if t < 1.0 {
                     let dir_cam = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t_c);
