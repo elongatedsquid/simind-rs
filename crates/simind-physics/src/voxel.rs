@@ -1,22 +1,33 @@
-//! Voxelized 3D phantoms & sources (`phpath_` voxel branch, `read_smap_`, `prepare_hu2d_`).
+//! Voxelized 3D phantoms & sources with exact 3D DDA (Amanatides-Woo) + 8×8×8 macro-voxel
+//! empty-space skipping and local-majorant Woodcock delta-tracking.
 
 use glam::DVec3;
 use ndarray::Array3;
-use simind_core::{CrossSectionTable, SimRng};
+use simind_core::{fast_ln, CrossSectionTable, SimRng};
+
+const MACRO_SHIFT: usize = 3; // 8×8×8 macro-voxels
+const MACRO_SIZE: usize = 1 << MACRO_SHIFT;
 
 /// 3D voxelized density phantom (density in g/cm^3, shape `[nk, nj, ni]`).
 #[derive(Debug, Clone)]
 pub struct VoxelPhantom {
-    /// Density map in g/cm^3, indexed `[k, j, i]` (X=k/slice or Z=k depending on orientation).
-    /// SIMIND convention: slice index `k` is along X (axial patient axis), `i` along Y, `j` along Z.
+    /// Density map in g/cm^3, indexed `[k, j, i]` (X=k/slice, Y=i, Z=j).
     pub density: Array3<f32>,
+    /// Contiguous row-major flat copy of `density` for zero-stride-check inner loops.
+    density_flat: Vec<f32>,
+    dims: [usize; 3], // [nk, nj, ni]
+    /// Coarse `8×8×8` macro-voxel max-density majorant grid (512× smaller than `density`).
+    macro_max_density: Vec<f32>,
+    macro_dims: [usize; 3], // [mk, mj, mi]
     /// Voxel spacing `(dx_slice, dy_pix, dz_pix)` in cm.
     pub voxel_size_cm: DVec3,
+    /// Precomputed `1.0 / voxel_size_cm`.
+    inv_voxel_size_cm: DVec3,
     /// Bounding box half-extents in cm (`0.5 * dims * voxel_size`).
     pub half_dims_cm: DVec3,
     /// Density threshold (g/cm^3) above which secondary (e.g. bone) cross-sections are used.
     pub bone_threshold_g_cm3: f64,
-    /// Ray-tracing step size (cm, `.smc` Index 38).
+    /// Legacy step size parameter (retained for API compatibility; 3D DDA is exact).
     pub step_size_cm: f64,
 }
 
@@ -33,9 +44,49 @@ impl VoxelPhantom {
             0.5 * (ni as f64) * voxel_size_cm.y,
             0.5 * (nj as f64) * voxel_size_cm.z,
         );
+        let inv_voxel_size_cm = DVec3::new(
+            voxel_size_cm.x.max(1.0e-12).recip(),
+            voxel_size_cm.y.max(1.0e-12).recip(),
+            voxel_size_cm.z.max(1.0e-12).recip(),
+        );
+
+        let mut density_flat = Vec::with_capacity(nk * nj * ni);
+        for k in 0..nk {
+            for j in 0..nj {
+                for i in 0..ni {
+                    density_flat.push(density[[k, j, i]]);
+                }
+            }
+        }
+
+        let mk = nk.div_ceil(MACRO_SIZE);
+        let mj = nj.div_ceil(MACRO_SIZE);
+        let mi = ni.div_ceil(MACRO_SIZE);
+        let mut macro_max_density = vec![0.0_f32; mk * mj * mi];
+        for k in 0..nk {
+            let b_k = k >> MACRO_SHIFT;
+            for j in 0..nj {
+                let b_j = j >> MACRO_SHIFT;
+                let row_off = (k * nj + j) * ni;
+                let m_row = (b_k * mj + b_j) * mi;
+                for i in 0..ni {
+                    let v = density_flat[row_off + i];
+                    let slot = &mut macro_max_density[m_row + (i >> MACRO_SHIFT)];
+                    if v > *slot {
+                        *slot = v;
+                    }
+                }
+            }
+        }
+
         Self {
             density,
+            density_flat,
+            dims: [nk, nj, ni],
+            macro_max_density,
+            macro_dims: [mk, mj, mi],
             voxel_size_cm,
+            inv_voxel_size_cm,
             half_dims_cm,
             bone_threshold_g_cm3,
             step_size_cm: step_size_cm.max(0.05),
@@ -45,16 +96,16 @@ impl VoxelPhantom {
     /// Map a 3D point `pos` (cm) to voxel indices `(k, j, i)` if inside the volume.
     #[inline]
     pub fn pos_to_voxel(&self, pos: DVec3) -> Option<(usize, usize, usize)> {
-        let (nk, nj, ni) = self.density.dim();
-        let fx = (pos.x + self.half_dims_cm.x) / self.voxel_size_cm.x;
-        let fy = (pos.y + self.half_dims_cm.y) / self.voxel_size_cm.y;
-        let fz = (pos.z + self.half_dims_cm.z) / self.voxel_size_cm.z;
+        let [nk, nj, ni] = self.dims;
+        let fx = (pos.x + self.half_dims_cm.x) * self.inv_voxel_size_cm.x;
+        let fy = (pos.y + self.half_dims_cm.y) * self.inv_voxel_size_cm.y;
+        let fz = (pos.z + self.half_dims_cm.z) * self.inv_voxel_size_cm.z;
         if fx < 0.0 || fy < 0.0 || fz < 0.0 {
             return None;
         }
-        let k = fx.floor() as usize;
-        let i = fy.floor() as usize;
-        let j = fz.floor() as usize;
+        let k = fx as usize;
+        let i = fy as usize;
+        let j = fz as usize;
         if k < nk && j < nj && i < ni {
             Some((k, j, i))
         } else {
@@ -65,29 +116,19 @@ impl VoxelPhantom {
     /// Density (g/cm^3) at `pos`, or `0.0` outside the volume.
     #[inline]
     pub fn density_at(&self, pos: DVec3) -> f64 {
+        let [_, nj, ni] = self.dims;
         self.pos_to_voxel(pos)
-            .map_or(0.0, |(k, j, i)| f64::from(self.density[[k, j, i]]))
+            .map_or(0.0, |(k, j, i)| f64::from(self.density_flat[(k * nj + j) * ni + i]))
     }
 
-    /// Compute integrated optical depth $\int \mu(s)\,ds$ from `pos` along unit ray `dir`
-    /// until exiting the bounding box (`phpath_` voxel ray-tracing).
-    #[expect(clippy::too_many_arguments, reason = "hot voxel ray-tracing kernel")]
-    pub fn optical_depth_to_exit(
-        &self,
-        pos: DVec3,
-        dir: DVec3,
+    #[inline]
+    fn mass_atten_pair(
         energy_kev: f64,
         primary_table: &CrossSectionTable,
         secondary_table: Option<&CrossSectionTable>,
         excl_primary: u8,
         excl_secondary: u8,
-    ) -> f64 {
-        let max_dist = crate::geometry::path_to_box(pos, dir, self.half_dims_cm);
-        if max_dist <= 0.0 {
-            return 0.0;
-        }
-
-        // Mass attenuation coefficients (cm^2/g) = linear_mu / nominal_density
+    ) -> (f64, f64) {
         let cs1 = primary_table.lookup(energy_kev, excl_primary);
         let mu_mass_1 = if primary_table.density_g_cm3 > 0.0 {
             cs1.total / primary_table.density_g_cm3
@@ -102,29 +143,170 @@ impl VoxelPhantom {
                 cs2.total
             }
         });
+        (mu_mass_1, mu_mass_2)
+    }
 
-        let ds = self.step_size_cm;
-        let mut s = 0.5 * ds;
+    /// Distance from `(pos + dir * t_cur)` to exit the current `8×8×8` macro-voxel `(bk, bj, bi)`.
+    #[inline]
+    fn dist_to_macro_exit(&self, p: DVec3, dir: DVec3, bk: usize, bj: usize, bi: usize) -> f64 {
+        let macro_vx = (MACRO_SIZE as f64) * self.voxel_size_cm.x;
+        let macro_vy = (MACRO_SIZE as f64) * self.voxel_size_cm.y;
+        let macro_vz = (MACRO_SIZE as f64) * self.voxel_size_cm.z;
+
+        let tx = if dir.x > 1.0e-15 {
+            let x_hi = ((bk + 1) as f64) * macro_vx - self.half_dims_cm.x;
+            (x_hi - p.x) / dir.x
+        } else if dir.x < -1.0e-15 {
+            let x_lo = (bk as f64) * macro_vx - self.half_dims_cm.x;
+            (x_lo - p.x) / dir.x
+        } else {
+            f64::INFINITY
+        };
+
+        let ty = if dir.y > 1.0e-15 {
+            let y_hi = ((bi + 1) as f64) * macro_vy - self.half_dims_cm.y;
+            (y_hi - p.y) / dir.y
+        } else if dir.y < -1.0e-15 {
+            let y_lo = (bi as f64) * macro_vy - self.half_dims_cm.y;
+            (y_lo - p.y) / dir.y
+        } else {
+            f64::INFINITY
+        };
+
+        let tz = if dir.z > 1.0e-15 {
+            let z_hi = ((bj + 1) as f64) * macro_vz - self.half_dims_cm.z;
+            (z_hi - p.z) / dir.z
+        } else if dir.z < -1.0e-15 {
+            let z_lo = (bj as f64) * macro_vz - self.half_dims_cm.z;
+            (z_lo - p.z) / dir.z
+        } else {
+            f64::INFINITY
+        };
+
+        tx.min(ty).min(tz).max(0.0)
+    }
+
+    /// Initialize Amanatides-Woo 3D DDA state from a point `p` inside the voxel bounding box.
+    #[inline]
+    fn init_dda(&self, p: DVec3, dir: DVec3, t_cur: f64) -> ([isize; 3], [f64; 3], [f64; 3], [isize; 3]) {
+        let [nk, nj, ni] = self.dims;
+        let gx = (p.x + self.half_dims_cm.x) * self.inv_voxel_size_cm.x;
+        let gy = (p.y + self.half_dims_cm.y) * self.inv_voxel_size_cm.y;
+        let gz = (p.z + self.half_dims_cm.z) * self.inv_voxel_size_cm.z;
+
+        let k = (gx.floor() as isize).clamp(0, (nk as isize) - 1);
+        let i = (gy.floor() as isize).clamp(0, (ni as isize) - 1);
+        let j = (gz.floor() as isize).clamp(0, (nj as isize) - 1);
+
+        let axis_setup = |g: f64, idx: isize, d: f64, vox: f64| -> (isize, f64, f64) {
+            if d > 1.0e-15 {
+                let inv_d = d.recip();
+                (1, t_cur + (((idx + 1) as f64) - g) * vox * inv_d, vox * inv_d)
+            } else if d < -1.0e-15 {
+                let inv_d = (-d).recip();
+                (-1, t_cur + (g - (idx as f64)) * vox * inv_d, vox * inv_d)
+            } else {
+                (0, f64::INFINITY, f64::INFINITY)
+            }
+        };
+
+        let (sx, tmx, tdx) = axis_setup(gx, k, dir.x, self.voxel_size_cm.x);
+        let (sy, tmy, tdy) = axis_setup(gy, i, dir.y, self.voxel_size_cm.y);
+        let (sz, tmz, tdz) = axis_setup(gz, j, dir.z, self.voxel_size_cm.z);
+        ([k, j, i], [tmx, tmy, tmz], [tdx, tdy, tdz], [sx, sz, sy])
+    }
+
+    /// Compute exact integrated optical depth $\int \mu(s)\,ds$ from `pos` along unit ray `dir`
+    /// to phantom exit using **Amanatides-Woo 3D DDA + 8×8×8 empty-macro-voxel skipping**.
+    #[expect(clippy::too_many_arguments, reason = "hot voxel ray-tracing kernel")]
+    pub fn optical_depth_to_exit(
+        &self,
+        pos: DVec3,
+        dir: DVec3,
+        energy_kev: f64,
+        primary_table: &CrossSectionTable,
+        secondary_table: Option<&CrossSectionTable>,
+        excl_primary: u8,
+        excl_secondary: u8,
+    ) -> f64 {
+        let max_dist = crate::geometry::path_to_box(pos, dir, self.half_dims_cm);
+        if max_dist <= 0.0 || self.density_flat.is_empty() {
+            return 0.0;
+        }
+
+        let (mu_mass_1, mu_mass_2) = Self::mass_atten_pair(
+            energy_kev,
+            primary_table,
+            secondary_table,
+            excl_primary,
+            excl_secondary,
+        );
+
+        let [nk, nj, ni] = self.dims;
+        let [_, mj, mi] = self.macro_dims;
+        let mut t_cur = 0.0;
+        let (mut idx, mut t_max, t_delta, step) = self.init_dda(pos, dir, 0.0);
         let mut tau = 0.0;
-        while s < max_dist {
-            let step = ds.min(max_dist - (s - 0.5 * ds));
-            let p = pos + dir * s;
-            let rho = self.density_at(p);
+
+        while t_cur < max_dist {
+            let ku = idx[0] as usize;
+            let ju = idx[1] as usize;
+            let iu = idx[2] as usize;
+            if ku >= nk || ju >= nj || iu >= ni {
+                break;
+            }
+
+            // Skip completely empty 8×8×8 macro-voxels in one jump
+            let bk = ku >> MACRO_SHIFT;
+            let bj = ju >> MACRO_SHIFT;
+            let bi = iu >> MACRO_SHIFT;
+            if self.macro_max_density[(bk * mj + bj) * mi + bi] <= 0.0 {
+                let p_cur = pos + dir * t_cur;
+                let dt_skip = self.dist_to_macro_exit(p_cur, dir, bk, bj, bi);
+                let t_jump = (t_cur + dt_skip + 1.0e-7).min(max_dist);
+                if t_jump >= max_dist {
+                    break;
+                }
+                t_cur = t_jump;
+                let (n_idx, n_tmax, _, _) = self.init_dda(pos + dir * t_cur, dir, t_cur);
+                idx = n_idx;
+                t_max = n_tmax;
+                continue;
+            }
+
+            let t_next = t_max[0].min(t_max[1]).min(t_max[2]).min(max_dist);
+            let chord = (t_next - t_cur).max(0.0);
+            let rho = f64::from(self.density_flat[(ku * nj + ju) * ni + iu]);
             if rho > 0.0 {
                 let mu_mass = if rho > self.bone_threshold_g_cm3 {
                     mu_mass_2
                 } else {
                     mu_mass_1
                 };
-                tau += rho * mu_mass * step;
+                tau += rho * mu_mass * chord;
             }
-            s += ds;
+
+            t_cur = t_next;
+            if t_cur >= max_dist {
+                break;
+            }
+
+            if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+                idx[0] += step[0];
+                t_max[0] += t_delta[0];
+            } else if t_max[1] <= t_max[2] {
+                idx[2] += step[2];
+                t_max[1] += t_delta[1];
+            } else {
+                idx[1] += step[1];
+                t_max[2] += t_delta[2];
+            }
         }
         tau
     }
 
-    /// Advance along ray `dir` by a target optical depth `target_tau`, returning the new
-    /// position and whether the interaction point lies inside the voxel volume.
+    /// Advance along ray `dir` by an exact target optical depth `target_tau` using 3D DDA +
+    /// empty-macro-voxel skipping, returning `(hit_position, is_bone)`.
     #[expect(clippy::too_many_arguments, reason = "hot voxel ray-stepping kernel")]
     pub fn step_by_optical_depth(
         &self,
@@ -138,49 +320,152 @@ impl VoxelPhantom {
         excl_secondary: u8,
     ) -> Option<(DVec3, bool)> {
         let max_dist = crate::geometry::path_to_box(pos, dir, self.half_dims_cm);
-        if max_dist <= 0.0 || target_tau <= 0.0 {
+        if max_dist <= 0.0 || target_tau <= 0.0 || self.density_flat.is_empty() {
             return None;
         }
 
-        let cs1 = primary_table.lookup(energy_kev, excl_primary);
-        let mu_mass_1 = if primary_table.density_g_cm3 > 0.0 {
-            cs1.total / primary_table.density_g_cm3
-        } else {
-            cs1.total
-        };
-        let mu_mass_2 = secondary_table.map_or(mu_mass_1, |t2| {
-            let cs2 = t2.lookup(energy_kev, excl_secondary);
-            if t2.density_g_cm3 > 0.0 {
-                cs2.total / t2.density_g_cm3
-            } else {
-                cs2.total
-            }
-        });
+        let (mu_mass_1, mu_mass_2) = Self::mass_atten_pair(
+            energy_kev,
+            primary_table,
+            secondary_table,
+            excl_primary,
+            excl_secondary,
+        );
 
-        let ds = self.step_size_cm;
-        let mut s = 0.0;
+        let [nk, nj, ni] = self.dims;
+        let [_, mj, mi] = self.macro_dims;
+        let mut t_cur = 0.0;
+        let (mut idx, mut t_max, t_delta, step) = self.init_dda(pos, dir, 0.0);
         let mut acc_tau = 0.0;
-        while s < max_dist {
-            let step = ds.min(max_dist - s);
-            let mid = pos + dir * (s + 0.5 * step);
-            let rho = self.density_at(mid);
+
+        while t_cur < max_dist {
+            let ku = idx[0] as usize;
+            let ju = idx[1] as usize;
+            let iu = idx[2] as usize;
+            if ku >= nk || ju >= nj || iu >= ni {
+                break;
+            }
+
+            let bk = ku >> MACRO_SHIFT;
+            let bj = ju >> MACRO_SHIFT;
+            let bi = iu >> MACRO_SHIFT;
+            if self.macro_max_density[(bk * mj + bj) * mi + bi] <= 0.0 {
+                let p_cur = pos + dir * t_cur;
+                let dt_skip = self.dist_to_macro_exit(p_cur, dir, bk, bj, bi);
+                let t_jump = (t_cur + dt_skip + 1.0e-7).min(max_dist);
+                if t_jump >= max_dist {
+                    return None;
+                }
+                t_cur = t_jump;
+                let (n_idx, n_tmax, _, _) = self.init_dda(pos + dir * t_cur, dir, t_cur);
+                idx = n_idx;
+                t_max = n_tmax;
+                continue;
+            }
+
+            let t_next = t_max[0].min(t_max[1]).min(t_max[2]).min(max_dist);
+            let chord = (t_next - t_cur).max(0.0);
+            let rho = f64::from(self.density_flat[(ku * nj + ju) * ni + iu]);
             if rho > 0.0 {
                 let is_bone = rho > self.bone_threshold_g_cm3;
                 let mu_lin = rho * if is_bone { mu_mass_2 } else { mu_mass_1 };
-                let dtau = mu_lin * step;
+                let dtau = mu_lin * chord;
                 if acc_tau + dtau >= target_tau {
-                    let frac = (target_tau - acc_tau) / dtau.max(1.0e-30);
-                    return Some((pos + dir * (s + frac * step), is_bone));
+                    let dt = (target_tau - acc_tau) / mu_lin.max(1.0e-30);
+                    return Some((pos + dir * (t_cur + dt), is_bone));
                 }
                 acc_tau += dtau;
             }
-            s += step;
+
+            t_cur = t_next;
+            if t_cur >= max_dist {
+                break;
+            }
+
+            if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+                idx[0] += step[0];
+                t_max[0] += t_delta[0];
+            } else if t_max[1] <= t_max[2] {
+                idx[2] += step[2];
+                t_max[1] += t_delta[1];
+            } else {
+                idx[1] += step[1];
+                t_max[2] += t_delta[2];
+            }
+        }
+        None
+    }
+
+    /// Sample an exact analog free-flight interaction site `(hit_pos, is_bone)` inside the voxel
+    /// volume via **local-majorant 8×8×8 macro-voxel Woodcock delta-tracking**.
+    ///
+    /// Returns `None` if the photon escapes the bounding box without interacting.
+    #[expect(clippy::too_many_arguments, reason = "hot Woodcock delta-tracking kernel")]
+    pub fn sample_interaction_woodcock<R: SimRng>(
+        &self,
+        mut pos: DVec3,
+        dir: DVec3,
+        energy_kev: f64,
+        primary_table: &CrossSectionTable,
+        secondary_table: Option<&CrossSectionTable>,
+        excl_primary: u8,
+        excl_secondary: u8,
+        rng: &mut R,
+    ) -> Option<(DVec3, bool)> {
+        if self.density_flat.is_empty() {
+            return None;
+        }
+        let (mu_mass_1, mu_mass_2) = Self::mass_atten_pair(
+            energy_kev,
+            primary_table,
+            secondary_table,
+            excl_primary,
+            excl_secondary,
+        );
+        let mu_mass_max = mu_mass_1.max(mu_mass_2);
+        if mu_mass_max <= 0.0 {
+            return None;
+        }
+
+        let [_, nj, ni] = self.dims;
+        let [_, mj, mi] = self.macro_dims;
+
+        for _ in 0..4096 {
+            let (ku, ju, iu) = self.pos_to_voxel(pos)?;
+            let bk = ku >> MACRO_SHIFT;
+            let bj = ju >> MACRO_SHIFT;
+            let bi = iu >> MACRO_SHIFT;
+            let rho_max = f64::from(self.macro_max_density[(bk * mj + bj) * mi + bi]);
+            let dt_exit = self.dist_to_macro_exit(pos, dir, bk, bj, bi);
+
+            if rho_max <= 0.0 {
+                pos += dir * (dt_exit + 1.0e-7);
+                continue;
+            }
+
+            let mu_maj = rho_max * mu_mass_max;
+            let step = -fast_ln(rng.uniform().max(1.0e-30)) / mu_maj;
+            if step >= dt_exit {
+                pos += dir * (dt_exit + 1.0e-7);
+                continue;
+            }
+
+            pos += dir * step;
+            let (hk, hj, hi) = self.pos_to_voxel(pos)?;
+            let rho = f64::from(self.density_flat[(hk * nj + hj) * ni + hi]);
+            if rho > 0.0 {
+                let is_bone = rho > self.bone_threshold_g_cm3;
+                let mu_real = rho * if is_bone { mu_mass_2 } else { mu_mass_1 };
+                if rng.uniform() * mu_maj <= mu_real {
+                    return Some((pos, is_bone));
+                }
+            }
         }
         None
     }
 }
 
-/// 3D voxelized radioactive source with $O(\log N)$ CDF sampling (`smap_source_init_`).
+/// 3D voxelized radioactive source with $O(\log N)$ CDF sampling.
 #[derive(Debug, Clone)]
 pub struct VoxelSource {
     /// Cumulative activity weights normalized to `[0, 1]`.
@@ -244,16 +529,100 @@ impl VoxelSource {
     }
 }
 
-/// Multi-segment CT Hounsfield Unit (HU) to mass density (g/cm^3) conversion (`multisegmentdensity_`).
+/// Multi-segment CT Hounsfield Unit (HU) to mass density (g/cm^3) conversion.
 #[inline]
 pub fn hu_to_density_g_cm3(hu: f64) -> f64 {
     if hu <= -1000.0 {
         0.0
     } else if hu < 0.0 {
-        // Air (-1000 -> 0.0012) to water (0 -> 1.0)
         0.001_2 + (hu + 1000.0) * (1.0 - 0.001_2) / 1000.0
     } else {
-        // Soft tissue / bone bilinear slope
         1.0 + hu * 0.000_565
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simind_core::{CrossSectionSample, XoshiroRng};
+
+    fn make_unit_table(mu_total: f64) -> CrossSectionTable {
+        let mut t = CrossSectionTable {
+            material: "test".to_owned(),
+            density_g_cm3: 1.0,
+            effective_z: 7.42,
+            fluorescence_yield: [0.0; 3],
+            k_xray_energy_kev: [0.0; 6],
+            k_xray_rel_prob: [0.0; 3],
+            max_energy_kev: 500.0,
+            is_solid_state: false,
+            rel_mass: [0.0; 3],
+            k_binding_energy_kev: [0.0; 3],
+            x_momentum: vec![0.0, 1.0],
+            scatter_functions: vec![0.0, 7.42],
+            form_factors: vec![7.42, 0.0],
+            photo: vec![mu_total; 400],
+            compton: vec![0.0; 400],
+            coherent: vec![0.0; 400],
+            pair: vec![0.0; 400],
+            linear_lut: vec![CrossSectionSample::new(mu_total, 0.0, 0.0, 0.0); 400],
+            scatter_ratio_fast: vec![1.0; 401],
+            rayleigh_q_grid: Vec::new(),
+            rayleigh_cdf: Vec::new(),
+        };
+        t.rebuild_lut();
+        t
+    }
+
+    #[test]
+    fn dda_optical_depth_matches_analytical_box() {
+        // 24x24x24 volume (0.5 cm voxels => 12 cm cube), air shell + inner 8x8x8 water box (4 cm)
+        let mut dens = Array3::<f32>::zeros((24, 24, 24));
+        for k in 8..16 {
+            for j in 8..16 {
+                for i in 8..16 {
+                    dens[[k, j, i]] = 1.0;
+                }
+            }
+        }
+        let vp = VoxelPhantom::new(dens, DVec3::splat(0.5), 1.17, 0.2);
+        let tbl = make_unit_table(0.15);
+
+        // Oblique ray from center (0,0,0) through the 4 cm inner cube + 4 cm air shell
+        let dir = DVec3::new(0.3, -0.4, 0.866_025_4).normalize();
+        let expected_d = crate::geometry::path_to_box(DVec3::ZERO, dir, DVec3::splat(2.0));
+        let expected_tau = expected_d * 0.15;
+        let got_tau = vp.optical_depth_to_exit(DVec3::ZERO, dir, 140.0, &tbl, None, 0, 0);
+        assert!(
+            (got_tau - expected_tau).abs() < 1e-6,
+            "got={got_tau}, expected={expected_tau}"
+        );
+    }
+
+    #[test]
+    fn macro_voxel_woodcock_matches_mean_free_path() {
+        // 32x32x32 uniform slab (1 cm voxels => 32 cm cube) with mu = 0.2 cm^-1
+        // Expected survival probability over 16 cm along +Z is exp(-3.2) = 0.040762
+        let dens = Array3::<f32>::from_elem((32, 32, 32), 1.0);
+        let vp = VoxelPhantom::new(dens, DVec3::splat(1.0), 1.17, 0.2);
+        let tbl = make_unit_table(0.2);
+        let mut rng = XoshiroRng::from_seed_u64(12345);
+
+        let n = 50_000;
+        let mut escaped = 0usize;
+        for _ in 0..n {
+            if vp
+                .sample_interaction_woodcock(DVec3::ZERO, DVec3::Z, 140.0, &tbl, None, 0, 0, &mut rng)
+                .is_none()
+            {
+                escaped += 1;
+            }
+        }
+        let got_p = (escaped as f64) / (n as f64);
+        let exp_p = (-3.2_f64).exp();
+        assert!(
+            (got_p - exp_p).abs() < 0.005,
+            "woodcock escape prob got={got_p:.4}, expected={exp_p:.4}"
+        );
     }
 }

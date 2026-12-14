@@ -26,6 +26,7 @@ use std::time::Instant;
 
 /// Unified phantom representation (analytical homogeneous or 3D voxel density volume).
 #[derive(Debug, Clone)]
+#[expect(clippy::large_enum_variant, reason = "stored once inside Arc<SimulationContext>")]
 pub enum PhantomModel {
     Analytical(AnalyticalPhantom),
     Voxel(VoxelPhantom),
