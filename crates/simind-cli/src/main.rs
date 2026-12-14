@@ -145,6 +145,15 @@ fn main() -> Result<()> {
     {
         let _ = cfg.params.set(29, v);
     }
+    if let Some(nn) = legacy_sw.get("NN")
+        && let Ok(v) = nn.parse::<f64>()
+    {
+        let _ = cfg.params.set(26, v);
+    }
+    let seed = legacy_sw
+        .get("RR")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(cli.seed);
 
     let input_dir = cli.input.parent().unwrap_or_else(|| Path::new("."));
     let ini_path = legacy_sw
@@ -320,7 +329,7 @@ fn main() -> Result<()> {
 
     let opts = RunOptions {
         rng_kind: cli.rng.into(),
-        seed: cli.seed,
+        seed,
         histories_override: cli.histories,
         input_name: input_stem,
         output_name: output_base.clone(),
@@ -353,12 +362,24 @@ fn main() -> Result<()> {
         };
         let img_name = format!("{output_base}.{img_ext}");
         output::write_projection_f32(&img_name, &result.projections)?;
-        output::write_interfile_header(
-            format!("{output_base}.{hdr_ext}"),
-            &img_name,
-            &cfg,
-            &result.summary,
-        )?;
+        if cfg.flags.interfile_output() || !ini_cfg.write_mhd_header {
+            output::write_interfile_header(
+                format!("{output_base}.{hdr_ext}"),
+                &img_name,
+                &cfg,
+                &result.summary,
+            )?;
+        } else {
+            let shape = result.projections.shape();
+            let pix_mm = cfg.params.pixel_size_cm() * 10.0;
+            voxel::write_mhd_header(
+                format!("{output_base}.mhd"),
+                &img_name,
+                [shape[2], shape[1], shape[0]],
+                [pix_mm, pix_mm, pix_mm],
+                "MET_FLOAT",
+            )?;
+        }
     }
 
     if let Some(sw) = &result.scattwin {

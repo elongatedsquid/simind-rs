@@ -516,7 +516,6 @@ dependencies = [
  "simind-physics",
  "simind-scoring",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
