@@ -80,6 +80,33 @@ pub trait SimRng {
         let (c, s) = self.unit_circle();
         (u, c, s)
     }
+
+    /// Uniform `f32` in `[0, 1)`.
+    #[inline]
+    fn uniform_f32(&mut self) -> f32 {
+        self.uniform() as f32
+    }
+
+    /// Sample an independent `f32` uniform in `[0, 1)` AND a unit 2D vector `(cos_phi, sin_phi)`.
+    #[inline]
+    fn uniform_and_unit_circle_f32(&mut self) -> (f32, f32, f32) {
+        let (u, c, s) = self.uniform_and_unit_circle();
+        (u as f32, c as f32, s as f32)
+    }
+
+    /// Pair of independent `f32` standard normal `N(0, 1)` variates.
+    #[inline]
+    fn normal_pair_f32(&mut self) -> (f32, f32) {
+        let (u, c, s) = self.uniform_and_unit_circle_f32();
+        let r = (-2.0_f32 * crate::fast_ln_f32(u.max(1.0e-30_f32))).sqrt();
+        (r * c, r * s)
+    }
+
+    /// Standard normal `N(0, 1)` in `f32`.
+    #[inline]
+    fn normal_f32(&mut self) -> f32 {
+        self.normal() as f32
+    }
 }
 
 /// Modern parallel-friendly RNG wrapping `Xoshiro256PlusPlus` with branchless LUT Box-Muller normals.
@@ -157,6 +184,41 @@ impl SimRng for XoshiroRng {
         }
         let (n0, n1) = self.normal_pair();
         self.spare_normal = n1;
+        self.has_spare = true;
+        n0
+    }
+
+    #[inline(always)]
+    fn uniform_f32(&mut self) -> f32 {
+        const SCALE: f32 = 1.0 / ((1_u32 << 24) as f32);
+        ((self.inner.next_u64() >> 40) as f32) * SCALE
+    }
+
+    #[inline(always)]
+    fn uniform_and_unit_circle_f32(&mut self) -> (f32, f32, f32) {
+        const SCALE: f32 = 1.0 / ((1_u32 << 24) as f32);
+        let bits = self.inner.next_u64();
+        let u = ((bits >> 40) as f32) * SCALE;
+        let idx = (bits as usize) & TRIG_LUT_MASK;
+        let (c, s) = UNIT_CIRCLE_LUT[idx];
+        (u, c, s)
+    }
+
+    #[inline(always)]
+    fn normal_pair_f32(&mut self) -> (f32, f32) {
+        let (u, c, s) = self.uniform_and_unit_circle_f32();
+        let r = (-2.0_f32 * crate::fast_ln_f32(u.max(1.0e-30_f32))).sqrt();
+        (r * c, r * s)
+    }
+
+    #[inline(always)]
+    fn normal_f32(&mut self) -> f32 {
+        if self.has_spare {
+            self.has_spare = false;
+            return self.spare_normal as f32;
+        }
+        let (n0, n1) = self.normal_pair_f32();
+        self.spare_normal = f64::from(n1);
         self.has_spare = true;
         n0
     }

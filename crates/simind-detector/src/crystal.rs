@@ -1,15 +1,15 @@
 //! Scintillation crystal transport, energy resolution, and spatial blurring (`crystal_`).
 
 use crate::backscatter::transport_backscatter;
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use simind_core::{
-    fast_exp, fast_ln, CrossSectionTable, EnergyResModel, IniConfig, InteractionKind, Photon,
-    SimConfig, SimRng,
+    fast_exp, fast_exp_f32, fast_ln, fast_ln_f32, CrossSectionTable, EnergyResModel, IniConfig,
+    InteractionKind, Photon, SimConfig, SimRng,
 };
 use simind_physics::{
-    compton_scatter_trig, compton_scatter_trig_lut, pair_production_photon, rayleigh_scatter,
-    rotate_direction_trig, sample_interaction, sample_isotropic, sample_k_xray,
-    ELECTRON_REST_MASS_KEV,
+    compton_scatter_trig, compton_scatter_trig_f32, pair_production_photon, rayleigh_scatter,
+    rotate_direction_trig, rotate_direction_trig_f32, sample_interaction, sample_isotropic,
+    sample_k_xray, ELECTRON_REST_MASS_KEV,
 };
 
 /// Conversion factor from FWHM to Gaussian standard deviation: $1 / (2 \sqrt{2 \ln 2})$.
@@ -259,19 +259,18 @@ impl ScintillationDetector {
         })
     }
 
-    /// Register-only, compact crystal transport for unmasked analytical runs.
+    /// Register-only, compact `f32` crystal transport for unmasked analytical runs.
     ///
-    /// Eliminates 168-byte `Photon` struct construction, skips redundant aperture/direction checks
-    /// (caller guarantees `(pos.x, pos.y)` is inside the aperture and `dir.z > 0`), and keeps the
-    /// hot loop small enough to stay L1i-resident with all RNG/LUT helpers fully inlined.
+    /// Uses 24-byte `CrossSectionSampleF32`, `fast_exp_f32`, `fast_ln_f32`, and `Vec3` (`vsqrtss`/`vdivss`)
+    /// while keeping final statistical weight in `f64`.
     #[expect(clippy::too_many_arguments, reason = "specialized hot crystal transport kernel")]
     #[inline]
     pub fn transport_fast<R: SimRng>(
         &self,
-        mut pos: DVec3,
-        mut dir: DVec3,
+        pos_in: DVec3,
+        dir_in: DVec3,
         inv_dir_z: f64,
-        mut energy_kev: f64,
+        energy_in: f64,
         mut weight: f64,
         scatter_order: u32,
         crystal_table: &CrossSectionTable,
@@ -281,35 +280,40 @@ impl ScintillationDetector {
         ewin_high_kev: f64,
         rng: &mut R,
     ) -> Option<DetectionOutcome> {
-        let z_front = self.z_front_cm;
-        let z_back = z_front + self.thickness_z_cm;
+        let mut pos = pos_in.as_vec3();
+        let mut dir = dir_in.as_vec3();
+        let mut energy_kev = energy_in as f32;
+        let cutoff = self.cutoff_kev as f32;
+        let z_front = self.z_front_cm as f32;
+        let z_back = (self.z_front_cm + self.thickness_z_cm) as f32;
         let use_bs = self.simulate_backscatter && backscatter_table.is_some();
 
         let mut forced_first = self.forced_interaction;
-        let mut deposited = 0.0;
-        let mut centroid_sum = DVec3::ZERO;
+        let mut deposited = 0.0_f32;
+        let mut centroid_sum = Vec3::ZERO;
         let mut interactions = 0_u32;
 
         for _ in 0..64 {
-            if energy_kev <= self.cutoff_kev || weight <= 0.0 {
+            if energy_kev <= cutoff || weight <= 0.0 {
                 break;
             }
-            let cs = crystal_table.lookup_unmasked(energy_kev);
+            let cs = crystal_table.lookup_unmasked_f32(energy_kev);
             if cs.total <= 0.0 {
                 break;
             }
 
             let step = if forced_first {
                 forced_first = false;
-                let max_path = self.thickness_z_cm * inv_dir_z;
-                let p_interact = 1.0 - fast_exp(-cs.total * max_path);
+                let max_path = (self.thickness_z_cm * inv_dir_z) as f32;
+                let p_interact = 1.0_f32 - fast_exp_f32(-cs.total * max_path);
                 if p_interact <= 0.0 {
                     break;
                 }
-                weight *= p_interact;
-                -fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30)) * cs.inv_total
+                weight *= f64::from(p_interact);
+                -fast_ln_f32((1.0_f32 - rng.uniform_f32() * p_interact).max(1.0e-30_f32))
+                    * cs.inv_total
             } else {
-                -fast_ln(rng.uniform().max(1.0e-30)) * cs.inv_total
+                -fast_ln_f32(rng.uniform_f32().max(1.0e-30_f32)) * cs.inv_total
             };
 
             let next_pos = pos + dir * step;
@@ -320,36 +324,44 @@ impl ScintillationDetector {
                 if use_bs
                     && let Some(bs_table) = backscatter_table
                     && dir.z > 0.0
-                    && self.try_backscatter(
-                        &mut pos,
-                        &mut dir,
-                        &mut energy_kev,
+                {
+                    let mut pos64 = pos.as_dvec3();
+                    let mut dir64 = dir.as_dvec3();
+                    let mut e64 = f64::from(energy_kev);
+                    if self.try_backscatter(
+                        &mut pos64,
+                        &mut dir64,
+                        &mut e64,
                         &mut weight,
-                        z_back,
+                        self.z_front_cm + self.thickness_z_cm,
                         bs_table,
                         rng,
-                    )
-                {
-                    continue;
+                    ) {
+                        pos = pos64.as_vec3();
+                        dir = dir64.as_vec3();
+                        energy_kev = e64 as f32;
+                        continue;
+                    }
                 }
                 break;
             }
-            if !self.inside_aperture(next_pos.x, next_pos.y) {
+            if !self.inside_aperture(f64::from(next_pos.x), f64::from(next_pos.y)) {
                 break;
             }
             pos = next_pos;
 
-            let r = rng.uniform() * cs.total;
+            let r = rng.uniform_f32() * cs.total;
             if r < cs.photo {
                 if self.simulate_xrays
-                    && let Some(e_xray) = sample_k_xray(energy_kev, crystal_table, rng)
+                    && let Some(e_xray) = sample_k_xray(f64::from(energy_kev), crystal_table, rng)
                 {
-                    let dep = energy_kev - e_xray;
+                    let ex = e_xray as f32;
+                    let dep = energy_kev - ex;
                     deposited += dep;
                     centroid_sum += pos * dep;
                     interactions += 1;
-                    energy_kev = e_xray;
-                    dir = sample_isotropic(rng);
+                    energy_kev = ex;
+                    dir = sample_isotropic(rng).as_vec3();
                     continue;
                 }
                 deposited += energy_kev;
@@ -358,24 +370,25 @@ impl ScintillationDetector {
                 break;
             } else if r < cs.photo + cs.compton {
                 let (cos_t, new_e, c_phi, s_phi) =
-                    compton_scatter_trig_lut(energy_kev, crystal_table, kn_cdf_lut, rng);
+                    compton_scatter_trig_f32(energy_kev, crystal_table, kn_cdf_lut, rng);
                 let dep = energy_kev - new_e;
                 deposited += dep;
                 centroid_sum += pos * dep;
                 interactions += 1;
                 energy_kev = new_e;
-                dir = rotate_direction_trig(dir, cos_t, c_phi, s_phi);
+                dir = rotate_direction_trig_f32(dir, cos_t, c_phi, s_phi);
             } else if r < cs.photo + cs.compton + cs.coherent {
-                let cos_t = rayleigh_scatter(energy_kev, crystal_table, rng);
-                let (c_phi, s_phi) = rng.unit_circle();
-                dir = rotate_direction_trig(dir, cos_t, c_phi, s_phi);
+                let cos_t = rayleigh_scatter(f64::from(energy_kev), crystal_table, rng) as f32;
+                let (_, c_phi, s_phi) = rng.uniform_and_unit_circle_f32();
+                dir = rotate_direction_trig_f32(dir, cos_t, c_phi, s_phi);
             } else {
-                let (dep, new_dir) = pair_production_photon(energy_kev, rng);
-                deposited += dep;
-                centroid_sum += pos * dep;
+                let (dep, new_dir) = pair_production_photon(f64::from(energy_kev), rng);
+                let dep32 = dep as f32;
+                deposited += dep32;
+                centroid_sum += pos * dep32;
                 interactions += 1;
-                energy_kev = ELECTRON_REST_MASS_KEV;
-                dir = new_dir;
+                energy_kev = ELECTRON_REST_MASS_KEV as f32;
+                dir = new_dir.as_vec3();
             }
         }
 
@@ -387,13 +400,13 @@ impl ScintillationDetector {
         } else {
             centroid_sum / deposited
         };
-        Some(self.finalize_outcome(
+        Some(self.finalize_outcome_f32(
             deposited,
             centroid,
             weight,
             scatter_order,
-            ewin_low_kev,
-            ewin_high_kev,
+            ewin_low_kev as f32,
+            ewin_high_kev as f32,
             rng,
         ))
     }
@@ -445,30 +458,29 @@ impl ScintillationDetector {
             * FWHM_TO_SIGMA
     }
 
-    #[expect(clippy::too_many_arguments, reason = "energy/spatial resolution finalizer")]
+    #[expect(clippy::too_many_arguments, reason = "f32 energy/spatial resolution finalizer")]
     #[inline(always)]
-    fn finalize_outcome<R: SimRng>(
+    fn finalize_outcome_f32<R: SimRng>(
         &self,
-        deposited_kev: f64,
-        centroid: DVec3,
+        deposited_kev: f32,
+        centroid: Vec3,
         weight: f64,
         scatter_order: u32,
-        ewin_low_kev: f64,
-        ewin_high_kev: f64,
+        ewin_low_kev: f32,
+        ewin_high_kev: f32,
         rng: &mut R,
     ) -> DetectionOutcome {
         let (det_e, det_x, det_y) = if self.simulate_resolution {
             let sigma_e = if self.energy_res_model.model_id == 0 {
-                deposited_kev.max(0.0).sqrt() * self.energy_sigma_coeff
+                deposited_kev.max(0.0).sqrt() * (self.energy_sigma_coeff as f32)
             } else {
-                self.sigma_e_parametric(deposited_kev)
+                self.sigma_e_parametric(f64::from(deposited_kev)) as f32
             };
-            let e_blur = (deposited_kev + rng.normal() * sigma_e).max(0.0);
+            let e_blur = (deposited_kev + rng.normal_f32() * sigma_e).max(0.0);
             if e_blur >= ewin_low_kev && e_blur <= ewin_high_kev {
-                let (nx, ny) = rng.normal_pair();
-                let x_blur = centroid.x + nx * self.spatial_sigma_cm;
-                let y_blur = centroid.y + ny * self.spatial_sigma_cm;
-                (e_blur, x_blur, y_blur)
+                let (nx, ny) = rng.normal_pair_f32();
+                let s_xy = self.spatial_sigma_cm as f32;
+                (e_blur, centroid.x + nx * s_xy, centroid.y + ny * s_xy)
             } else {
                 (e_blur, centroid.x, centroid.y)
             }
@@ -477,8 +489,8 @@ impl ScintillationDetector {
         };
 
         DetectionOutcome {
-            detected_energy_kev: det_e,
-            detected_xy_cm: [det_x, det_y],
+            detected_energy_kev: f64::from(det_e),
+            detected_xy_cm: [f64::from(det_x), f64::from(det_y)],
             weight,
             scatter_order,
         }

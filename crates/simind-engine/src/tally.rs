@@ -4,13 +4,14 @@ use ndarray::Array2;
 use simind_core::SimConfig;
 use simind_detector::DetectionOutcome;
 
-/// Accumulated tallies for one projection (thread-local during parallel execution, then merged).
+/// Accumulated tallies for one projection (thread-local L1d-friendly `f32` projection/spectrum
+/// per chunk, merged into `f64` scalar totals).
 #[derive(Debug, Clone)]
 pub struct Tally {
-    /// 2D projection image `[j, i]` (accumulated in `f64` for precision, cast to `f32` on write).
-    pub projection: Array2<f64>,
-    /// Energy pulse-height spectrum (`nrchan` bins).
-    pub spectrum: Vec<f64>,
+    /// 2D projection image `[j, i]` (L1d-friendly `f32` per thread: 16 KB for 64×64).
+    pub projection: Array2<f32>,
+    /// Energy pulse-height spectrum (`nrchan` bins, `f32` per thread: 2 KB for 512 bins).
+    pub spectrum: Vec<f32>,
     /// Total number of photons that deposited energy in the crystal.
     pub detector_hits: u64,
     /// Total weight of all photons entering the crystal (before detection efficiency).
@@ -59,7 +60,7 @@ impl Tally {
         if inv_kev_per_channel > 0.0 && outcome.detected_energy_kev >= 0.0 {
             let bin = (outcome.detected_energy_kev * inv_kev_per_channel) as usize;
             if let Some(slot) = self.spectrum.get_mut(bin) {
-                *slot += outcome.weight;
+                *slot += outcome.weight as f32;
             }
         }
 
@@ -86,9 +87,9 @@ impl Tally {
                 let j = fy as usize;
                 if i < ni && j < nj {
                     if let Some(slice) = self.projection.as_slice_mut() {
-                        slice[j * ni + i] += outcome.weight;
+                        slice[j * ni + i] += outcome.weight as f32;
                     } else {
-                        self.projection[[j, i]] += outcome.weight;
+                        self.projection[[j, i]] += outcome.weight as f32;
                     }
                 }
             }

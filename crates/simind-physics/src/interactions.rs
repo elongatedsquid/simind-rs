@@ -177,6 +177,56 @@ pub fn compton_scatter<R: SimRng>(
     compton_scatter_kahn_fallback(energy_kev, alpha, table, rng)
 }
 
+/// Pure-`f32` fused Compton scatter + uniform azimuth using a pre-dereferenced `kn_cdf_lut` slice.
+#[inline(always)]
+pub fn compton_scatter_trig_f32<R: SimRng>(
+    energy_kev: f32,
+    table: &CrossSectionTable,
+    kn_cdf_lut: &[f32],
+    rng: &mut R,
+) -> (f32, f32, f32, f32) {
+    let alpha = energy_kev * (1.0_f32 / (ELECTRON_REST_MASS_KEV as f32));
+    if energy_kev <= (KN_CDF_EMAX_KEV as f32) {
+        let (mut u, cos_phi, sin_phi) = rng.uniform_and_unit_circle_f32();
+        loop {
+            let se = (energy_kev.max(0.0).sqrt() * (KN_CDF_INV_SQRT_EMAX_SCALE as f32))
+                .min(KN_CDF_NE as f32);
+            let ie = (se as usize).min(KN_CDF_NE - 1);
+            let fe = se - (ie as f32);
+
+            let su = u.clamp(0.0, 1.0) * (KN_CDF_NU as f32);
+            let iu = (su as usize).min(KN_CDF_NU - 1);
+            let fu = su - (iu as f32);
+
+            let r0 = ie * KN_CDF_ROW_STRIDE + iu;
+            let r1 = r0 + KN_CDF_ROW_STRIDE;
+            let c00 = kn_cdf_lut[r0];
+            let c01 = kn_cdf_lut[r0 + 1];
+            let c10 = kn_cdf_lut[r1];
+            let c11 = kn_cdf_lut[r1 + 1];
+            let c0 = c00 + fu * (c01 - c00);
+            let c1 = c10 + fu * (c11 - c10);
+            let cos_t = (c0 + fe * (c1 - c0)).clamp(-1.0, 1.0);
+
+            let one_minus_c = (1.0_f32 - cos_t).max(0.0);
+            if energy_kev * energy_kev * one_minus_c >= 1230.0_f32 {
+                let eps = 1.0_f32 / (1.0_f32 + alpha * one_minus_c);
+                return (cos_t, energy_kev * eps, cos_phi, sin_phi);
+            }
+            let x_mom = f64::from(energy_kev * (0.5_f32 * one_minus_c).sqrt()) * (1.0 / HC_KEV_ANGSTROM);
+            let sf_ratio = table.scatter_ratio(x_mom) as f32;
+            if sf_ratio >= 1.0_f32 || rng.uniform_f32() <= sf_ratio {
+                let eps = 1.0_f32 / (1.0_f32 + alpha * one_minus_c);
+                return (cos_t, energy_kev * eps, cos_phi, sin_phi);
+            }
+            u = rng.uniform_f32();
+        }
+    }
+    let (cos_t, new_e, cp, sp) =
+        compton_scatter_trig_lut(f64::from(energy_kev), table, kn_cdf_lut, rng);
+    (cos_t as f32, new_e as f32, cp as f32, sp as f32)
+}
+
 /// Fused Compton scatter + uniform azimuth using a pre-dereferenced `kn_cdf_lut` slice (zero `LazyLock`).
 #[inline(always)]
 pub fn compton_scatter_trig_lut<R: SimRng>(

@@ -78,6 +78,49 @@ pub fn fast_ln(x: f64) -> f64 {
     (exp_raw as f64) * LN_2 + (ln_c + poly)
 }
 
+/// Precomputed `(1.0 / c_i, ln(c_i))` in `f32` (1 KB, L1d-resident) for `fast_ln_f32`.
+const LN_LUT_F32: [(f32, f32); LN_LUT_SIZE] = {
+    let mut table = [(0.0_f32, 0.0_f32); LN_LUT_SIZE];
+    let mut i = 0usize;
+    while i < LN_LUT_SIZE {
+        let (inv_c, ln_c) = LN_LUT[i];
+        table[i] = (inv_c as f32, ln_c as f32);
+        i += 1;
+    }
+    table
+};
+
+/// Fast `f32` `exp(x)` accurate to `< 2e-6` relative error on `[-87, 88]`.
+#[inline(always)]
+pub fn fast_exp_f32(x: f32) -> f32 {
+    if x < -87.0 {
+        return 0.0;
+    }
+    if x > 88.0 {
+        return f32::INFINITY;
+    }
+    let kf = (x * std::f32::consts::LOG2_E).round();
+    let k = kf as i32;
+    let r = x - kf * std::f32::consts::LN_2;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0)))));
+    let scale_bits = ((k + 127) as u32) << 23;
+    p * f32::from_bits(scale_bits)
+}
+
+/// Division-free, branch-free `f32` `ln(x)` for positive finite `x > 0`, accurate to `< 1e-6`.
+#[inline(always)]
+pub fn fast_ln_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let exp_raw = ((bits >> 23) & 0xFF) as i32 - 127;
+    let idx = ((bits >> (23 - LN_LUT_BITS)) as usize) & (LN_LUT_SIZE - 1);
+    let m = f32::from_bits((bits & 0x007F_FFFF) | (127_u32 << 23));
+
+    let (inv_c, ln_c) = LN_LUT_F32[idx];
+    let d = m * inv_c - 1.0;
+    let poly = d * (1.0 + d * (-0.5 + d * (1.0 / 3.0)));
+    (exp_raw as f32) * std::f32::consts::LN_2 + (ln_c + poly)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +144,24 @@ mod tests {
             let exact = x.ln();
             let err = (got - exact).abs();
             assert!(err < 1e-9, "fast_ln({x}): got {got}, exact {exact}, err {err}");
+        }
+    }
+
+    #[test]
+    fn fast_exp_and_ln_f32_accuracy() {
+        for i in -400..=100 {
+            let x = (i as f32) * 0.05;
+            let got = fast_exp_f32(x);
+            let exact = x.exp();
+            let rel = (got - exact).abs() / exact.max(1e-30);
+            assert!(rel < 1e-5, "fast_exp_f32({x}): got {got}, exact {exact}, rel {rel}");
+        }
+        for i in 1..=1000 {
+            let x = (i as f32) * 0.001;
+            let got = fast_ln_f32(x);
+            let exact = x.ln();
+            let err = (got - exact).abs();
+            assert!(err < 1e-5, "fast_ln_f32({x}): got {got}, exact {exact}, err {err}");
         }
     }
 }

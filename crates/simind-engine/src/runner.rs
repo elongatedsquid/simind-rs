@@ -277,7 +277,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
 
         for j in 0..nj {
             for i in 0..ni {
-                projections[[proj_idx, j, i]] = proj_tally.projection[[j, i]] as f32;
+                projections[[proj_idx, j, i]] = proj_tally.projection[[j, i]];
             }
         }
         total_tally.merge(&proj_tally);
@@ -334,7 +334,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
     let spectrum: Vec<f64> = total_tally
         .spectrum
         .iter()
-        .map(|&v| v / proj_norm)
+        .map(|&v| f64::from(v) / proj_norm)
         .collect();
     let max_value_spectrum = spectrum.iter().copied().fold(0.0_f64, f64::max);
     let max_value_projection = projections

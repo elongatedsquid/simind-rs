@@ -33,7 +33,32 @@ impl CrossSectionSample {
     }
 }
 
-/// Material cross-section and form-factor table loaded from `smc_dir/*.cr4`.
+/// Compact 24-byte `f32` linear attenuation sample (cm^-1) for L1d-friendly hot-loop lookups.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrossSectionSampleF32 {
+    pub photo: f32,
+    pub compton: f32,
+    pub coherent: f32,
+    pub pair: f32,
+    pub total: f32,
+    pub inv_total: f32,
+}
+
+impl CrossSectionSampleF32 {
+    #[inline]
+    pub fn from_f64(s: CrossSectionSample) -> Self {
+        Self {
+            photo: s.photo as f32,
+            compton: s.compton as f32,
+            coherent: s.coherent as f32,
+            pair: s.pair as f32,
+            total: s.total as f32,
+            inv_total: s.inv_total as f32,
+        }
+    }
+}
+
+/// Material cross-section and form-factor table loaded from `physics.pack`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossSectionTable {
     pub material: String,
@@ -59,6 +84,8 @@ pub struct CrossSectionTable {
     pub pair: Vec<f64>,
     /// Pre-multiplied, interleaved linear attenuation LUT (cm^-1) for single-cache-line lookup.
     pub linear_lut: Vec<CrossSectionSample>,
+    /// Compact 24-byte `f32` linear attenuation LUT (half the L1d footprint of `linear_lut`).
+    pub linear_lut_f32: Vec<CrossSectionSampleF32>,
     /// Precomputed uniform-grid incoherent scatter ratio `S(x, Z) / Z` for `x in [0, 2.0]` (401 bins, dx=0.005).
     pub scatter_ratio_fast: Vec<f64>,
     /// Precomputed cumulative integral `A(q) = integral_0^q [F(sqrt(t), Z)/F(0)]^2 dt` on `x_momentum^2`
@@ -74,13 +101,17 @@ impl CrossSectionTable {
         let rho = self.density_g_cm3;
         self.linear_lut.clear();
         self.linear_lut.reserve(self.photo.len());
+        self.linear_lut_f32.clear();
+        self.linear_lut_f32.reserve(self.photo.len());
         for i in 0..self.photo.len() {
-            self.linear_lut.push(CrossSectionSample::new(
+            let sample = CrossSectionSample::new(
                 self.photo[i] * rho,
                 self.compton[i] * rho,
                 self.coherent[i] * rho,
                 self.pair[i] * rho,
-            ));
+            );
+            self.linear_lut.push(sample);
+            self.linear_lut_f32.push(CrossSectionSampleF32::from_f64(sample));
         }
         let z_eff = self.effective_z.max(1.0);
         self.scatter_ratio_fast = (0..=400)
@@ -134,6 +165,15 @@ impl CrossSectionTable {
             )));
         }
         Ok(())
+    }
+
+    /// Compact 24-byte `f32` nearest-0.5-keV-bin lookup without interaction masking.
+    #[inline(always)]
+    pub fn lookup_unmasked_f32(&self, energy_kev: f32) -> CrossSectionSampleF32 {
+        let lut = &self.linear_lut_f32;
+        let max_idx = lut.len().saturating_sub(1);
+        let idx = ((energy_kev * 2.0 + 0.5) as usize).min(max_idx);
+        lut[idx]
     }
 
     /// Fast nearest-0.5-keV-bin lookup of linear attenuation cross-sections without interaction masking.
@@ -387,6 +427,7 @@ impl MaterialRecord {
             coherent: self.coherent.iter().copied().map(f64::from).collect(),
             pair: self.pair.iter().copied().map(f64::from).collect(),
             linear_lut: Vec::new(),
+            linear_lut_f32: Vec::new(),
             scatter_ratio_fast: Vec::new(),
             rayleigh_q_grid: Vec::new(),
             rayleigh_cdf: Vec::new(),

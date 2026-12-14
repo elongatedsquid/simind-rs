@@ -1,7 +1,7 @@
 //! Analytical ray-surface intersection solvers (`sppath_`, `rcpath_`, `cypath_`)
 //! and 3D direction transforms (`cosin_`, `newdir_`).
 
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use simind_core::SimRng;
 
 /// Sample an isotropic unit direction vector (`newdir_`) with zero trig calls and a single RNG draw.
@@ -47,6 +47,28 @@ pub fn sample_cone_direction<R: SimRng>(
         let dir = DVec3::new(sin_t * cos_phi, sin_t * sin_phi, cos_t);
         let weight = 0.5 * (1.0 - cos_max);
         (dir, weight)
+    }
+}
+
+/// Rotate `f32` unit direction `dir` by polar cosine `cos_theta` and unit azimuth `(cos_phi, sin_phi)`.
+#[inline(always)]
+pub fn rotate_direction_trig_f32(dir: Vec3, cos_theta: f32, cos_phi: f32, sin_phi: f32) -> Vec3 {
+    let sin_theta = (1.0_f32 - cos_theta * cos_theta).max(0.0).sqrt();
+    let u = dir.x;
+    let v = dir.y;
+    let w = dir.z;
+    let perp_sq = 1.0_f32 - w * w;
+    if perp_sq > 1.0e-12_f32 {
+        let perp = perp_sq.sqrt();
+        let s_over_p = sin_theta / perp;
+        Vec3::new(
+            s_over_p * (u * w * cos_phi - v * sin_phi) + u * cos_theta,
+            s_over_p * (v * w * cos_phi + u * sin_phi) + v * cos_theta,
+            -sin_theta * cos_phi * perp + w * cos_theta,
+        )
+    } else {
+        let sign = if w >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+        Vec3::new(sin_theta * cos_phi, sin_theta * sin_phi, sign * cos_theta)
     }
 }
 

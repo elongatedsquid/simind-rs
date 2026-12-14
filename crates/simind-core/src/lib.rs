@@ -13,12 +13,12 @@ pub use config::{
     ScorerKind, SimConfig, SmcFlags, SmcParams, SourceType,
 };
 pub use error::{CoreError, Result};
-pub use fast_math::{fast_exp, fast_ln};
+pub use fast_math::{fast_exp, fast_exp_f32, fast_ln, fast_ln_f32};
 pub use simd_math::{eval_gtf_f32x8, fast_exp_f32x8, horiz_cylinder_exit_f32x8};
 pub use photon::{InteractionKind, Photon};
 pub use rng::{SimRng, XoshiroRng};
 pub use tables::{
-    CollimatorRecord, CrossSectionSample, CrossSectionTable, CtUnit, EnergyResModel, EnergyWindow,
-    IsotopeLine, IsotopeTable, JaszczakSphere, MaterialRecord, PackEntry, PhysicsPack,
-    PhysicsPackToc,
+    CollimatorRecord, CrossSectionSample, CrossSectionSampleF32, CrossSectionTable, CtUnit,
+    EnergyResModel, EnergyWindow, IsotopeLine, IsotopeTable, JaszczakSphere, MaterialRecord,
+    PackEntry, PhysicsPack, PhysicsPackToc,
 };

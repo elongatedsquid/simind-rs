@@ -566,6 +566,7 @@ mod tests {
             coherent: vec![0.0; 400],
             pair: vec![0.0; 400],
             linear_lut: vec![CrossSectionSample::new(mu_total, 0.0, 0.0, 0.0); 400],
+            linear_lut_f32: Vec::new(),
             scatter_ratio_fast: vec![1.0; 401],
             rayleigh_q_grid: Vec::new(),
             rayleigh_cdf: Vec::new(),
