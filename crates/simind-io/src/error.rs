@@ -39,4 +39,10 @@ pub enum IoError {
 
     #[error("core validation error: {0}")]
     Core(#[from] simind_core::CoreError),
+
+    #[error("binary serialization error: {0}")]
+    Postcard(#[from] postcard::Error),
+
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
 }

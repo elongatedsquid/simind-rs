@@ -31,14 +31,41 @@ pub struct SimulationSummary {
     pub command_line: String,
 }
 
+impl SimulationSummary {
+    /// Verify all reported floating-point quantities are finite (no `NaN` or `Infinity` serialized as JSON `null`).
+    pub fn is_all_finite(&self) -> bool {
+        [
+            self.elapsed_secs,
+            self.acceptance_angle_deg,
+            self.initial_weight,
+            self.max_value_spectrum,
+            self.max_value_projection,
+            self.count_rate_spectrum,
+            self.count_rate_ewindow,
+            self.scatter_to_primary,
+            self.scatter_to_total,
+            self.efficiency_ewindow,
+            self.efficiency_spectrum,
+            self.sensitivity_cps_mbq,
+            self.sensitivity_cpm_uci,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+            && self.scatter_order_pct.iter().copied().all(f64::is_finite)
+    }
+}
+
 /// Write a pretty-printed JSON simulation summary (`summary.json`).
 pub fn write_summary_json(path: impl AsRef<Path>, summary: &SimulationSummary) -> Result<()> {
     let path = path.as_ref();
-    let json = serde_json::to_string_pretty(summary).map_err(|e| IoError::Parse {
-        file: path.display().to_string(),
-        line: 0,
-        message: format!("failed to serialize summary JSON: {e}"),
-    })?;
+    if !summary.is_all_finite() {
+        return Err(IoError::Parse {
+            file: path.display().to_string(),
+            line: 0,
+            message: "refusing to serialize non-finite (NaN/Inf) metric in SimulationSummary".to_owned(),
+        });
+    }
+    let json = serde_json::to_string_pretty(summary)?;
     fs::write(path, json).map_err(|source| IoError::WriteFile {
         path: path.to_path_buf(),
         source,

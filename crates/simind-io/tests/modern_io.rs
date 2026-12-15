@@ -1,80 +1,362 @@
+use byteorder::{LittleEndian, WriteBytesExt};
+use flate2::{write::GzEncoder, Compression};
 use ndarray::Array3;
-use simind_io::{
-    read_nifti_f32, write_mhd_f32, write_nifti_f32, write_spectrum_csv, write_summary_json,
-    PhysicsDatabase, SimSpec, SimulationSummary,
+use simind_core::{
+    CollimatorRoutine, CtUnit, HoleShape, IsotopeLine, IsotopeTable, MaterialRecord, PackEntry,
+    PhantomType, PhysicsPack, PhysicsPackToc, SourceType,
 };
+use simind_io::{
+    read_nifti_f32, spec::JaszczakSphereSpec, write_mhd_f32, write_nifti_f32, write_spectrum_csv,
+    write_summary_json, PhysicsDatabase, Result, SimSpec, SimulationSummary,
+};
+use std::io::{Cursor, Write};
 use std::path::Path;
 
+fn gzip_vec(data: &[u8]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let _ = enc.write_all(data);
+    enc.finish().unwrap_or_default()
+}
+
 #[test]
-fn embedded_physics_pack_loads_all_tables() {
-    let db = PhysicsDatabase::embedded().expect("load embedded physics.pack");
+fn embedded_physics_pack_loads_and_validates_all_tables() -> Result<()> {
+    let db = PhysicsDatabase::embedded()?;
     assert_eq!(db.toc().format_version, 2);
     assert_eq!(db.toc().materials.len(), 90);
     assert_eq!(db.toc().isotopes.len(), 223);
     assert_eq!(db.toc().collimators.len(), 113);
     assert_eq!(db.toc().ct_units.len(), 8);
 
-    let h2o = db.material("h2o").expect("h2o");
+    // Every embedded material table must satisfy CrossSectionTable::validate() and positive density
+    let h2o = db.material(" H2O ")?;
+    assert!(h2o.validate().is_ok());
     assert!((h2o.density_g_cm3 - 1.0).abs() < 1e-3);
     assert!(h2o.lookup_unmasked(140.0).total > 0.14);
 
-    let nai = db.material("nai").expect("nai");
+    let nai = db.material("nai")?;
     assert!(nai.fluorescence_yield[0] > 0.85);
 
-    let tc99m = db.isotope("tc99m").expect("tc99m");
-    assert!(!tc99m.lines.is_empty());
+    let tc99m = db.isotope(" TC99M ")?;
+    assert!(tc99m.lines.iter().any(|l| l.abundance > 0.8));
 
-    let legp = db.collimator("ge-legp").expect("ge-legp");
+    let legp = db.collimator(" GE-LEGP ")?;
     assert!((legp.length_cm - 4.1).abs() < 0.2);
+
+    assert!(db.ct_unit(4).is_some());
+    assert!(db.ct_unit(9999).is_none());
+
+    // Unknown lookup rejections
+    assert!(db.material("unobtainium").is_err());
+    assert!(db.isotope("tc999z").is_err());
+    assert!(db.collimator("no-such-collimator").is_err());
+    Ok(())
 }
 
 #[test]
-fn sim_spec_toml_roundtrip_and_example() {
-    let db = PhysicsDatabase::embedded().expect("db");
-    let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/simind.toml");
-    let spec = SimSpec::from_file(&example_path).expect("parse examples/simind.toml");
+fn physics_pack_v2_roundtrip_and_corruption_resilience() -> Result<()> {
+    let db_emb = PhysicsDatabase::embedded()?;
+    let h2o_table = db_emb.material("h2o")?;
+    let pack = PhysicsPack {
+        format_version: 2,
+        materials: vec![MaterialRecord::from_table(&h2o_table)],
+        isotopes: vec![IsotopeTable {
+            name: "test_iso".to_owned(),
+            halflife_hours: 6.0,
+            energy_levels: 2,
+            lines: vec![IsotopeLine {
+                energy_kev: 140.5,
+                abundance: 0.89,
+                level_from: 1,
+                level_to: 0,
+                is_primary_peak: true,
+            }],
+        }],
+        collimators: vec![db_emb.collimator("ge-legp")?.clone()],
+        ct_units: vec![CtUnit {
+            id: 1,
+            kvp: 120,
+            effective_energy_kev: 70.0,
+            manufacturer: "TestCT".to_owned(),
+        }],
+    };
 
-    let serialized = spec.to_toml_string().expect("serialize toml");
-    let reparsed = SimSpec::from_toml_str(&serialized, "roundtrip").expect("reparse toml");
+    let tmp_dir = std::env::temp_dir().join("simind_rs_pack_v2_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let pack_path = tmp_dir.join("custom.pack");
+
+    // Round-trip invariant: write_v2 -> from_file reproduces exact material, isotope, collimator, ct_unit
+    PhysicsDatabase::write_v2(&pack_path, &pack)?;
+    let db = PhysicsDatabase::from_file(&pack_path)?;
+    assert!((db.material("h2o")?.density_g_cm3 - h2o_table.density_g_cm3).abs() < 1e-5);
+    assert_eq!(db.isotope("test_iso")?.lines.len(), 1);
+    assert_eq!(db.collimator("ge-legp")?.code.to_ascii_lowercase(), "ge-legp");
+    assert_eq!(db.ct_unit(1).map(|u| u.kvp), Some(120));
+
+    // Error paths: missing file & unwriteable path
+    assert!(PhysicsDatabase::from_file(tmp_dir.join("missing.pack")).is_err());
+    assert!(PhysicsDatabase::write_v2(tmp_dir.join("no_dir/out.pack"), &pack).is_err());
+
+    // Corrupt header (< 8 bytes or bad magic)
+    let bad_hdr = tmp_dir.join("bad_hdr.pack");
+    let _ = std::fs::write(&bad_hdr, b"BAD!");
+    assert!(PhysicsDatabase::from_file(&bad_hdr).is_err());
+
+    // Truncated ToC length exceeding file
+    let trunc_toc = tmp_dir.join("trunc_toc.pack");
+    let mut buf = Vec::from(&b"SPK2"[..]);
+    let _ = buf.write_u32::<LittleEndian>(9999);
+    let _ = std::fs::write(&trunc_toc, &buf);
+    assert!(PhysicsDatabase::from_file(&trunc_toc).is_err());
+
+    // Corrupt gzip ToC
+    let bad_gz_toc = tmp_dir.join("bad_gz_toc.pack");
+    let mut buf = Vec::from(&b"SPK2"[..]);
+    let _ = buf.write_u32::<LittleEndian>(4);
+    buf.extend_from_slice(b"xxxx");
+    let _ = std::fs::write(&bad_gz_toc, &buf);
+    assert!(PhysicsDatabase::from_file(&bad_gz_toc).is_err());
+
+    // Valid gzip ToC containing invalid postcard bytes
+    let bad_pc_toc = tmp_dir.join("bad_pc_toc.pack");
+    let gz_junk = gzip_vec(&[0xFF, 0xFF, 0xFF]);
+    let mut buf = Vec::from(&b"SPK2"[..]);
+    let _ = buf.write_u32::<LittleEndian>(gz_junk.len() as u32);
+    buf.extend_from_slice(&gz_junk);
+    let _ = std::fs::write(&bad_pc_toc, &buf);
+    assert!(PhysicsDatabase::from_file(&bad_pc_toc).is_err());
+
+    // Corrupt entry offsets & corrupt entry payloads for material & isotope
+    let gz_bad_post = gzip_vec(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"notg"); // offset 0..4: invalid gzip
+    let off_bad_pc = payload.len() as u32;
+    let len_bad_pc = gz_bad_post.len() as u32;
+    payload.extend_from_slice(&gz_bad_post);
+
+    let toc = PhysicsPackToc {
+        format_version: 2,
+        materials: vec![
+            PackEntry { name: "oob_mat".to_owned(), offset: 9999, len: 10 },
+            PackEntry { name: "badgz_mat".to_owned(), offset: 0, len: 4 },
+            PackEntry { name: "badpc_mat".to_owned(), offset: off_bad_pc, len: len_bad_pc },
+        ],
+        isotopes: vec![
+            PackEntry { name: "oob_iso".to_owned(), offset: 9999, len: 10 },
+            PackEntry { name: "badgz_iso".to_owned(), offset: 0, len: 4 },
+            PackEntry { name: "badpc_iso".to_owned(), offset: off_bad_pc, len: len_bad_pc },
+        ],
+        collimators: Vec::new(),
+        ct_units: Vec::new(),
+    };
+    let toc_gz = gzip_vec(&postcard::to_stdvec(&toc)?);
+    let corrupt_entries_path = tmp_dir.join("corrupt_entries.pack");
+    let mut cbuf = Vec::from(&b"SPK2"[..]);
+    let _ = cbuf.write_u32::<LittleEndian>(toc_gz.len() as u32);
+    cbuf.extend_from_slice(&toc_gz);
+    cbuf.extend_from_slice(&payload);
+    let _ = std::fs::write(&corrupt_entries_path, &cbuf);
+
+    let cdb = PhysicsDatabase::from_file(&corrupt_entries_path)?;
+    assert!(cdb.material("oob_mat").is_err());
+    assert!(cdb.material("badgz_mat").is_err());
+    assert!(cdb.material("badpc_mat").is_err());
+    assert!(cdb.isotope("oob_iso").is_err());
+    assert!(cdb.isotope("badgz_iso").is_err());
+    assert!(cdb.isotope("badpc_iso").is_err());
+    Ok(())
+}
+
+#[test]
+fn sim_spec_toml_roundtrip_overrides_and_lowering_invariants() -> Result<()> {
+    let db = PhysicsDatabase::embedded()?;
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/simind.toml");
+    let spec = SimSpec::from_file(&example_path)?;
+    assert_eq!(JaszczakSphereSpec::default().activity_rel, 1.0);
+
+    let tmp_dir = std::env::temp_dir().join("simind_rs_spec_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let saved_toml = tmp_dir.join("saved.toml");
+    spec.to_file(&saved_toml)?;
+    let reparsed = SimSpec::from_file(&saved_toml)?;
     assert_eq!(reparsed.simulation.histories, 10_000_000);
     assert_eq!(reparsed.detector.crystal, "nai");
 
-    let (cfg, ini, _erf, _wins) = reparsed.to_engine_configs(&db).expect("lower to engine");
+    let (cfg, ini, _erf, _wins) = reparsed.to_engine_configs(&db)?;
     assert!((cfg.params.photon_energy_kev() - 140.0).abs() < 1e-9);
     assert_eq!(ini.max_scatter_phantom, 3);
-}
 
-#[test]
-fn nifti_gzip_and_mhd_roundtrip() {
-    let mut vol = Array3::<f32>::zeros((4, 6, 8));
-    vol[[1, 2, 3]] = 42.5;
-    vol[[3, 5, 7]] = -1.25;
-    let spacing = [0.44, 0.44, 0.5];
-
-    let tmp_dir = std::env::temp_dir().join("simind_rs_nifti_test");
-    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
-    let nii_path = tmp_dir.join("test_vol.nii.gz");
-    let mhd_path = tmp_dir.join("test_vol.mhd");
-
-    write_nifti_f32(&nii_path, &vol, spacing).expect("write nii.gz");
-    let (loaded, loaded_spacing) = read_nifti_f32(&nii_path).expect("read nii.gz");
-    assert_eq!(loaded.dim(), vol.dim());
-    assert!((loaded[[1, 2, 3]] - 42.5).abs() < 1e-5);
-    assert!((loaded[[3, 5, 7]] - (-1.25)).abs() < 1e-5);
-    for k in 0..3 {
-        assert!((loaded_spacing[k] - spacing[k]).abs() < 1e-4);
+    // Exhaustive lowering checks: all source kinds, phantom kinds, collimator overrides, hole shapes & modes
+    for (src_kind, expected_src) in [
+        ("ellipsoid", SourceType::Ellipsoid),
+        ("box", SourceType::RectangularBox),
+        ("vertical_cylinder", SourceType::VerticalCylinder),
+        ("horizontal_cylinder", SourceType::HorizontalCylinder),
+        ("voxel", SourceType::VoxelMap),
+        ("point", SourceType::Point),
+    ] {
+        let mut s = SimSpec::default();
+        s.source.kind = src_kind.to_owned();
+        let (c, _, _, _) = s.to_engine_configs(&db)?;
+        assert_eq!(c.params.source_type(), expected_src);
     }
 
-    write_mhd_f32(&mhd_path, &vol, spacing).expect("write mhd");
-    assert!(mhd_path.exists());
-    assert!(mhd_path.with_extension("raw").exists());
+    for (ph_kind, expected_ph) in [
+        ("ellipsoid", PhantomType::Ellipsoid),
+        ("box", PhantomType::RectangularBox),
+        ("vertical_cylinder", PhantomType::VerticalCylinder),
+        ("voxel", PhantomType::VoxelMap),
+        ("horizontal_cylinder", PhantomType::HorizontalCylinder),
+    ] {
+        let mut s = SimSpec::default();
+        s.phantom.kind = ph_kind.to_owned();
+        let (c, _, _, _) = s.to_engine_configs(&db)?;
+        assert_eq!(c.params.phantom_type(), expected_ph);
+    }
+
+    for (shape_str, expected_shape, mode_str, expected_mode) in [
+        ("circular", HoleShape::Circular, "monte_carlo", CollimatorRoutine::MonteCarlo),
+        ("square", HoleShape::Square, "dual", CollimatorRoutine::Dual),
+        ("hexagonal_rotated", HoleShape::HexagonalRotated, "analytical", CollimatorRoutine::Analytical),
+        ("hexagonal", HoleShape::Hexagonal, "none", CollimatorRoutine::Analytical),
+    ] {
+        let mut s = SimSpec::default();
+        s.collimator.preset = None;
+        s.collimator.mode = mode_str.to_owned();
+        s.collimator.hole_x_cm = Some(0.25);
+        s.collimator.hole_y_cm = Some(0.28);
+        s.collimator.septa_x_cm = Some(0.03);
+        s.collimator.septa_y_cm = Some(0.04);
+        s.collimator.shift_x_cm = Some(0.01);
+        s.collimator.shift_y_cm = Some(0.02);
+        s.collimator.thickness_cm = Some(3.5);
+        s.collimator.hole_shape = Some(shape_str.to_owned());
+        s.detector.cover_material = Some("al".to_owned());
+        s.detector.cover_thickness_cm = 0.1;
+        let (c, _, _, _) = s.to_engine_configs(&db)?;
+        assert_eq!(c.params.hole_shape(), expected_shape);
+        assert_eq!(c.params.collimator_routine(), expected_mode);
+        assert_eq!(c.flags.use_collimator(), mode_str != "none");
+        assert!(c.flags.simulate_cover());
+    }
+
+    // Error boundaries: missing file, malformed TOML, u64::MAX (> i64::MAX in TOML), unwriteable file, unknown preset
+    assert!(SimSpec::from_file(tmp_dir.join("missing.toml")).is_err());
+    assert!(SimSpec::from_toml_str("not = [valid toml", "bad.toml").is_err());
+    let mut bad_u64 = SimSpec::default();
+    bad_u64.simulation.histories = u64::MAX;
+    assert!(bad_u64.to_file(tmp_dir.join("never.toml")).is_err());
+    assert!(spec.to_file(tmp_dir.join("no_dir/out.toml")).is_err());
+    let mut bad_preset = SimSpec::default();
+    bad_preset.collimator.preset = Some("unknown-col".to_owned());
+    assert!(bad_preset.to_engine_configs(&db).is_err());
+    Ok(())
 }
 
 #[test]
-fn summary_json_and_spectrum_csv_output() {
+fn nifti_datatypes_scaling_mhd_and_error_invariants() -> Result<()> {
+    let mut vol = Array3::<f32>::zeros((2, 3, 4));
+    vol[[1, 2, 3]] = 42.5;
+    vol[[0, 1, 2]] = -1.25;
+    let spacing = [0.44, 0.44, 0.5];
+
+    let tmp_dir = std::env::temp_dir().join("simind_rs_nifti_full_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    // Both compressed .nii.gz and uncompressed .nii preserve exact shape, values, and spacing
+    for ext in ["test_vol.nii.gz", "test_vol.nii"] {
+        let p = tmp_dir.join(ext);
+        write_nifti_f32(&p, &vol, spacing)?;
+        let (loaded, loaded_spacing) = read_nifti_f32(&p)?;
+        assert_eq!(loaded.dim(), vol.dim());
+        assert!((loaded[[1, 2, 3]] - 42.5).abs() < 1e-5);
+        assert!((loaded[[0, 1, 2]] - (-1.25)).abs() < 1e-5);
+        for k in 0..3 {
+            assert!((loaded_spacing[k] - spacing[k]).abs() < 1e-4);
+        }
+    }
+
+    // Synthetic NIfTI-1 headers for FLOAT64 (64), INT16 (4), UINT8 (2) with affine scl_slope*v + scl_inter
+    for (dt, raw_val_bytes, expected) in [
+        (64_i16, 10.0_f64.to_le_bytes().to_vec(), 25.0_f32),
+        (4_i16, (-3_i16).to_le_bytes().to_vec(), -1.0_f32),
+        (2_i16, vec![7_u8], 19.0_f32),
+    ] {
+        let mut buf = vec![0_u8; 352];
+        {
+            let mut cur = Cursor::new(&mut buf[..]);
+            let _ = cur.write_i32::<LittleEndian>(348);
+            cur.set_position(40);
+            for d in [3_i16, 1, 1, 1] {
+                let _ = cur.write_i16::<LittleEndian>(d);
+            }
+            cur.set_position(70);
+            let _ = cur.write_i16::<LittleEndian>(dt);
+            cur.set_position(76);
+            for f in [1.0_f32, 4.0, 4.0, 4.0] {
+                let _ = cur.write_f32::<LittleEndian>(f);
+            }
+            cur.set_position(108);
+            for f in [352.0_f32, 2.0, 5.0] {
+                // v * 2.0 + 5.0
+                let _ = cur.write_f32::<LittleEndian>(f);
+            }
+        }
+        buf.extend_from_slice(&raw_val_bytes);
+        let p = tmp_dir.join(format!("dt_{dt}.nii"));
+        let _ = std::fs::write(&p, &buf);
+        let (arr, _) = read_nifti_f32(&p)?;
+        assert!((arr[[0, 0, 0]] - expected).abs() < 1e-5);
+    }
+
+    // Corrupt / invalid NIfTI rejection checks
+    assert!(read_nifti_f32(tmp_dir.join("missing.nii")).is_err());
+
+    let bad_gz = tmp_dir.join("bad.nii.gz");
+    let _ = std::fs::write(&bad_gz, b"not gzip");
+    assert!(read_nifti_f32(&bad_gz).is_err());
+
+    let too_small = tmp_dir.join("small.nii");
+    let _ = std::fs::write(&too_small, [0_u8; 100]);
+    assert!(read_nifti_f32(&too_small).is_err());
+
+    let bad_sizeof = tmp_dir.join("bad_sizeof.nii");
+    let _ = std::fs::write(&bad_sizeof, [0_u8; 352]);
+    assert!(read_nifti_f32(&bad_sizeof).is_err());
+
+    let mut bad_off = vec![0_u8; 352];
+    bad_off[0..4].copy_from_slice(&348_i32.to_le_bytes());
+    bad_off[108..112].copy_from_slice(&999.0_f32.to_le_bytes());
+    let bad_off_p = tmp_dir.join("bad_off.nii");
+    let _ = std::fs::write(&bad_off_p, &bad_off);
+    assert!(read_nifti_f32(&bad_off_p).is_err());
+
+    let mut bad_dt = vec![0_u8; 356];
+    bad_dt[0..4].copy_from_slice(&348_i32.to_le_bytes());
+    bad_dt[40..48].copy_from_slice(&[3, 0, 1, 0, 1, 0, 1, 0]);
+    bad_dt[70..72].copy_from_slice(&999_i16.to_le_bytes());
+    bad_dt[108..112].copy_from_slice(&352.0_f32.to_le_bytes());
+    let bad_dt_p = tmp_dir.join("bad_dt.nii");
+    let _ = std::fs::write(&bad_dt_p, &bad_dt);
+    assert!(read_nifti_f32(&bad_dt_p).is_err());
+
+    // MHD happy path + write error paths
+    let mhd_path = tmp_dir.join("test_vol.mhd");
+    write_mhd_f32(&mhd_path, &vol, spacing)?;
+    assert!(mhd_path.exists() && mhd_path.with_extension("raw").exists());
+
+    assert!(write_nifti_f32(tmp_dir.join("no_dir/x.nii.gz"), &vol, spacing).is_err());
+    assert!(write_mhd_f32(tmp_dir.join("no_dir/x.mhd"), &vol, spacing).is_err());
+    let blocked_mhd = tmp_dir.join("blocked.mhd");
+    let _ = std::fs::create_dir_all(tmp_dir.join("blocked.raw"));
+    assert!(write_mhd_f32(&blocked_mhd, &vol, spacing).is_err());
+    Ok(())
+}
+
+#[test]
+fn summary_json_and_spectrum_csv_output_and_nan_rejection() -> Result<()> {
     let tmp_dir = std::env::temp_dir().join("simind_rs_out_test");
-    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
-    let summary = SimulationSummary {
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let mut summary = SimulationSummary {
         input_name: "examples/simind.toml".to_owned(),
         output_name: "out".to_owned(),
         total_histories: 1000,
@@ -98,11 +380,20 @@ fn summary_json_and_spectrum_csv_output() {
     };
     let json_path = tmp_dir.join("summary.json");
     let csv_path = tmp_dir.join("spectrum.csv");
-    write_summary_json(&json_path, &summary).expect("write json");
-    write_spectrum_csv(&csv_path, &[0.0, 1.25, 2.5], 0.5).expect("write csv");
+    write_summary_json(&json_path, &summary)?;
+    write_spectrum_csv(&csv_path, &[0.0, 1.25, 2.5], 0.5)?;
 
-    let json_text = std::fs::read_to_string(&json_path).expect("read json");
+    let json_text = std::fs::read_to_string(&json_path).unwrap_or_default();
     assert!(json_text.contains("\"sensitivity_cps_mbq\": 47.5"));
-    let csv_text = std::fs::read_to_string(&csv_path).expect("read csv");
+    let csv_text = std::fs::read_to_string(&csv_path).unwrap_or_default();
     assert!(csv_text.starts_with("channel,energy_kev,counts\n"));
+
+    // Write failures on nonexistent parent directory
+    assert!(write_summary_json(tmp_dir.join("no_dir/summary.json"), &summary).is_err());
+    assert!(write_spectrum_csv(tmp_dir.join("no_dir/spectrum.csv"), &[1.0], 0.5).is_err());
+
+    // JSON specification invariant: NaN float must be rejected by write_summary_json
+    summary.sensitivity_cps_mbq = f64::NAN;
+    assert!(write_summary_json(&json_path, &summary).is_err());
+    Ok(())
 }

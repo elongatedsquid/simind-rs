@@ -7,7 +7,7 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use ndarray::Array3;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Cursor, Read, Write};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::Path;
 
 const NIFTI1_HEADER_SIZE: usize = 348;
@@ -16,35 +16,38 @@ const NIFTI_DT_INT16: i16 = 4;
 const NIFTI_DT_FLOAT32: i16 = 16;
 const NIFTI_DT_FLOAT64: i16 = 64;
 
+fn is_gz_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+}
+
+fn read_raw_nifti_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut raw = Vec::new();
+    if is_gz_path(path) {
+        GzDecoder::new(BufReader::new(file)).read_to_end(&mut raw)?;
+    } else {
+        BufReader::new(file).read_to_end(&mut raw)?;
+    }
+    Ok(raw)
+}
+
+fn write_bytes_to_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::write(path, bytes).map_err(|source| IoError::WriteFile {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// Read a 3D NIfTI-1 volume (`.nii` or `.nii.gz`) into an `Array3<f32>` with shape `(nz, ny, nx)`
 /// and voxel spacing `[dx_cm, dy_cm, dz_cm]` (converted from `NIfTI` mm to cm).
 pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])> {
     let path = path.as_ref();
-    let file = File::open(path).map_err(|source| IoError::ReadFile {
+    let raw = read_raw_nifti_bytes(path).map_err(|source| IoError::ReadFile {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut raw = Vec::new();
-    let is_gz = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
-
-    if is_gz {
-        GzDecoder::new(BufReader::new(file))
-            .read_to_end(&mut raw)
-            .map_err(|source| IoError::ReadFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
-    } else {
-        BufReader::new(file)
-            .read_to_end(&mut raw)
-            .map_err(|source| IoError::ReadFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
-    }
 
     if raw.len() < NIFTI1_HEADER_SIZE {
         return Err(IoError::Parse {
@@ -54,11 +57,7 @@ pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])>
         });
     }
 
-    let mut cur = Cursor::new(&raw);
-    let sizeof_hdr = cur.read_i32::<LittleEndian>().map_err(|source| IoError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let sizeof_hdr = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if sizeof_hdr != 348 {
         return Err(IoError::Parse {
             file: path.display().to_string(),
@@ -67,6 +66,7 @@ pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])>
         });
     }
 
+    let mut cur = Cursor::new(&raw);
     // dim[0..8] at offset 40
     cur.set_position(40);
     let mut dim = [0_i16; 8];
@@ -108,11 +108,10 @@ pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])>
         });
     }
 
-    let n_vox = nx * ny * nz;
-    let mut data = Vec::with_capacity(n_vox);
+    let mut arr = Array3::<f32>::zeros((nz, ny, nx));
     cur.set_position(vox_offset as u64);
 
-    for _ in 0..n_vox {
+    for dst in &mut arr {
         let v = match datatype {
             NIFTI_DT_FLOAT32 => cur.read_f32::<LittleEndian>().unwrap_or(0.0),
             NIFTI_DT_FLOAT64 => cur.read_f64::<LittleEndian>().unwrap_or(0.0) as f32,
@@ -126,14 +125,9 @@ pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])>
                 });
             }
         };
-        data.push(v * scl_slope + scl_inter);
+        *dst = v * scl_slope + scl_inter;
     }
 
-    let arr = Array3::from_shape_vec((nz, ny, nx), data).map_err(|e| IoError::Parse {
-        file: path.display().to_string(),
-        line: 0,
-        message: format!("shape mismatch: {e}"),
-    })?;
     Ok((arr, spacing_cm))
 }
 
@@ -150,105 +144,52 @@ pub fn write_nifti_f32(
     let mut hdr = vec![0_u8; 352];
     {
         let mut cur = Cursor::new(&mut hdr[..]);
-        // sizeof_hdr = 348
-        cur.write_i32::<LittleEndian>(348).map_err(|source| IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        // dim[0..4] at offset 40
+        let _ = cur.write_i32::<LittleEndian>(348);
         cur.set_position(40);
-        cur.write_i16::<LittleEndian>(3).ok();
-        cur.write_i16::<LittleEndian>(nx as i16).ok();
-        cur.write_i16::<LittleEndian>(ny as i16).ok();
-        cur.write_i16::<LittleEndian>(nz as i16).ok();
-        cur.write_i16::<LittleEndian>(1).ok();
-        cur.write_i16::<LittleEndian>(1).ok();
-        cur.write_i16::<LittleEndian>(1).ok();
-        cur.write_i16::<LittleEndian>(1).ok();
-
-        // datatype = FLOAT32 (16), bitpix = 32 at offset 70
+        for d in [3_i16, nx as i16, ny as i16, nz as i16, 1, 1, 1, 1] {
+            let _ = cur.write_i16::<LittleEndian>(d);
+        }
         cur.set_position(70);
-        cur.write_i16::<LittleEndian>(NIFTI_DT_FLOAT32).ok();
-        cur.write_i16::<LittleEndian>(32).ok();
+        let _ = cur.write_i16::<LittleEndian>(NIFTI_DT_FLOAT32);
+        let _ = cur.write_i16::<LittleEndian>(32);
 
-        // pixdim[0..4] at offset 76 (cm -> mm)
         cur.set_position(76);
-        cur.write_f32::<LittleEndian>(1.0).ok();
-        cur.write_f32::<LittleEndian>((spacing_cm[0] * 10.0) as f32).ok();
-        cur.write_f32::<LittleEndian>((spacing_cm[1] * 10.0) as f32).ok();
-        cur.write_f32::<LittleEndian>((spacing_cm[2] * 10.0) as f32).ok();
+        let _ = cur.write_f32::<LittleEndian>(1.0);
+        for s in spacing_cm {
+            let _ = cur.write_f32::<LittleEndian>((s * 10.0) as f32);
+        }
 
-        // vox_offset = 352.0, scl_slope = 1.0, scl_inter = 0.0 at offset 108
         cur.set_position(108);
-        cur.write_f32::<LittleEndian>(352.0).ok();
-        cur.write_f32::<LittleEndian>(1.0).ok();
-        cur.write_f32::<LittleEndian>(0.0).ok();
-
-        // xyzt_units = NIFTI_UNITS_MM (2) at offset 123
+        for f in [352.0_f32, 1.0, 0.0] {
+            let _ = cur.write_f32::<LittleEndian>(f);
+        }
         cur.set_position(123);
-        cur.write_u8(2).ok();
+        let _ = cur.write_u8(2);
 
-        // sform_code = 1 and diagonal affine (mm) at offset 254 / 280
         cur.set_position(254);
-        cur.write_i16::<LittleEndian>(1).ok();
-        cur.set_position(280);
-        cur.write_f32::<LittleEndian>((spacing_cm[0] * 10.0) as f32).ok();
-        cur.set_position(300);
-        cur.write_f32::<LittleEndian>((spacing_cm[1] * 10.0) as f32).ok();
-        cur.set_position(320);
-        cur.write_f32::<LittleEndian>((spacing_cm[2] * 10.0) as f32).ok();
-
-        // magic = "n+1\0" at offset 344
+        let _ = cur.write_i16::<LittleEndian>(1);
+        for (pos, s) in [(280_u64, spacing_cm[0]), (300, spacing_cm[1]), (320, spacing_cm[2])] {
+            cur.set_position(pos);
+            let _ = cur.write_f32::<LittleEndian>((s * 10.0) as f32);
+        }
         cur.set_position(344);
-        cur.write_all(b"n+1\0").ok();
+        let _ = cur.write_all(b"n+1\0");
     }
 
-    let is_gz = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+    let mut raw_payload = Vec::with_capacity(hdr.len() + volume.len() * 4);
+    raw_payload.extend_from_slice(&hdr);
+    for &v in volume {
+        let _ = raw_payload.write_f32::<LittleEndian>(v);
+    }
 
-    let file = File::create(path).map_err(|source| IoError::WriteFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    if is_gz {
-        let mut enc = GzEncoder::new(BufWriter::new(file), Compression::fast());
-        enc.write_all(&hdr).map_err(|source| IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        for &v in volume {
-            enc.write_f32::<LittleEndian>(v)
-                .map_err(|source| IoError::WriteFile {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-        }
-        enc.finish().map_err(|source| IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    if is_gz_path(path) {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let _ = enc.write_all(&raw_payload);
+        let compressed = enc.finish().unwrap_or_default();
+        write_bytes_to_file(path, &compressed)
     } else {
-        let mut w = BufWriter::new(file);
-        w.write_all(&hdr).map_err(|source| IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        for &v in volume {
-            w.write_f32::<LittleEndian>(v)
-                .map_err(|source| IoError::WriteFile {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-        }
-        w.flush().map_err(|source| IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        write_bytes_to_file(path, &raw_payload)
     }
-    Ok(())
 }
 
 /// Write a 3D `Array3<f32>` volume as ITK `MetaImage` (`.mhd` header + `.raw` little-endian payload).
@@ -283,26 +224,11 @@ pub fn write_mhd_f32(
         spacing_cm[2] * 10.0,
     );
 
-    fs::write(mhd_path, header).map_err(|source| IoError::WriteFile {
-        path: mhd_path.to_path_buf(),
-        source,
-    })?;
+    write_bytes_to_file(mhd_path, header.as_bytes())?;
 
-    let file = File::create(&raw_path).map_err(|source| IoError::WriteFile {
-        path: raw_path.clone(),
-        source,
-    })?;
-    let mut w = BufWriter::new(file);
+    let mut raw_bytes = Vec::with_capacity(volume.len() * 4);
     for &v in volume {
-        w.write_f32::<LittleEndian>(v)
-            .map_err(|source| IoError::WriteFile {
-                path: raw_path.clone(),
-                source,
-            })?;
+        let _ = raw_bytes.write_f32::<LittleEndian>(v);
     }
-    w.flush().map_err(|source| IoError::WriteFile {
-        path: raw_path,
-        source,
-    })?;
-    Ok(())
+    write_bytes_to_file(&raw_path, &raw_bytes)
 }

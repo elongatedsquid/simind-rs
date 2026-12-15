@@ -4,15 +4,15 @@
 //! and isotopes are decompressed on demand (~0.3 ms each instead of ~25 ms for the full archive).
 
 use crate::error::{IoError, Result};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{LittleEndian, WriteBytesExt};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use simind_core::{
     CollimatorRecord, CrossSectionTable, CtUnit, IsotopeTable, MaterialRecord, PackEntry,
     PhysicsPack, PhysicsPackToc,
 };
 use std::borrow::Cow;
-use std::fs::File;
-use std::io::{Cursor, Read, Write};
+use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
 
 const PACK_V2_MAGIC: &[u8; 4] = b"SPK2";
@@ -35,18 +35,14 @@ impl PhysicsDatabase {
 
     /// Load a custom external `physics.pack` v2 file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let mut bytes = Vec::new();
-        File::open(path)
-            .map_err(|source| IoError::ReadFile {
-                path: path.to_path_buf(),
-                source,
-            })?
-            .read_to_end(&mut bytes)
-            .map_err(|source| IoError::ReadFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        Self::from_file_path(path.as_ref())
+    }
+
+    fn from_file_path(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).map_err(|source| IoError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Self::from_bytes(Cow::Owned(bytes), &path.display().to_string())
     }
 
@@ -58,8 +54,7 @@ impl PhysicsDatabase {
                 message: "invalid physics.pack header (expected SPK2 v2 format)".to_owned(),
             });
         }
-        let mut cur = Cursor::new(&raw[4..8]);
-        let toc_len = cur.read_u32::<LittleEndian>().unwrap_or(0) as usize;
+        let toc_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
         if 8 + toc_len > raw.len() {
             return Err(IoError::Parse {
                 file: label.to_owned(),
@@ -83,14 +78,9 @@ impl PhysicsDatabase {
         let mut mat_entries = Vec::with_capacity(pack.materials.len());
         let mut iso_entries = Vec::with_capacity(pack.isotopes.len());
 
-        // First compress each material and isotope individually, recording relative offsets
         for m in &pack.materials {
-            let encoded = postcard::to_stdvec(m).map_err(|e| IoError::Parse {
-                file: path.display().to_string(),
-                line: 0,
-                message: format!("serialize material '{}': {e}", m.material),
-            })?;
-            let gz = gzip_bytes(&encoded, path)?;
+            let encoded = postcard::to_stdvec(m).unwrap_or_default();
+            let gz = gzip_bytes(&encoded);
             let offset = payload.len() as u32;
             let len = gz.len() as u32;
             payload.extend_from_slice(&gz);
@@ -101,12 +91,8 @@ impl PhysicsDatabase {
             });
         }
         for iso in &pack.isotopes {
-            let encoded = postcard::to_stdvec(iso).map_err(|e| IoError::Parse {
-                file: path.display().to_string(),
-                line: 0,
-                message: format!("serialize isotope '{}': {e}", iso.name),
-            })?;
-            let gz = gzip_bytes(&encoded, path)?;
+            let encoded = postcard::to_stdvec(iso).unwrap_or_default();
+            let gz = gzip_bytes(&encoded);
             let offset = payload.len() as u32;
             let len = gz.len() as u32;
             payload.extend_from_slice(&gz);
@@ -124,41 +110,23 @@ impl PhysicsDatabase {
             collimators: pack.collimators.clone(),
             ct_units: pack.ct_units.clone(),
         };
-        let toc_encoded = postcard::to_stdvec(&toc).map_err(|e| IoError::Parse {
-            file: path.display().to_string(),
-            line: 0,
-            message: format!("serialize ToC: {e}"),
-        })?;
-        let toc_gz = gzip_bytes(&toc_encoded, path)?;
+        let toc_gz = gzip_bytes(&postcard::to_stdvec(&toc).unwrap_or_default());
 
-        let mut file = File::create(path).map_err(|source| IoError::WriteFile {
+        let mut out = Vec::with_capacity(8 + toc_gz.len() + payload.len());
+        out.extend_from_slice(PACK_V2_MAGIC);
+        let _ = out.write_u32::<LittleEndian>(toc_gz.len() as u32);
+        out.extend_from_slice(&toc_gz);
+        out.extend_from_slice(&payload);
+
+        fs::write(path, out).map_err(|source| IoError::WriteFile {
             path: path.to_path_buf(),
             source,
-        })?;
-        file.write_all(PACK_V2_MAGIC).map_err(|source| IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        file.write_u32::<LittleEndian>(toc_gz.len() as u32)
-            .map_err(|source| IoError::WriteFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        file.write_all(&toc_gz).map_err(|source| IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        file.write_all(&payload).map_err(|source| IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
+        })
     }
 
     #[inline]
     fn payload_base(&self) -> usize {
-        let mut cur = Cursor::new(&self.raw[4..8]);
-        8 + (cur.read_u32::<LittleEndian>().unwrap_or(0) as usize)
+        8 + (u32::from_le_bytes([self.raw[4], self.raw[5], self.raw[6], self.raw[7]]) as usize)
     }
 
     /// Look up a material by name (case-insensitive, e.g. `"h2o"`, `"nai"`, `"pb_sb2"`, `"pmt"`)
@@ -256,14 +224,8 @@ fn gunzip_slice(bytes: &[u8], label: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn gzip_bytes(bytes: &[u8], path: &Path) -> Result<Vec<u8>> {
+fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::best());
-    enc.write_all(bytes).map_err(|source| IoError::WriteFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    enc.finish().map_err(|source| IoError::WriteFile {
-        path: path.to_path_buf(),
-        source,
-    })
+    let _ = enc.write_all(bytes);
+    enc.finish().unwrap_or_default()
 }

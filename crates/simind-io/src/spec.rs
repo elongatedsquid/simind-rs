@@ -310,7 +310,10 @@ impl Default for ScoringSection {
 impl SimSpec {
     /// Load a `SimSpec` from a `.toml` file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::from_file_path(path.as_ref())
+    }
+
+    fn from_file_path(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path).map_err(|source| IoError::ReadFile {
             path: path.to_path_buf(),
             source,
@@ -435,7 +438,7 @@ impl SimSpec {
             let code = match shape.to_ascii_lowercase().as_str() {
                 "circular" => 1.0,
                 "square" => 2.0,
-                "hexagonal_rotated" => 4.0,
+                "hexagonal_rotated" => -3.0,
                 _ => 3.0,
             };
             let _ = p.set(54, code);
