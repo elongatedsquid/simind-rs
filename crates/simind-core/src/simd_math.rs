@@ -25,7 +25,16 @@ pub fn eval_gtf_f32x8(t: f32x8, gtf_scale: f32x8) -> f32x8 {
                         * (f32x8::splat(0.088_978_99)
                             + t_clamped
                                 * (f32x8::splat(-0.050_174_305)
-                                    + t_clamped * f32x8::splat(0.030_891_88)))));
+                                    + t_clamped
+                                        * (f32x8::splat(0.030_891_88)
+                                            + t_clamped
+                                                * (f32x8::splat(-0.017_088_126)
+                                                    + t_clamped
+                                                        * (f32x8::splat(0.006_670_09)
+                                                            + t_clamped
+                                                                * f32x8::splat(
+                                                                    -0.001_262_491_1,
+                                                                ))))))));
     let sqrt_1mt2 = (one - t_clamped * t_clamped).max(zero).sqrt();
     (gtf_scale * (acos_t - t_clamped * sqrt_1mt2)).max(zero)
 }
@@ -109,5 +118,27 @@ mod tests {
         assert!((res[2] - 8.32).abs() < 1e-4);
         assert!((res[3] - 11.0).abs() < 1e-4);
         assert!((res[6] - 11.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn eval_gtf_f32x8_monotonicity_bounds_and_accuracy() {
+        let ts = [-0.2_f32, 0.0, 0.15, 0.35, 0.55, 0.80, 1.0, 1.4];
+        let scale = std::f32::consts::FRAC_2_PI;
+        let got = eval_gtf_f32x8(f32x8::new(ts), f32x8::splat(scale)).to_array();
+
+        // Negative t clamps to t=0 -> (2/pi)*(pi/2) == 1.0; t >= 1 clamps to 0.0
+        assert!((got[0] - 1.0).abs() < 1e-4);
+        assert!((got[1] - 1.0).abs() < 1e-4);
+        assert_eq!(got[6], 0.0);
+        assert_eq!(got[7], 0.0);
+
+        for i in 1..=6 {
+            let t = ts[i].clamp(0.0, 1.0);
+            let exact = scale * (t.acos() - t * (1.0 - t * t).sqrt());
+            assert!((got[i] - exact).abs() < 2e-4, "lane {i}: got {}, exact {exact}", got[i]);
+            if i < 6 {
+                assert!(got[i] >= got[i + 1], "GTF must decrease monotonically with tilt t");
+            }
+        }
     }
 }

@@ -12,7 +12,7 @@ const fn const_ln_1_to_2(x: f64) -> f64 {
     let mut term = y;
     let mut sum = 0.0;
     let mut k = 1_u32;
-    while k <= 21 {
+    while k <= 29 {
         sum += term / (k as f64);
         term *= y2;
         k += 2;
@@ -162,6 +162,40 @@ mod tests {
             let exact = x.ln();
             let err = (got - exact).abs();
             assert!(err < 1e-5, "fast_ln_f32({x}): got {got}, exact {exact}, err {err}");
+        }
+    }
+
+    #[test]
+    fn fast_math_clamping_monotonicity_and_inverse_invariants() {
+        // Compile-time LUT generator accuracy at runtime across [1.0, 2.0]
+        assert_eq!(const_ln_1_to_2(1.0), 0.0);
+        for i in 0..=128 {
+            let x = 1.0 + f64::from(i) / 128.0;
+            assert!((const_ln_1_to_2(x) - x.ln()).abs() < 1e-14);
+        }
+
+        // Underflow / overflow saturation invariants
+        assert_eq!(fast_exp(-800.0), 0.0);
+        assert_eq!(fast_exp(800.0), f64::INFINITY);
+        assert_eq!(fast_exp_f32(-100.0), 0.0);
+        assert_eq!(fast_exp_f32(100.0), f32::INFINITY);
+
+        // Monotonicity and exp/ln inverse round-trip invariants
+        let mut prev = fast_exp(-50.0);
+        for i in -499..=500 {
+            let x = f64::from(i) * 0.1;
+            let e = fast_exp(x);
+            assert!(e >= prev);
+            assert!((fast_ln(e) - x).abs() < 2e-6);
+            prev = e;
+        }
+        let mut prev32 = fast_exp_f32(-20.0);
+        for i in -199..=200 {
+            let x = (i as f32) * 0.1;
+            let e = fast_exp_f32(x);
+            assert!(e >= prev32);
+            assert!((fast_ln_f32(e) - x).abs() < 2e-4);
+            prev32 = e;
         }
     }
 }

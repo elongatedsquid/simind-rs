@@ -98,3 +98,37 @@ impl Photon {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn photon_advance_deposition_and_centroid_convex_hull_invariants() {
+        let origin = DVec3::new(1.0, 2.0, 3.0);
+        let dir = DVec3::new(0.0, 0.0, 1.0);
+        let mut p = Photon::new(origin, dir, 140.0, 0.75);
+        assert_eq!(p.interaction_centroid(), origin);
+
+        // Zero-energy multiple interactions never divide by zero / produce NaN
+        p.advance(2.0);
+        p.deposit_energy(0.0);
+        p.advance(3.0);
+        p.deposit_energy(0.0);
+        assert_eq!(p.crystal_interactions, 2);
+        let c_zero = p.interaction_centroid();
+        assert!(c_zero.is_finite());
+        assert_eq!(c_zero, DVec3::new(1.0, 2.0, 8.0));
+
+        // Positive depositions satisfy center-of-mass convex combination invariant
+        let mut p2 = Photon::new(DVec3::ZERO, DVec3::X, 140.0, 1.0);
+        p2.advance(2.0);
+        p2.deposit_energy(30.0);
+        p2.advance(8.0); // x = 10.0
+        p2.deposit_energy(90.0);
+        let c = p2.interaction_centroid();
+        // (30 * 2 + 90 * 10) / 120 = 960 / 120 = 8.0, strictly inside [2.0, 10.0]
+        assert!((c.x - 8.0).abs() < 1e-12);
+        assert!((2.0..=10.0).contains(&c.x));
+    }
+}

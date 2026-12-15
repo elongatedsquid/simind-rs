@@ -236,4 +236,77 @@ mod tests {
             assert!((0.0..1.0).contains(&v));
         }
     }
+
+    struct LcgTestRng(u64);
+    impl SimRng for LcgTestRng {
+        fn uniform(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((self.0 >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+        }
+    }
+
+    #[test]
+    fn trig_lut_all_quadrants_and_rng_statistical_invariants() {
+        // Test const_cos_sin at runtime across all 4 quadrants [0, TAU)
+        for k in 0..64 {
+            let phi = (f64::from(k) + 0.25) * (TAU / 64.0);
+            let (c, s) = const_cos_sin(phi);
+            assert!((f64::from(c) - phi.cos()).abs() < 1e-6);
+            assert!((f64::from(s) - phi.sin()).abs() < 1e-6);
+            let norm2 = f64::from(c) * f64::from(c) + f64::from(s) * f64::from(s);
+            assert!((norm2 - 1.0).abs() < 2e-6);
+        }
+
+        // Default SimRng trait methods preserve [0, 1) bounds, unit-circle norm, and finite normals
+        let mut def_rng = LcgTestRng(12345);
+        for _ in 0..128 {
+            let (c, s) = def_rng.unit_circle();
+            assert!((c * c + s * s - 1.0).abs() < 1e-5);
+            let (u, c2, s2) = def_rng.uniform_and_unit_circle();
+            assert!((0.0..1.0).contains(&u));
+            assert!((c2 * c2 + s2 * s2 - 1.0).abs() < 1e-5);
+            let uf = def_rng.uniform_f32();
+            assert!((0.0..=1.0).contains(&uf));
+            let (uf2, cf, sf) = def_rng.uniform_and_unit_circle_f32();
+            assert!((0.0..=1.0).contains(&uf2));
+            assert!((cf * cf + sf * sf - 1.0).abs() < 1e-5);
+            let (n0, n1) = def_rng.normal_pair();
+            assert!(n0.is_finite() && n1.is_finite());
+            assert!(def_rng.normal().is_finite());
+            let (nf0, nf1) = def_rng.normal_pair_f32();
+            assert!(nf0.is_finite() && nf1.is_finite());
+            assert!(def_rng.normal_f32().is_finite());
+        }
+
+        // XoshiroRng spare-normal caching, f32/f64 methods, and chunk splitting (< 16 and >= 16)
+        let base = XoshiroRng::from_seed_u64(999);
+        let mut c0 = base.split_for_chunk(0);
+        let mut c3 = base.split_for_chunk(3);
+        let mut c20 = base.split_for_chunk(20);
+        let mut c21 = base.split_for_chunk(21);
+        assert_ne!(c0.uniform(), c3.uniform());
+        assert_ne!(c20.uniform(), c21.uniform());
+
+        let mut sum = 0.0;
+        let mut sum2 = 0.0;
+        let n_samples = 4000;
+        for _ in 0..n_samples {
+            let z = c0.normal();
+            sum += z;
+            sum2 += z * z;
+            let zf = f64::from(c3.normal_f32());
+            assert!(zf.is_finite());
+            let (u, cx, sx) = c20.uniform_and_unit_circle();
+            assert!((0.0..1.0).contains(&u) && (cx * cx + sx * sx - 1.0).abs() < 1e-5);
+            let (uf, cxf, sxf) = c21.uniform_and_unit_circle_f32();
+            assert!((0.0..=1.0).contains(&uf) && (cxf * cxf + sxf * sxf - 1.0).abs() < 1e-5);
+            let (cx2, sx2) = c20.unit_circle();
+            assert!((cx2 * cx2 + sx2 * sx2 - 1.0).abs() < 1e-5);
+            assert!((0.0..=1.0).contains(&c21.uniform_f32()));
+        }
+        let mean = sum / f64::from(n_samples);
+        let var = sum2 / f64::from(n_samples) - mean * mean;
+        assert!(mean.abs() < 0.08, "normal mean {mean}");
+        assert!((var - 1.0).abs() < 0.10, "normal var {var}");
+    }
 }

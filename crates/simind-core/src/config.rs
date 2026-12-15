@@ -754,3 +754,233 @@ pub enum IsotopeRoutine {
     In111,
     Monoenergetic,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smc_params_flags_and_config_indexing_and_window_invariants() {
+        let mut raw = [0.0_f64; SMC_PARAM_COUNT];
+        raw[0] = -140.0;
+        let mut p = SmcParams::new(raw);
+        assert_eq!(p.as_slice().len(), SMC_PARAM_COUNT);
+        assert!(p.is_isotope_mode());
+
+        // 1-based bounds invariants (0 and 121 must error)
+        assert!(p.get(0).is_err());
+        assert!(p.get(SMC_PARAM_COUNT + 1).is_err());
+        assert!(p.set(0, 1.0).is_err());
+        assert!(p.set(SMC_PARAM_COUNT + 1, 1.0).is_err());
+
+        // Default fallbacks when zeroed
+        assert_eq!(p.num_projections(), 1);
+        assert_eq!(p.matrix_size_i(), 64);
+        assert_eq!(p.matrix_size_j(), 64);
+        assert_eq!(p.num_energy_channels(), 512);
+        assert_eq!(p.ct_start_slice(), 1);
+        assert_eq!(p.ct_num_slices(), 1);
+        assert!((p.ct_step_size_cm() - 0.2).abs() < 1e-12);
+        assert_eq!(p.density_matrix_i(), 128);
+        assert_eq!(p.density_matrix_j(), 128);
+        assert_eq!(p.source_matrix_i(), 128);
+        assert_eq!(p.source_matrix_j(), 128);
+
+        // Negative percentage window invariant: -20% around |-140| keV => [126, 154]
+        assert!(p.set(20, -20.0).is_ok());
+        assert!(p.set(21, -20.0).is_ok());
+        let (lo, hi) = p.resolved_energy_window_kev();
+        assert!((lo - 126.0).abs() < 1e-12 && (hi - 154.0).abs() < 1e-12 && lo < hi);
+
+        // Explicit non-zero values for all typed 1-based accessors
+        for idx in 1..=SMC_PARAM_COUNT {
+            assert!(p.set(idx, idx as f64).is_ok());
+            assert_eq!(p.get(idx).ok(), Some(idx as f64));
+        }
+        assert!(!p.is_isotope_mode());
+        assert_eq!(p.source_half_dims_cm(), [2.0, 3.0, 4.0]);
+        assert_eq!(p.phantom_half_dims_cm(), [5.0, 6.0, 7.0]);
+        assert_eq!(p.detector_length_x_cm(), 8.0);
+        assert_eq!(p.detector_thickness_z_cm(), 9.0);
+        assert_eq!(p.detector_width_y_cm(), 10.0);
+        assert_eq!(p.backscatter_thickness_cm(), 11.0);
+        assert_eq!(p.distance_to_detector_cm(), 12.0);
+        assert_eq!(p.cover_thickness_cm(), 13.0);
+        assert_eq!(p.phantom_type(), PhantomType::Other(14));
+        assert_eq!(p.source_type(), SourceType::Other(15));
+        assert_eq!(p.phantom_type_raw(), 14);
+        assert_eq!(p.source_type_raw(), 15);
+        assert_eq!(p.source_shift_cm(), [16.0, 17.0, 18.0]);
+        assert_eq!(p.emission_mode(), 19);
+        assert_eq!(p.resolved_energy_window_kev(), (21.0, 20.0));
+        assert_eq!(p.energy_resolution_fwhm_pct(), 22.0);
+        assert_eq!(p.intrinsic_spatial_fwhm_cm(), 23.0);
+        assert_eq!(p.photons_per_decay(), 24.0);
+        assert_eq!(p.activity_mbq(), 25.0);
+        assert_eq!(p.histories_factor(), 26.0);
+        assert_eq!(p.kev_per_channel(), 27.0);
+        assert_eq!(p.pixel_size_cm(), 28.0);
+        assert_eq!(p.num_projections(), 29);
+        assert_eq!(p.rotation_mode(), 30);
+        assert_eq!(p.ct_pixel_size_cm(), 31.0);
+        assert_eq!(p.ct_start_slice(), 33);
+        assert_eq!(p.ct_num_slices(), 34);
+        assert_eq!(p.ct_step_size_cm(), 38.0);
+        assert_eq!(p.start_angle_deg(), 41.0);
+        assert_eq!(p.camera_offset_cm(), [43.0, 44.0]);
+        assert_eq!(p.zubal_section(), 45);
+        assert_eq!(p.collimator_hole_x_cm(), 46.0);
+        assert_eq!(p.collimator_hole_y_cm(), 47.0);
+        assert_eq!(p.collimator_septa_x_cm(), 48.0);
+        assert_eq!(p.collimator_septa_y_cm(), 49.0);
+        assert_eq!(p.collimator_shift_x_cm(), 50.0);
+        assert_eq!(p.collimator_shift_y_cm(), 51.0);
+        assert_eq!(p.collimator_thickness_cm(), 52.0);
+        assert_eq!(p.collimator_routine(), CollimatorRoutine::PinholeOrExternal(53));
+        assert_eq!(p.hole_shape(), HoleShape::Other(54));
+        assert_eq!(p.collimator_type(), CollimatorType::Other(55));
+        assert_eq!(p.collimator_to_detector_gap_cm(), 56.0);
+        assert_eq!(p.matrix_size_i(), 76);
+        assert_eq!(p.matrix_size_j(), 77);
+        assert_eq!(p.density_matrix_i(), 78);
+        assert_eq!(p.source_matrix_i(), 79);
+        assert_eq!(p.num_energy_channels(), 80);
+        assert_eq!(p.density_matrix_j(), 81);
+        assert_eq!(p.source_matrix_j(), 82);
+        assert_eq!(p.cutoff_energy_kev(), 83.0);
+        assert_eq!(p.scorer_kind(), ScorerKind::None);
+
+        // SmcFlags bounds and getters
+        let mut flags = SmcFlags::new([false; SMC_FLAG_COUNT]);
+        assert_eq!(flags.as_slice().len(), SMC_FLAG_COUNT);
+        assert!(flags.get(0).is_err());
+        assert!(flags.get(SMC_FLAG_COUNT + 1).is_err());
+        assert!(flags.set(0, true).is_err());
+        assert!(flags.set(SMC_FLAG_COUNT + 1, true).is_err());
+        for i in 1..=15 {
+            assert!(flags.set(i, true).is_ok());
+            assert_eq!(flags.get(i).ok(), Some(true));
+        }
+        assert!(
+            flags.terminal_output()
+                && flags.write_image()
+                && flags.write_spectrum()
+                && flags.use_collimator()
+                && flags.spect_mode()
+                && flags.simulate_xrays()
+                && flags.simulate_backscatter()
+                && flags.random_seed_mode()
+                && flags.transmission_spect()
+                && flags.simulate_cover()
+                && flags.simulate_phantom_scatter()
+                && flags.simulate_resolution()
+                && flags.forced_crystal_interaction()
+                && flags.interfile_output()
+                && flags.save_aligned_phantom()
+        );
+
+        // SimConfig trimmed string getters & IniConfig default sanity
+        let mut cfg = SimConfig::default();
+        cfg.text_vars[0] = " ge-legp ".to_owned();
+        cfg.data_files[0] = " h2o ".to_owned();
+        cfg.data_files[1] = " bone ".to_owned();
+        cfg.data_files[2] = " al ".to_owned();
+        cfg.data_files[3] = " nai ".to_owned();
+        cfg.data_files[4] = " dens.nii.gz ".to_owned();
+        cfg.data_files[5] = " act.nii.gz ".to_owned();
+        cfg.data_files[6] = " pmt ".to_owned();
+        assert_eq!(cfg.collimator_code(), "ge-legp");
+        assert_eq!(cfg.phantom_material_primary(), "h2o");
+        assert_eq!(cfg.phantom_material_secondary(), "bone");
+        assert_eq!(cfg.cover_material(), "al");
+        assert_eq!(cfg.crystal_material(), "nai");
+        assert_eq!(cfg.density_map_name(), "dens.nii.gz");
+        assert_eq!(cfg.source_map_name(), "act.nii.gz");
+        assert_eq!(cfg.backscatter_material(), "pmt");
+        assert_eq!(IniConfig::default().bone_density_threshold_mg_cm3, 1170);
+    }
+
+    #[test]
+    fn enum_code_decoders_and_labels_are_exhaustive() {
+        for (code, expected, lbl) in [
+            (0, PhantomType::Ellipsoid, "Ellipsoid"),
+            (2, PhantomType::RectangularBox, "Box"),
+            (3, PhantomType::VerticalCylinder, "VerCylinder"),
+            (4, PhantomType::HorizontalCylinder, "HorCylinder"),
+            (6, PhantomType::VoxelMap, "VoxelMap"),
+            (10, PhantomType::ZubalOrCodeMap, "CodeMap"),
+            (99, PhantomType::Other(99), "Custom"),
+        ] {
+            let v = PhantomType::from_code(code);
+            assert_eq!(v, expected);
+            assert_eq!(v.label(), lbl);
+        }
+
+        for (code, expected, lbl) in [
+            (1, SourceType::Ellipsoid, "Ellipsoid"),
+            (2, SourceType::RectangularBox, "Box"),
+            (3, SourceType::VerticalCylinder, "VerCylinder"),
+            (4, SourceType::HorizontalCylinder, "HorCylinder"),
+            (5, SourceType::Point, "PointSrc"),
+            (7, SourceType::VoxelMap, "VoxelSrc"),
+            (9, SourceType::Jaszczak, "Jaszczak"),
+            (10, SourceType::Myocardium, "Myocard"),
+            (99, SourceType::Other(99), "Custom"),
+        ] {
+            let v = SourceType::from_code(code);
+            assert_eq!(v, expected);
+            assert_eq!(v.label(), lbl);
+        }
+
+        for (code, expected, lbl) in [
+            (0, CollimatorRoutine::Analytical, "Analytical"),
+            (1, CollimatorRoutine::MonteCarlo, "MonteCarlo"),
+            (2, CollimatorRoutine::Dual, "Dual"),
+            (4, CollimatorRoutine::PinholeOrExternal(4), "External"),
+        ] {
+            let v = CollimatorRoutine::from_code(code);
+            assert_eq!(v, expected);
+            assert_eq!(v.label(), lbl);
+        }
+
+        for (code, expected, lbl) in [
+            (1, HoleShape::Circular, "Circular"),
+            (2, HoleShape::Square, "Square"),
+            (3, HoleShape::Hexagonal, "Hexagonal"),
+            (-3, HoleShape::HexagonalRotated, "Hexagonal"),
+            (9, HoleShape::Other(9), "Custom"),
+        ] {
+            let v = HoleShape::from_code(code);
+            assert_eq!(v, expected);
+            assert_eq!(v.label(), lbl);
+        }
+
+        for (code, expected, lbl) in [
+            (0, CollimatorType::Parallel, "Parallel"),
+            (1, CollimatorType::Converging, "Converging"),
+            (2, CollimatorType::Diverging, "Diverging"),
+            (3, CollimatorType::FanBeam, "FanBeam"),
+            (4, CollimatorType::Pinhole, "Pinhole"),
+            (5, CollimatorType::SlitSlat, "SlitSlat"),
+            (9, CollimatorType::Other(9), "Custom"),
+        ] {
+            let v = CollimatorType::from_code(code);
+            assert_eq!(v, expected);
+            assert_eq!(v.label(), lbl);
+        }
+
+        for (code, expected) in [
+            (0, ScorerKind::None),
+            (1, ScorerKind::ScattWin),
+            (2, ScorerKind::Listmode),
+            (3, ScorerKind::CollimForced),
+            (4, ScorerKind::Penetrate),
+            (5, ScorerKind::StdError),
+            (6, ScorerKind::Pileup),
+            (7, ScorerKind::PixSpectra),
+            (11, ScorerKind::Luke),
+        ] {
+            assert_eq!(ScorerKind::from_code(code), expected);
+        }
+    }
+}

@@ -464,3 +464,118 @@ pub struct PhysicsPack {
     pub collimators: Vec<CollimatorRecord>,
     pub ct_units: Vec<CtUnit>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_material_record() -> MaterialRecord {
+        MaterialRecord {
+            material: "test_mat".to_owned(),
+            density_g_cm3: 2.0,
+            effective_z: 10.0,
+            fluorescence_yield: [0.1, 0.0, 0.0],
+            k_xray_energy_kev: [10.0, 11.0, 0.0, 0.0, 0.0, 0.0],
+            k_xray_rel_prob: [0.8, 0.2, 0.0],
+            max_energy_kev: 2.0,
+            is_solid_state: false,
+            rel_mass: [1.0, 0.0, 0.0],
+            k_binding_energy_kev: [12.0, 0.0, 0.0],
+            x_momentum: vec![0.0, 0.5, 0.5, 2.5],
+            scatter_functions: vec![0.0, 5.0, 5.0, 10.0],
+            form_factors: vec![10.0, 6.0, 6.0, 1.0],
+            photo: vec![0.0, 1.0, 0.5, 0.2, 0.1],
+            compton: vec![0.0, 0.4, 0.3, 0.2, 0.1],
+            coherent: vec![0.0, 0.2, 0.1, 0.05, 0.02],
+            pair: vec![0.0, 0.0, 0.0, 0.01, 0.05],
+        }
+    }
+
+    #[test]
+    fn cross_section_table_invariants_validation_masks_and_roundtrip() {
+        let rec = sample_material_record();
+        let table = rec.to_table();
+        assert!(table.validate().is_ok());
+
+        // Zero cross-section bin has inv_total == 0.0 (no Inf/NaN)
+        let z0 = table.lookup(0.0, 0);
+        assert_eq!(z0.total, 0.0);
+        assert_eq!(z0.inv_total, 0.0);
+        assert_eq!(table.lookup(0.0, 4).inv_total, 0.0);
+
+        // Positive bin satisfies total == sum of components and inv_total == 1/total across all masks
+        for mask in [0_u8, 1, 2, 3, 4, 9] {
+            let s = table.lookup(1.5, mask);
+            let expected_total = s.photo + s.compton + s.coherent + s.pair;
+            assert!((s.total - expected_total).abs() < 1e-12);
+            assert!((s.total * s.inv_total - 1.0).abs() < 1e-12);
+        }
+        assert_eq!(table.lookup(1.5, 1).coherent, 0.0);
+        assert_eq!(table.lookup(1.5, 2).compton, 0.0);
+        assert_eq!(table.lookup(1.5, 3).pair, 0.0);
+        let m4 = table.lookup(1.5, 4);
+        assert_eq!(m4.coherent + m4.compton + m4.pair, 0.0);
+
+        let f32_s = table.lookup_unmasked_f32(1.5);
+        assert!((f64::from(f32_s.total) - table.lookup_unmasked(1.5).total).abs() < 1e-6);
+
+        // Form factor, scatter function, duplicate-x plateau, out-of-bounds clamping & Rayleigh CDF monotonicity
+        assert_eq!(table.scatter_function(-1.0), 0.0);
+        assert!((table.scatter_function(0.25) - 2.5).abs() < 1e-6);
+        assert!((table.scatter_function(0.5) - 5.0).abs() < 1e-6);
+        assert!((table.scatter_function(10.0) - 10.0).abs() < 1e-6);
+        assert!((table.form_factor(0.0) - 10.0).abs() < 1e-6);
+        assert!((table.scatter_ratio(0.5) - 0.5).abs() < 1e-2);
+        assert_eq!(table.scatter_ratio(2.5), 1.0);
+        assert!(table.rayleigh_cdf.windows(2).all(|w| w[1] >= w[0]));
+
+        // Round-trip MaterialRecord::from_table -> to_table preserves LUT values
+        let round = MaterialRecord::from_table(&table).to_table();
+        assert_eq!(round.material, table.material);
+        assert!((round.lookup_unmasked(1.0).total - table.lookup_unmasked(1.0).total).abs() < 1e-6);
+
+        // Degenerate <2 form-factor entries & empty x_momentum interpolation safety
+        let mut short_ff = table.clone();
+        short_ff.x_momentum.clear();
+        short_ff.scatter_functions.clear();
+        short_ff.form_factors.clear();
+        short_ff.rebuild_lut();
+        assert_eq!(short_ff.rayleigh_cdf.len(), 0);
+        assert_eq!(short_ff.scatter_function(0.5), 0.0);
+
+        // NaN query guard in interp_monotonic never divides 0/0 or leaks NaN
+        assert_eq!(table.scatter_function(f64::NAN), 0.0);
+
+        // Validation catches inconsistent table lengths
+        let mut bad_e = table.clone();
+        bad_e.compton.pop();
+        assert!(bad_e.validate().is_err());
+
+        let mut bad_ff = table;
+        bad_ff.form_factors.pop();
+        assert!(bad_ff.validate().is_err());
+    }
+
+    #[test]
+    fn energy_res_models_cover_all_formulas_and_non_negativity() {
+        let m0 = EnergyResModel::default();
+        assert_eq!(m0.fwhm_kev(0.0, 10.0, 140.0), 0.0);
+        assert_eq!(m0.fwhm_kev(140.0, 10.0, 0.0), 0.0);
+        assert!((m0.fwhm_kev(140.0, 10.0, 140.0) - 14.0).abs() < 1e-12);
+
+        let m1 = EnergyResModel { model_id: 1, a: 1.0, b: 2.0, c: 5.0 };
+        assert!((m1.fwhm_kev(20.0, 0.0, 0.0) - 11.0).abs() < 1e-12);
+
+        let m2 = EnergyResModel { model_id: 2, a: 1.0, b: 2.0, c: 0.5 };
+        assert!((m2.fwhm_kev(2.0, 0.0, 0.0) - (1.0 + 2.0 * 4.0_f64.sqrt())).abs() < 1e-12);
+
+        let m3 = EnergyResModel { model_id: 3, a: 1.0, b: 2.0, c: 0.0 };
+        assert!((m3.fwhm_kev(50.0, 0.0, 0.0) - 3.0).abs() < 1e-12);
+
+        let m4 = EnergyResModel { model_id: 4, a: 1.5, b: 0.1, c: 99.0 };
+        assert!((m4.fwhm_kev(20.0, 0.0, 0.0) - 3.5).abs() < 1e-12);
+
+        let m5 = EnergyResModel { model_id: 5, a: 1.0, b: 0.5, c: 0.25 };
+        assert!((m5.fwhm_kev(4.0, 0.0, 0.0) - 7.0).abs() < 1e-12);
+    }
+}
