@@ -30,11 +30,13 @@ pub enum GpuError {
     #[error("no compatible wgpu GPU adapter found")]
     NoAdapter,
     #[error("failed to request GPU device: {0}")]
-    RequestDevice(String),
+    RequestDevice(#[from] wgpu::RequestDeviceError),
     #[error("unsupported GPU simulation mode: {0}")]
     Unsupported(String),
+    #[error("GPU readback channel disconnected: {0}")]
+    ReadbackChannel(#[from] std::sync::mpsc::RecvError),
     #[error("failed to map GPU readback buffer: {0}")]
-    BufferMap(String),
+    BufferMap(#[from] wgpu::BufferAsyncError),
 }
 
 pub type Result<T> = std::result::Result<T, GpuError>;
@@ -199,12 +201,18 @@ pub struct GpuEngine {
 impl GpuEngine {
     /// Initialize `wgpu`, preferring a high-performance discrete GPU (Vulkan / Metal / DX12).
     pub fn new() -> Result<Self> {
-        pollster::block_on(Self::new_async())
+        pollster::block_on(Self::new_with_options(
+            wgpu::Backends::PRIMARY,
+            wgpu::Limits::default(),
+        ))
     }
 
-    async fn new_async() -> Result<Self> {
+    async fn new_with_options(
+        backends: wgpu::Backends,
+        required_limits: wgpu::Limits,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
+            backends,
             ..Default::default()
         });
         let adapter = instance
@@ -222,13 +230,12 @@ impl GpuEngine {
                 &wgpu::DeviceDescriptor {
                     label: Some("simind-gpu-device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
+                    required_limits,
                     memory_hints: wgpu::MemoryHints::Performance,
                 },
                 None,
             )
-            .await
-            .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
+            .await?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("simind-spect-wgsl"),
@@ -789,14 +796,7 @@ impl GpuEngine {
         }
 
         let workgroup_size = 256_u32;
-        let num_workgroups = if nr_proj > 1 {
-            // 2D dispatch (num_workgroups x nr_proj): keep total workgroups well-sized across CUs
-            (512_u32 / (nr_proj as u32)).clamp(16, 256)
-        } else if total_hist_u32 >= 50_000_000 {
-            512_u32
-        } else {
-            256_u32
-        };
+        let num_workgroups = select_workgroups(nr_proj, total_hist_u32);
         let total_threads = workgroup_size * num_workgroups;
         let histories_per_thread = total_hist_u32.div_ceil(total_threads).max(1);
 
@@ -1242,6 +1242,17 @@ fn bg_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
+fn select_workgroups(nr_proj: usize, total_hist_u32: u32) -> u32 {
+    if nr_proj > 1 {
+        // 2D dispatch (num_workgroups x nr_proj): keep total workgroups well-sized across CUs
+        (512_u32 / (nr_proj as u32)).clamp(16, 256)
+    } else if total_hist_u32 >= 50_000_000 {
+        512_u32
+    } else {
+        256_u32
+    }
+}
+
 fn read_u32_buffer(device: &wgpu::Device, buf: &wgpu::Buffer) -> Result<Vec<u32>> {
     let slice = buf.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1249,13 +1260,149 @@ fn read_u32_buffer(device: &wgpu::Device, buf: &wgpu::Buffer) -> Result<Vec<u32>
         let _ = tx.send(res);
     });
     device.poll(wgpu::Maintain::Wait);
-    rx.recv()
-        .map_err(|e| GpuError::BufferMap(e.to_string()))?
-        .map_err(|e| GpuError::BufferMap(e.to_string()))?;
+    rx.recv()??;
 
     let data = slice.get_mapped_range();
     let out: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
     drop(data);
     buf.unmap();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simind_io::PhysicsDatabase;
+
+    #[test]
+    fn workgroup_sizing_and_lut_packing_invariants() {
+        assert_eq!(select_workgroups(1, 0), 256);
+        assert_eq!(select_workgroups(1, 49_999_999), 256);
+        assert_eq!(select_workgroups(1, 50_000_000), 512);
+        assert_eq!(select_workgroups(2, 100_000_000), 256);
+        assert_eq!(select_workgroups(4, 100_000), 128);
+        assert_eq!(select_workgroups(128, 100_000), 16);
+
+        assert_eq!(hole_shape_code(HoleShape::Hexagonal), 0);
+        assert_eq!(hole_shape_code(HoleShape::HexagonalRotated), 0);
+        assert_eq!(hole_shape_code(HoleShape::Square), 1);
+        assert_eq!(hole_shape_code(HoleShape::Circular), 2);
+        assert_eq!(hole_shape_code(HoleShape::Other(7)), 2);
+
+        let db = PhysicsDatabase::embedded();
+        assert!(db.is_ok());
+        let Ok(db) = db else { unreachable!() };
+        let h2o = db.material("h2o");
+        assert!(h2o.is_ok());
+        let Ok(mut tbl) = h2o else { unreachable!() };
+
+        // push_sf & push_ff populated, fallback (None), and empty-form-factors branches
+        let mut aux = Vec::new();
+        push_sf(&mut aux, Some(&tbl));
+        assert_eq!(aux.len(), 401);
+        aux.clear();
+        push_sf(&mut aux, None);
+        assert_eq!(aux.len(), 401);
+        assert!(aux.iter().all(|&v| (v - 1.0).abs() < 1.0e-6));
+
+        aux.clear();
+        push_ff(&mut aux, Some(&tbl));
+        assert_eq!(aux.len(), 401);
+        aux.clear();
+        push_ff(&mut aux, None);
+        assert_eq!(aux.len(), 401);
+        assert!(aux.iter().all(|&v| (v - 1.0).abs() < 1.0e-6));
+
+        aux.clear();
+        push_rayleigh_cdf(&mut aux, Some(&tbl));
+        assert_eq!(aux.len(), 128);
+
+        tbl.form_factors.clear();
+        aux.clear();
+        push_ff(&mut aux, Some(&tbl));
+        assert_eq!(aux.len(), 401);
+        assert!(aux.iter().all(|&v| (0.0..=1.0).contains(&v)));
+
+        // push_rayleigh_cdf for small (<= 64), large (> 64), and None tables
+        tbl.rayleigh_q_grid = vec![0.0, 0.5, 1.5, 4.0];
+        tbl.rayleigh_cdf = vec![0.0, 0.25, 0.75, 1.0];
+        aux.clear();
+        push_rayleigh_cdf(&mut aux, Some(&tbl));
+        assert_eq!(aux.len(), 128);
+        assert!((aux[0] - 0.0).abs() < 1.0e-6);
+        assert!((aux[1] - 0.0).abs() < 1.0e-6);
+        assert!((aux[126] - 4.0).abs() < 1.0e-6);
+        assert!((aux[127] - 1.0).abs() < 1.0e-6);
+        for pair in aux.as_chunks::<2>().0.windows(2) {
+            assert!(pair[1][0] >= pair[0][0]);
+            assert!(pair[1][1] >= pair[0][1]);
+        }
+
+        aux.clear();
+        push_rayleigh_cdf(&mut aux, None);
+        assert_eq!(aux.len(), 128);
+    }
+
+    #[test]
+    fn gpu_error_variants_and_device_rejection_invariants() {
+        // Missing adapter (empty backend mask)
+        let no_adapter = pollster::block_on(GpuEngine::new_with_options(
+            wgpu::Backends::empty(),
+            wgpu::Limits::default(),
+        ));
+        assert!(matches!(no_adapter, Err(GpuError::NoAdapter)));
+
+        // Channel disconnect conversion
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        drop(tx);
+        let recv_err: Result<()> = rx.recv().map_err(GpuError::from);
+        assert!(matches!(recv_err, Err(GpuError::ReadbackChannel(_))));
+
+        // BufferAsyncError conversion
+        let map_err = GpuError::from(wgpu::BufferAsyncError);
+        assert!(map_err.to_string().contains("readback buffer"));
+
+        for candidate in [
+            pollster::block_on(GpuEngine::new_with_options(
+                wgpu::Backends::empty(),
+                wgpu::Limits::default(),
+            )),
+            GpuEngine::new(),
+        ] {
+            if let Ok(gpu) = candidate {
+                // Impossible device limits -> RequestDevice error
+                let bad_limits = wgpu::Limits {
+                    max_bind_groups: u32::MAX,
+                    ..wgpu::Limits::default()
+                };
+                let bad_dev = pollster::block_on(GpuEngine::new_with_options(
+                    wgpu::Backends::PRIMARY,
+                    bad_limits,
+                ));
+                assert!(matches!(bad_dev, Err(GpuError::RequestDevice(_))));
+
+                // Valid readback buffer round-trip + destroyed readback buffer error without panic
+                let ok_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ok-readback"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let ok_res = read_u32_buffer(&gpu.device, &ok_buf);
+                assert_eq!(ok_res.ok(), Some(vec![0_u32; 4]));
+
+                gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let dead_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("dead-readback"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                dead_buf.destroy();
+                let read_res = read_u32_buffer(&gpu.device, &dead_buf);
+                let _ = pollster::block_on(gpu.device.pop_error_scope());
+                assert!(read_res.is_err());
+            }
+        }
+    }
 }

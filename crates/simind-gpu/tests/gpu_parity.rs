@@ -4,53 +4,117 @@
 
 use glam::DVec3;
 use ndarray::Array3;
-use simind_core::EnergyWindow;
-use simind_detector::{Collimator, ScintillationDetector};
-use simind_engine::{
-    run_simulation, PhantomModel, RunOptions, SimulationContext, SourceModel,
+use simind_core::{EnergyWindow, HoleShape, PhantomType, SourceType};
+use simind_detector::{
+    AnalyticalCollimator, Collimator, CztDetector, FanBeamCollimator, MonteCarloCollimator,
+    PinholeCollimator, ScintillationDetector, SlitSlatCollimator,
 };
-use simind_gpu::GpuEngine;
+use simind_engine::{
+    run_simulation, ExtraScoringConfig, PhantomModel, RunOptions, SimulationContext, SourceModel,
+};
+use simind_gpu::{GpuEngine, GpuError};
 use simind_io::{PhysicsDatabase, SimSpec};
 use simind_physics::{
-    AnalyticalPhantom, AnalyticalSource, IsotopeSampler, SpectOrbit, VoxelPhantom, VoxelSource,
+    AnalyticalPhantom, AnalyticalSource, IsotopeSampler, JaszczakSource, MyocardSource, SpectOrbit,
+    TransmissionSource, VoxelPhantom, VoxelSource,
 };
+use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn test_opts(seed: u64, histories_override: Option<u64>) -> RunOptions {
+    RunOptions {
+        seed,
+        histories_override,
+        input_name: "gpu_test".to_owned(),
+        output_name: "gpu_test".to_owned(),
+        command_line: "cargo test".to_owned(),
+    }
+}
+
+fn base_context(db: &PhysicsDatabase) -> Result<SimulationContext, Box<dyn Error>> {
+    let spec = SimSpec::from_toml_str(
+        r#"
+[simulation]
+histories = 10_000
+seed = 42
+max_scatter_orders = 2
+
+[source]
+kind = "point"
+energy_kev = 140.5
+activity_mbq = 1.0
+
+[phantom]
+kind = "ellipsoid"
+material = "h2o"
+half_dims_cm = [6.0, 6.0, 6.0]
+
+[collimator]
+preset = "ge-legp"
+mode = "analytical"
+
+[detector]
+crystal = "nai"
+thickness_cm = 0.953
+half_length_x_cm = 20.0
+distance_cm = 15.0
+
+[scoring]
+matrix_i = 32
+matrix_j = 32
+pixel_size_cm = 0.8
+energy_window_low_kev = 126.0
+energy_window_high_kev = 154.0
+"#,
+        "unit_base",
+    )?;
+    let (cfg, ini, erf, _) = spec.to_engine_configs(db)?;
+    Ok(SimulationContext::new(
+        cfg,
+        ini,
+        db.material("h2o")?,
+        db.material("nai")?,
+        None,
+        Some(db.material("pmt")?),
+        erf,
+    ))
+}
+
 #[test]
-fn gpu_benchmark_matches_golden_oracle() {
+fn gpu_benchmark_matches_golden_oracle() -> TestResult {
     let Ok(gpu) = GpuEngine::new() else {
         eprintln!("No wgpu GPU adapter available; skipping GPU parity test.");
-        return;
+        return Ok(());
     };
 
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+    let db = PhysicsDatabase::embedded()?;
     let spec_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/simind.toml");
-    let spec = SimSpec::from_file(&spec_path).expect("parse examples/simind.toml");
-    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+    let spec = SimSpec::from_file(&spec_path)?;
+    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db)?;
 
     let ctx = Arc::new(SimulationContext::new(
         cfg,
         ini,
-        db.material(&spec.phantom.material).expect("h2o"),
-        db.material(&spec.detector.crystal).expect("nai"),
+        db.material(&spec.phantom.material)?,
+        db.material(&spec.detector.crystal)?,
         None,
-        Some(db.material("pmt").expect("pmt")),
+        Some(db.material("pmt")?),
         erf,
     ));
 
-    let out = gpu
-        .run_simulation(
-            &ctx,
-            &RunOptions {
-                seed: 2026,
-                histories_override: Some(1_000_000),
-                input_name: "examples/simind.toml".to_owned(),
-                output_name: "gpu_parity".to_owned(),
-                command_line: "cargo test".to_owned(),
-            },
-        )
-        .expect("GPU simulation succeeded");
+    let out = gpu.run_simulation(
+        &ctx,
+        &RunOptions {
+            seed: 2026,
+            histories_override: Some(1_000_000),
+            input_name: "examples/simind.toml".to_owned(),
+            output_name: "gpu_parity".to_owned(),
+            command_line: "cargo test".to_owned(),
+        },
+    )?;
 
     let s = &out.summary;
     assert!(
@@ -69,14 +133,15 @@ fn gpu_benchmark_matches_golden_oracle() {
         "GPU scatter/primary = {}",
         s.scatter_to_primary
     );
+    Ok(())
 }
 
 #[test]
-fn gpu_voxel_spect_matches_cpu() {
+fn gpu_voxel_spect_matches_cpu() -> TestResult {
     let Ok(gpu) = GpuEngine::new() else {
-        return;
+        return Ok(());
     };
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+    let db = PhysicsDatabase::embedded()?;
     let spec = SimSpec::from_toml_str(
         r#"
 [simulation]
@@ -123,10 +188,9 @@ extra_windows = [
 ]
 "#,
         "voxel_test",
-    )
-    .expect("parse voxel spec");
+    )?;
 
-    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db)?;
     let mut density = Array3::<f32>::zeros((16, 16, 16));
     let mut activity = Array3::<f32>::zeros((16, 16, 16));
     for k in 3..13 {
@@ -146,7 +210,7 @@ extra_windows = [
     let spacing = DVec3::splat(1.0);
     let phantom = PhantomModel::Voxel(VoxelPhantom::new(density, spacing, 1.17, 0.5));
     let source = SourceModel::Voxel(VoxelSource::from_volume(&activity, spacing, DVec3::ZERO));
-    let isotope = IsotopeSampler::from_table(&db.isotope("tc99m").expect("tc99m"));
+    let isotope = IsotopeSampler::from_table(&db.isotope("tc99m")?);
     let orbit = SpectOrbit::from_config(&cfg);
     let collimator = Collimator::from_config(&cfg, &ini, 50.0);
     let detector = ScintillationDetector::from_config(&cfg, &ini, erf);
@@ -154,12 +218,12 @@ extra_windows = [
     let ctx = Arc::new(SimulationContext {
         config: cfg,
         ini,
-        phantom_table: db.material("h2o").expect("h2o"),
-        phantom_secondary_table: Some(db.material("bone").expect("bone")),
-        crystal_table: db.material("nai").expect("nai"),
-        collimator_table: Some(db.material("pb_sb2").expect("pb_sb2")),
+        phantom_table: db.material("h2o")?,
+        phantom_secondary_table: Some(db.material("bone")?),
+        crystal_table: db.material("nai")?,
+        collimator_table: Some(db.material("pb_sb2")?),
         cover_table: None,
-        backscatter_table: Some(db.material("pmt").expect("pmt")),
+        backscatter_table: Some(db.material("pmt")?),
         source,
         phantom,
         isotope,
@@ -179,7 +243,7 @@ extra_windows = [
                 scatter_flag: 1,
             },
         ],
-        extra_scoring: simind_engine::ExtraScoringConfig::default(),
+        extra_scoring: ExtraScoringConfig::default(),
     });
 
     let opts = RunOptions {
@@ -190,7 +254,7 @@ extra_windows = [
         command_line: "cargo test".to_owned(),
     };
     let cpu = run_simulation(&ctx, &opts);
-    let gpu_out = gpu.run_simulation(&ctx, &opts).expect("GPU voxel SPECT");
+    let gpu_out = gpu.run_simulation(&ctx, &opts)?;
 
     let rel_sens = (gpu_out.summary.sensitivity_cps_mbq - cpu.summary.sensitivity_cps_mbq).abs()
         / cpu.summary.sensitivity_cps_mbq;
@@ -208,22 +272,23 @@ extra_windows = [
         cpu.summary.scatter_to_primary,
         gpu_out.summary.scatter_to_primary
     );
-    let cpu_sw = cpu.scattwin.as_ref().expect("cpu scattwin");
-    let gpu_sw = gpu_out.scattwin.as_ref().expect("gpu scattwin");
+    let cpu_sw = cpu.scattwin.as_ref().ok_or("missing cpu scattwin")?;
+    let gpu_sw = gpu_out.scattwin.as_ref().ok_or("missing gpu scattwin")?;
     let cpu_w0: f64 = cpu_sw.total_proj.index_axis(ndarray::Axis(0), 0).sum();
     let gpu_w0: f64 = gpu_sw.total_proj.index_axis(ndarray::Axis(0), 0).sum();
     assert!(
         (gpu_w0 - cpu_w0).abs() / cpu_w0 < 0.03,
         "ScattWin window 0 mismatch: CPU={cpu_w0}, GPU={gpu_w0}"
     );
+    Ok(())
 }
 
 #[test]
-fn gpu_mc_collimator_and_cover_match_cpu() {
+fn gpu_mc_collimator_and_cover_match_cpu() -> TestResult {
     let Ok(gpu) = GpuEngine::new() else {
-        return;
+        return Ok(());
     };
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+    let db = PhysicsDatabase::embedded()?;
     let spec = SimSpec::from_toml_str(
         r#"
 [simulation]
@@ -266,13 +331,12 @@ energy_window_low_kev = 328.0
 energy_window_high_kev = 400.0
 "#,
         "mc_i131",
-    )
-    .expect("parse mc spec");
+    )?;
 
-    let (cfg, ini, erf, wins) = spec.to_engine_configs(&db).expect("lower spec");
+    let (cfg, ini, erf, wins) = spec.to_engine_configs(&db)?;
     let phantom = PhantomModel::Analytical(AnalyticalPhantom::from_config(&cfg));
     let source = SourceModel::Analytical(AnalyticalSource::from_config(&cfg));
-    let isotope = IsotopeSampler::from_table(&db.isotope("i131").expect("i131"));
+    let isotope = IsotopeSampler::from_table(&db.isotope("i131")?);
     let orbit = SpectOrbit::from_config(&cfg);
     let collimator = Collimator::from_config(&cfg, &ini, 50.0);
     let detector = ScintillationDetector::from_config(&cfg, &ini, erf);
@@ -280,12 +344,12 @@ energy_window_high_kev = 400.0
     let ctx = Arc::new(SimulationContext {
         config: cfg,
         ini,
-        phantom_table: db.material("h2o").expect("h2o"),
+        phantom_table: db.material("h2o")?,
         phantom_secondary_table: None,
-        crystal_table: db.material("nai").expect("nai"),
-        collimator_table: Some(db.material("pb_sb2").expect("pb_sb2")),
-        cover_table: Some(db.material("al").expect("al")),
-        backscatter_table: Some(db.material("pmt").expect("pmt")),
+        crystal_table: db.material("nai")?,
+        collimator_table: Some(db.material("pb_sb2")?),
+        cover_table: Some(db.material("al")?),
+        backscatter_table: Some(db.material("pmt")?),
         source,
         phantom,
         isotope,
@@ -294,7 +358,7 @@ energy_window_high_kev = 400.0
         detector,
         czt_detector: None,
         energy_windows: wins,
-        extra_scoring: simind_engine::ExtraScoringConfig::default(),
+        extra_scoring: ExtraScoringConfig::default(),
     });
 
     let opts = RunOptions {
@@ -305,7 +369,7 @@ energy_window_high_kev = 400.0
         command_line: "cargo test".to_owned(),
     };
     let cpu = run_simulation(&ctx, &opts);
-    let gpu_out = gpu.run_simulation(&ctx, &opts).expect("GPU MC collimator");
+    let gpu_out = gpu.run_simulation(&ctx, &opts)?;
 
     let rel_sens = (gpu_out.summary.sensitivity_cps_mbq - cpu.summary.sensitivity_cps_mbq).abs()
         / cpu.summary.sensitivity_cps_mbq;
@@ -321,4 +385,240 @@ energy_window_high_kev = 400.0
         cpu.summary.efficiency_spectrum,
         gpu_out.summary.efficiency_spectrum
     );
+    Ok(())
+}
+
+#[test]
+fn gpu_rejects_cpu_only_modes_cleanly() -> TestResult {
+    let Ok(gpu) = GpuEngine::new() else {
+        return Ok(());
+    };
+    let db = PhysicsDatabase::embedded()?;
+    let opts = test_opts(1, Some(1_000));
+
+    let mut ctx_czt = base_context(&db)?;
+    ctx_czt.czt_detector = Some(CztDetector {
+        z_front_cm: 15.0,
+        thickness_z_cm: 0.5,
+        half_length_x_cm: 10.0,
+        half_width_y_cm: 10.0,
+        pixel_pitch_cm: 0.25,
+        electron_mpath_cm: 10.0,
+        hole_mpath_cm: 1.0,
+        cie_grid: None,
+        fwhm_electronic_kev: 2.0,
+        simulate_xrays: false,
+        cutoff_kev: 20.0,
+        exclude_mask: 0,
+    });
+    assert!(matches!(
+        gpu.run_simulation(&Arc::new(ctx_czt), &opts),
+        Err(GpuError::Unsupported(_))
+    ));
+
+    let mut ctx_lm = base_context(&db)?;
+    ctx_lm.extra_scoring = ExtraScoringConfig {
+        listmode: true,
+        ..ExtraScoringConfig::default()
+    };
+    assert!(matches!(
+        gpu.run_simulation(&Arc::new(ctx_lm), &opts),
+        Err(GpuError::Unsupported(_))
+    ));
+
+    let ctx_ok = Arc::new(base_context(&db)?);
+    let overflow_opts = test_opts(1, Some(u64::from(u32::MAX) + 1));
+    assert!(matches!(
+        gpu.run_simulation(&ctx_ok, &overflow_opts),
+        Err(GpuError::Unsupported(_))
+    ));
+
+    for src in [
+        SourceModel::Jaszczak(JaszczakSource::new(Vec::new(), DVec3::ZERO)),
+        SourceModel::Myocard(MyocardSource::new(DVec3::splat(3.0), 1.0, DVec3::ZERO)),
+        SourceModel::Transmission(TransmissionSource {
+            energy_kev: 140.5,
+            half_length_x_cm: 5.0,
+            half_width_y_cm: 5.0,
+            shift_cm: DVec3::ZERO,
+            polar_angle_rad: 0.0,
+            azimuth_angle_rad: 0.0,
+        }),
+    ] {
+        let mut c = base_context(&db)?;
+        c.source = src;
+        assert!(matches!(
+            gpu.run_simulation(&Arc::new(c), &opts),
+            Err(GpuError::Unsupported(_))
+        ));
+    }
+
+    for col in [
+        Collimator::Pinhole(PinholeCollimator {
+            z_aperture_cm: 10.0,
+            z_detector_cm: 20.0,
+            aperture_radius_cm: 0.2,
+            half_cone_rad: 0.4,
+            offset_xy_cm: [0.0, 0.0],
+        }),
+        Collimator::FanBeam(FanBeamCollimator {
+            z_detector_cm: 20.0,
+            length_cm: 3.5,
+            focal_length_cm: 40.0,
+            equiv_hole_radius_cm: 0.1,
+            unit_cell_area_cm2: 0.04,
+        }),
+        Collimator::SlitSlat(SlitSlatCollimator {
+            z_slit_cm: 10.0,
+            z_detector_cm: 20.0,
+            slit_half_width_y_cm: 0.1,
+            slat_length_cm: 4.0,
+            slat_gap_x_cm: 0.15,
+            slat_pitch_x_cm: 0.2,
+        }),
+    ] {
+        let mut c = base_context(&db)?;
+        c.collimator = col;
+        assert!(matches!(
+            gpu.run_simulation(&Arc::new(c), &opts),
+            Err(GpuError::Unsupported(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn gpu_zero_hit_and_edge_flag_finiteness_invariants() -> TestResult {
+    let Ok(gpu) = GpuEngine::new() else {
+        return Ok(());
+    };
+    let db = PhysicsDatabase::embedded()?;
+
+    let mut ctx_zero = base_context(&db)?;
+    ctx_zero.config.params.set(26, 0.0)?;
+    ctx_zero.config.params.set(27, 0.0)?;
+    ctx_zero.config.params.set(13, 0.2)?;
+    ctx_zero.config.flags.set(10, true)?;
+    ctx_zero.config.flags.set(6, true)?;
+    ctx_zero.ini.xrays_layer = true;
+    ctx_zero.ini.linear_theta_sampling = false;
+    ctx_zero.cover_table = None;
+    ctx_zero.backscatter_table = None;
+    ctx_zero.phantom_table.density_g_cm3 = 0.0;
+    let mut sec_tbl = ctx_zero.phantom_table.clone();
+    sec_tbl.density_g_cm3 = 0.0;
+    ctx_zero.phantom_secondary_table = Some(sec_tbl);
+    ctx_zero.detector.simulate_backscatter = false;
+    ctx_zero.detector.simulate_resolution = false;
+    ctx_zero.detector.forced_interaction = true;
+    ctx_zero.detector.half_width_y_cm = Some(15.0);
+    if let SourceModel::Analytical(ref mut s) = ctx_zero.source {
+        s.shift_cm = DVec3::new(500.0, 500.0, 0.0);
+    }
+
+    let out_zero = gpu.run_simulation(&Arc::new(ctx_zero), &test_opts(7, None))?;
+    assert_eq!(out_zero.summary.total_histories, 1_000_000);
+    assert_eq!(out_zero.summary.detector_hits, 0);
+    assert!(out_zero.summary.is_all_finite());
+    assert!(out_zero.summary.scatter_to_primary.abs() < 1.0e-12);
+    assert!(out_zero.summary.scatter_to_total.abs() < 1.0e-12);
+    assert!(out_zero.summary.efficiency_ewindow.abs() < 1.0e-12);
+    assert!(out_zero.summary.efficiency_spectrum.abs() < 1.0e-12);
+    assert!(out_zero
+        .summary
+        .scatter_order_pct
+        .iter()
+        .all(|&p| p.abs() < 1.0e-12));
+
+    let mut ctx_prim = base_context(&db)?;
+    ctx_prim.config.params.set(26, 0.01)?;
+    ctx_prim.config.flags.set(11, false)?;
+    let out_prim = gpu.run_simulation(&Arc::new(ctx_prim), &test_opts(11, None))?;
+    assert_eq!(out_prim.summary.total_histories, 10_000);
+    assert!(out_prim.summary.detector_hits > 0);
+    assert!(out_prim.summary.scatter_to_primary.abs() < 1.0e-12);
+    assert!(out_prim.summary.scatter_to_total.abs() < 1.0e-12);
+    assert_eq!(out_prim.summary.scatter_order_pct.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn gpu_analytical_shapes_collimators_and_pileup_invariants() -> TestResult {
+    let Ok(gpu) = GpuEngine::new() else {
+        return Ok(());
+    };
+    let db = PhysicsDatabase::embedded()?;
+    let opts = test_opts(123, Some(30_000));
+
+    for (pk, sk) in [
+        (PhantomType::Ellipsoid, SourceType::Ellipsoid),
+        (PhantomType::RectangularBox, SourceType::RectangularBox),
+        (PhantomType::VerticalCylinder, SourceType::VerticalCylinder),
+        (PhantomType::HorizontalCylinder, SourceType::HorizontalCylinder),
+    ] {
+        let mut ctx = base_context(&db)?;
+        ctx.phantom = PhantomModel::Analytical(AnalyticalPhantom {
+            kind: pk,
+            half_dims_cm: DVec3::splat(6.0),
+            inv_half_dims_cm: DVec3::splat(1.0 / 6.0),
+        });
+        ctx.source = SourceModel::Analytical(AnalyticalSource {
+            kind: sk,
+            half_dims_cm: DVec3::splat(2.0),
+            shift_cm: DVec3::ZERO,
+        });
+        let arc_ctx = Arc::new(ctx);
+        let cpu = run_simulation(&arc_ctx, &opts);
+        let out = gpu.run_simulation(&arc_ctx, &opts)?;
+        assert!(out.summary.is_all_finite());
+        let rel = (out.summary.sensitivity_cps_mbq - cpu.summary.sensitivity_cps_mbq).abs()
+            / cpu.summary.sensitivity_cps_mbq;
+        assert!(
+            rel < 0.08,
+            "shape ({pk:?}, {sk:?}) CPU={} vs GPU={}",
+            cpu.summary.sensitivity_cps_mbq,
+            out.summary.sensitivity_cps_mbq
+        );
+    }
+
+    let ctx_anal = Arc::new(base_context(&db)?);
+    let out_anal = gpu.run_simulation(&ctx_anal, &opts)?;
+    let pb = db.material("pb_sb2")?;
+
+    for shape in [HoleShape::Square, HoleShape::Circular] {
+        let mut ctx_dual = base_context(&db)?;
+        ctx_dual.collimator_table = Some(pb.clone());
+        let analytical = AnalyticalCollimator::from_config(&ctx_dual.config);
+        let mut mc = MonteCarloCollimator::from_config(&ctx_dual.config, &ctx_dual.ini);
+        mc.hole_shape = shape;
+        ctx_dual.collimator = Collimator::Dual {
+            analytical,
+            mc,
+            cutoff_kev: 100.0,
+        };
+        ctx_dual.extra_scoring.pileup_dead_time_us = 2.0;
+        let out_dual = gpu.run_simulation(&Arc::new(ctx_dual), &opts)?;
+        assert!(out_dual.summary.sensitivity_cps_mbq > 0.0);
+        assert!(out_dual
+            .pileup_survival_fraction
+            .is_some_and(|s| s > 0.0 && s <= 1.0));
+    }
+
+    let mut ctx_none_1 = base_context(&db)?;
+    ctx_none_1.collimator = Collimator::None {
+        z_detector_cm: 15.0,
+    };
+    ctx_none_1.extra_scoring.pileup_dead_time_us = 1.0;
+
+    let mut ctx_none_2 = base_context(&db)?;
+    ctx_none_2.collimator = Collimator::None {
+        z_detector_cm: 15.0,
+    };
+    ctx_none_2.extra_scoring.pileup_dead_time_us = 25.0;
+
+    let o1 = gpu.run_simulation(&Arc::new(ctx_none_1), &opts)?;
+    let o2 = gpu.run_simulation(&Arc::new(ctx_none_2), &opts)?;
+    assert!(o1.summary.sensitivity_cps_mbq > out_anal.summary.sensitivity_cps_mbq * 10.0);
+    assert!(o2.pileup_survival_fraction < o1.pileup_survival_fraction);
+    Ok(())
 }
