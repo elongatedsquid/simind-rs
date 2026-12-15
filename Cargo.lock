@@ -1290,6 +1290,7 @@ name = "simind-gpu"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "glam",
  "ndarray",
  "pollster",
  "simind-core",
@@ -1297,6 +1298,7 @@ dependencies = [
  "simind-engine",
  "simind-io",
  "simind-physics",
+ "simind-scoring",
  "thiserror 2.0.21",
  "wgpu",
 ]
