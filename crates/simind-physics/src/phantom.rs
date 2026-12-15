@@ -120,3 +120,45 @@ impl AnalyticalPhantom {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analytical_phantom_containment_and_exit_boundary_invariants() {
+        // Degenerate zero-dimension phantom contains nothing
+        let deg = AnalyticalPhantom::from_config(&SimConfig::default());
+        assert!(!deg.contains(DVec3::ZERO));
+        assert_eq!(deg.path_to_exit(DVec3::ZERO, DVec3::Z), 0.0);
+
+        for code in [1_i32, 2, 3, 4, 99] {
+            let mut cfg = SimConfig::default();
+            let _ = cfg.params.set(5, 4.0);
+            let _ = cfg.params.set(6, 5.0);
+            let _ = cfg.params.set(7, 6.0);
+            let _ = cfg.params.set(14, f64::from(code));
+            let ph = AnalyticalPhantom::from_config(&cfg);
+
+            assert!(ph.contains(DVec3::ZERO));
+            assert!(!ph.contains(DVec3::new(100.0, 0.0, 0.0)));
+            assert_eq!(ph.path_to_exit(DVec3::new(100.0, 0.0, 0.0), DVec3::Z), 0.0);
+            assert_eq!(ph.path_to_exit_interior(DVec3::ZERO, DVec3::ZERO), 0.0);
+
+            for dir in [
+                DVec3::X,
+                DVec3::NEG_X,
+                DVec3::Y,
+                DVec3::Z,
+                DVec3::new(0.4, -0.5, 0.768_114_57).normalize(),
+            ] {
+                let p0 = DVec3::new(0.5, -0.5, 0.5);
+                let t = ph.path_to_exit(p0, dir);
+                assert!(t > 0.0);
+                // Stepping slightly short stays inside; stepping slightly past exits!
+                assert!(ph.contains(p0 + dir * (t - 1e-7)));
+                assert!(!ph.contains(p0 + dir * (t + 1e-7)));
+            }
+        }
+    }
+}

@@ -73,3 +73,40 @@ impl SpectOrbit {
         Self::rotate_around_x_trig(v, s, c)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spect_orbit_schedules_radii_and_so3_rotation_invariants() {
+        // Planar mode -> single angle
+        let mut cfg = SimConfig::default();
+        let _ = cfg.params.set(41, 15.0);
+        let planar = SpectOrbit::from_config(&cfg).with_radii_cm(Vec::new());
+        assert_eq!(planar.angles_rad.len(), 1);
+        assert_eq!(planar.radius_delta_cm(0, 25.0), 0.0);
+
+        // All 4 SPECT rotation modes (0: +360, 1: -360, 2: +180, 3: -180)
+        let _ = cfg.flags.set(5, true);
+        let _ = cfg.params.set(29, 4.0);
+        let _ = cfg.params.set(41, 0.0);
+        for (mode, expected_step_deg) in [(0, 90.0_f64), (1, -90.0), (2, 45.0), (3, -45.0)] {
+            let _ = cfg.params.set(30, f64::from(mode));
+            let orb = SpectOrbit::from_config(&cfg).with_radii_cm(vec![20.0, 23.0, 26.0, 24.0]);
+            assert_eq!(orb.angles_rad.len(), 4);
+            assert!((orb.angles_rad[1].to_degrees() - expected_step_deg).abs() < 1e-12);
+            assert!((orb.radius_delta_cm(1, 25.0) - (-2.0)).abs() < 1e-12);
+            assert_eq!(orb.radius_delta_cm(99, 25.0), 0.0);
+        }
+
+        // SO(3) rotation around X: identity at 0, norm preservation, X-component invariance, and inverse
+        let v = DVec3::new(3.5, -4.0, 7.0);
+        assert_eq!(SpectOrbit::rotate_around_x(v, 0.0), v);
+        let r = SpectOrbit::rotate_around_x(v, 1.1);
+        assert!((r.x - v.x).abs() < 1e-12);
+        assert!((r.length() - v.length()).abs() < 1e-12);
+        let back = SpectOrbit::rotate_around_x(r, -1.1);
+        assert!((back - v).length() < 1e-12);
+    }
+}

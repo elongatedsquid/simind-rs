@@ -70,3 +70,50 @@ fn sample_unit_disk<R: SimRng>(rng: &mut R) -> (f64, f64) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phantom::AnalyticalPhantom;
+    use simind_core::XoshiroRng;
+
+    #[test]
+    fn analytical_source_shapes_stay_strictly_inside_matching_phantom_and_center_on_shift() {
+        let mut rng = XoshiroRng::from_seed_u64(42);
+        let shift = DVec3::new(1.5, -2.0, 0.75);
+
+        for code in [1_i32, 2, 3, 4] {
+            let mut cfg = SimConfig::default();
+            let _ = cfg.params.set(2, 3.0);
+            let _ = cfg.params.set(3, 4.0);
+            let _ = cfg.params.set(4, 5.0);
+            let _ = cfg.params.set(5, 3.0);
+            let _ = cfg.params.set(6, 4.0);
+            let _ = cfg.params.set(7, 5.0);
+            let _ = cfg.params.set(14, f64::from(code));
+            let _ = cfg.params.set(15, f64::from(code));
+            let _ = cfg.params.set(16, shift.x);
+            let _ = cfg.params.set(17, shift.y);
+            let _ = cfg.params.set(18, shift.z);
+
+            let src = AnalyticalSource::from_config(&cfg);
+            let ph = AnalyticalPhantom::from_config(&cfg);
+            let mut mean = DVec3::ZERO;
+            for _ in 0..1000 {
+                let p = src.sample_position(&mut rng);
+                assert!(ph.contains(p - shift));
+                mean += p;
+            }
+            assert!(((mean / 1000.0) - shift).length() < 0.25);
+        }
+
+        // Point source always emits at exact shift_cm
+        let mut p_cfg = SimConfig::default();
+        let _ = p_cfg.params.set(15, 5.0);
+        let _ = p_cfg.params.set(16, shift.x);
+        let _ = p_cfg.params.set(17, shift.y);
+        let _ = p_cfg.params.set(18, shift.z);
+        let pt_src = AnalyticalSource::from_config(&p_cfg);
+        assert_eq!(pt_src.sample_position(&mut rng), shift);
+    }
+}

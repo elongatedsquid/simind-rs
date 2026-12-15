@@ -347,11 +347,9 @@ pub fn rayleigh_scatter<R: SimRng>(
             let inv_q_max = q_max.recip();
             for _ in 0..128 {
                 let target = rng.uniform() * a_max;
-                let idx = cdf.partition_point(|&v| v < target);
+                let idx = cdf.partition_point(|&v| v < target).min(last);
                 let q = if idx == 0 {
                     q_grid[0]
-                } else if idx >= q_grid.len() {
-                    q_grid[last]
                 } else {
                     let i0 = idx - 1;
                     let da = (cdf[idx] - cdf[i0]).max(1.0e-30);
@@ -597,9 +595,9 @@ mod tests {
         let alpha = 140.0 / ELECTRON_REST_MASS_KEV;
         let sigma_kn = total_klein_nishina_cm2(alpha);
         let mut sum = 0.0;
-        let dc = 2.0 / (n as f64);
+        let dc = 2.0 / f64::from(n);
         for i in 0..n {
-            let c = -1.0 + (i as f64 + 0.5) * dc;
+            let c = -1.0 + (f64::from(i) + 0.5) * dc;
             let eps = 1.0 / (1.0 + alpha * (1.0 - c));
             let sin2 = (1.0 - c * c).max(0.0);
             let dsig = 0.5 * R_E_SQ_CM2 * eps * eps * (eps + 1.0 / eps - sin2);
@@ -615,10 +613,10 @@ mod tests {
             let sigma_kn = total_klein_nishina_cm2(alpha);
             // Exact mean cos_theta via numerical integration
             let n = 4000;
-            let dc = 2.0 / (n as f64);
+            let dc = 2.0 / f64::from(n);
             let mut exact_mean = 0.0;
             for i in 0..n {
-                let c = -1.0 + (i as f64 + 0.5) * dc;
+                let c = -1.0 + (f64::from(i) + 0.5) * dc;
                 let eps = 1.0 / (1.0 + alpha * (1.0 - c));
                 let sin2 = (1.0 - c * c).max(0.0);
                 let pdf = 2.0 * PI * 0.5 * R_E_SQ_CM2 * eps * eps * (eps + 1.0 / eps - sin2) / sigma_kn;
@@ -628,14 +626,208 @@ mod tests {
             let m = 2000;
             let mut lut_mean = 0.0;
             for i in 0..m {
-                let u = (i as f64 + 0.5) / (m as f64);
+                let u = (f64::from(i) + 0.5) / f64::from(m);
                 lut_mean += sample_kn_cos_lut(energy, u);
             }
-            lut_mean /= m as f64;
+            lut_mean /= f64::from(m);
             assert!(
                 (lut_mean - exact_mean).abs() < 5e-4,
                 "E={energy} keV: lut_mean={lut_mean}, exact_mean={exact_mean}"
             );
         }
+    }
+
+    enum TestRng<'a> {
+        Xoshiro(simind_core::XoshiroRng),
+        Scripted { vals: &'a [f64], idx: usize },
+    }
+    impl SimRng for TestRng<'_> {
+        fn uniform(&mut self) -> f64 {
+            match self {
+                Self::Xoshiro(r) => r.uniform(),
+                Self::Scripted { vals, idx } => {
+                    let v = vals[*idx % vals.len()];
+                    *idx += 1;
+                    v
+                }
+            }
+        }
+    }
+
+    fn make_physics_test_table() -> CrossSectionTable {
+        let mut t = CrossSectionTable {
+            material: "test_pb_i".to_owned(),
+            density_g_cm3: 2.0,
+            effective_z: 20.0,
+            fluorescence_yield: [0.8, 0.0, 0.0],
+            k_xray_energy_kev: [28.0, 32.0, 74.0, 85.0, 0.0, 0.0],
+            k_xray_rel_prob: [0.75, 0.80, 0.0],
+            max_energy_kev: 3000.0,
+            is_solid_state: false,
+            rel_mass: [0.0, 2.0, 0.0],
+            k_binding_energy_kev: [33.2, 88.0, 0.0],
+            x_momentum: vec![0.1, 0.5, 1.5, 4.0],
+            scatter_functions: vec![0.0, 6.0, 16.0, 20.0],
+            form_factors: vec![20.0, 12.0, 3.0, 0.2],
+            photo: vec![0.3; 1000],
+            compton: vec![0.4; 1000],
+            coherent: vec![0.2; 1000],
+            pair: vec![0.1; 1000],
+            linear_lut: Vec::new(),
+            linear_lut_f32: Vec::new(),
+            scatter_ratio_fast: Vec::new(),
+            rayleigh_q_grid: Vec::new(),
+            rayleigh_cdf: Vec::new(),
+        };
+        t.rebuild_lut();
+        t
+    }
+
+    #[test]
+    fn interaction_branching_compton_kinematics_rayleigh_k_xray_and_pair_invariants() {
+        use simind_core::XoshiroRng;
+        let mut rng = TestRng::Xoshiro(XoshiroRng::from_seed_u64(1234));
+        let tbl = make_physics_test_table();
+
+        assert_eq!(kn_inv_4pi_lut().len(), 6048);
+        assert_eq!(kn_inv_cdf_lut().len(), (KN_CDF_NE + 1) * KN_CDF_ROW_STRIDE);
+
+        // sample_interaction: zero total -> Photoelectric; non-zero -> all 4 interaction types
+        assert_eq!(
+            sample_interaction(CrossSectionSample::new(0.0, 0.0, 0.0, 0.0), &mut rng),
+            InteractionKind::Photoelectric
+        );
+        let cs = CrossSectionSample::new(0.25, 0.25, 0.25, 0.25);
+        let mut counts = [0usize; 4];
+        for _ in 0..2000 {
+            match sample_interaction(cs, &mut rng) {
+                InteractionKind::Photoelectric => counts[0] += 1,
+                InteractionKind::Compton => counts[1] += 1,
+                InteractionKind::Rayleigh => counts[2] += 1,
+                InteractionKind::PairProduction => counts[3] += 1,
+            }
+        }
+        assert!(counts.into_iter().all(|c| c > 400));
+
+        // Compton kinematics invariant E' == E / (1 + alpha*(1 - cos_t)) across LUT (15, 140, 800 keV)
+        // AND Kahn fallback (> 3200 keV, including forward small-angle S(x,Z)/Z branch)
+        let cdf_lut = kn_inv_cdf_lut();
+        for &e_in in &[15.0_f64, 140.0, 800.0, 3500.0] {
+            let alpha = e_in / ELECTRON_REST_MASS_KEV;
+            let n_iter = if e_in > 3200.0 { 12_000 } else { 400 };
+            for _ in 0..n_iter {
+                let (c1, e1) = compton_scatter(e_in, &tbl, &mut rng);
+                let exp1 = e_in / (1.0 + alpha * (1.0 - c1));
+                assert!((-1.0..=1.0).contains(&c1) && (e1 - exp1).abs() / e_in < 1e-6);
+
+                let (c2, e2, cp, sp) = compton_scatter_trig(e_in, &tbl, &mut rng);
+                let exp2 = e_in / (1.0 + alpha * (1.0 - c2));
+                assert!((e2 - exp2).abs() / e_in < 1e-6 && (cp * cp + sp * sp - 1.0).abs() < 1e-4);
+
+                let (c3, e3, cpf, spf) =
+                    compton_scatter_trig_f32(e_in as f32, &tbl, cdf_lut, &mut rng);
+                let exp3 = (e_in as f32) / (1.0 + (alpha as f32) * (1.0 - c3));
+                assert!((e3 - exp3).abs() / (e_in as f32) < 2e-5 && (cpf * cpf + spf * spf - 1.0).abs() < 1e-4);
+            }
+        }
+        // Explicitly exercise Kahn small-angle S(x,Z)/Z check via scripted near-forward r2
+        let mut kahn_small = TestRng::Scripted {
+            vals: &[0.01, 1.0e-6, 0.0, 0.99, 0.01, 1.0e-6, 0.0, 0.0],
+            idx: 0,
+        };
+        let (ck, ek) = compton_scatter(3500.0, &tbl, &mut kahn_small);
+        assert!(ck > 0.999 && ek <= 3500.0);
+
+        // Rayleigh scatter: high energy (q_max >= q_last), mid energy, tiny energy (q_max < q_grid[0] = 0.01),
+        // edge CDF endpoints (0.0 and 1.0), 128-try cap, and fallback without rayleigh_cdf
+        for &e_ray in &[0.5_f64, 30.0, 200.0] {
+            for _ in 0..100 {
+                let cr = rayleigh_scatter(e_ray, &tbl, &mut rng);
+                assert!((-1.0..=1.0).contains(&cr));
+            }
+        }
+        let mut edge_rng = TestRng::Scripted { vals: &[0.0, 0.1, 1.0, 0.1], idx: 0 };
+        assert!((-1.0..=1.0).contains(&rayleigh_scatter(100.0, &tbl, &mut edge_rng)));
+        assert!((-1.0..=1.0).contains(&rayleigh_scatter(100.0, &tbl, &mut edge_rng)));
+
+        // Force 128-iteration Thomson rejection cap by scripting u_cdf -> cos_t ~ 0 and u_acc = 0.99 > 0.5
+        let mut reject_rng = TestRng::Scripted { vals: &[0.5, 0.999], idx: 0 };
+        let mut flat_tbl = tbl.clone();
+        flat_tbl.rayleigh_q_grid = vec![0.0, 1.0];
+        flat_tbl.rayleigh_cdf = vec![0.0, 1.0];
+        let e_q1 = HC_KEV_ANGSTROM; // q_max == 1.0 => target=0.5 => q=0.5 => cos_t=0 => midpoint=0.5 < 0.999
+        assert_eq!(rayleigh_scatter(e_q1, &flat_tbl, &mut reject_rng), 1.0);
+
+        // Fallback when rayleigh_cdf is empty: normal acceptance AND zero-form-factor 10,000-try cap
+        let mut no_cdf_tbl = tbl.clone();
+        no_cdf_tbl.rayleigh_cdf.clear();
+        assert!((-1.0..=1.0).contains(&rayleigh_scatter(60.0, &no_cdf_tbl, &mut rng)));
+        no_cdf_tbl.form_factors = vec![0.0; 4];
+        let mut always_high = TestRng::Scripted { vals: &[0.5, 0.99], idx: 0 };
+        assert_eq!(rayleigh_scatter(60.0, &no_cdf_tbl, &mut always_high), 1.0);
+
+        // Forced Compton (f64 & f32) and Forced Rayleigh weights
+        let lut4pi = kn_inv_4pi_lut();
+        let (ef64, wf64) = forced_compton_weight(140.0, 1.0);
+        let (ef32, wf32) = forced_compton_weight_f32(140.0, 1.0, lut4pi);
+        assert!((ef64 - 140.0).abs() < 1e-12 && (f64::from(ef32) - 140.0).abs() < 1e-4);
+        assert!((wf64 - f64::from(wf32)).abs() < 1e-5 && wf64 > 1.0);
+        assert!((forced_rayleigh_weight(140.0, 1.0, &no_cdf_tbl)).abs() < 1e-12);
+        assert!((forced_rayleigh_weight(0.0, 1.0, &tbl) - 1.5).abs() < 1e-12);
+
+        // Single-element K-X-ray: below K-edge, Auger, K-alpha, K-beta, and xray_e >= E_photon guard
+        assert_eq!(sample_k_xray(20.0, &tbl, &mut rng), None);
+        let mut saw_none = false;
+        let mut saw_ka = false;
+        let mut saw_kb = false;
+        for _ in 0..400 {
+            if let Some(e) = sample_k_xray(140.0, &tbl, &mut rng) {
+                if (e - 28.0).abs() < 1e-9 {
+                    saw_ka = true;
+                } else {
+                    assert!((e - 32.0).abs() < 1e-9);
+                    saw_kb = true;
+                }
+            } else {
+                saw_none = true;
+            }
+        }
+        assert!(saw_none && saw_ka && saw_kb);
+        let mut bad_kx = tbl.clone();
+        bad_kx.k_xray_energy_kev[0] = 200.0;
+        bad_kx.k_xray_energy_kev[1] = 200.0;
+        assert_eq!(sample_k_xray(140.0, &bad_kx, &mut TestRng::Scripted { vals: &[0.1], idx: 0 }), None);
+
+        // Multi-element K-X-ray: below all K-edges, intermediate energy (element 0 above 60 keV skipped, element 1 active),
+        // Auger, K-alpha, K-beta across elements, and xray_e >= E guard
+        let mut multi_tbl = tbl;
+        multi_tbl.fluorescence_yield = [0.7, 0.8, 0.0];
+        multi_tbl.k_binding_energy_kev = [88.0, 33.2, 0.0];
+        assert_eq!(sample_k_xray(10.0, &multi_tbl, &mut rng), None);
+        assert!(sample_k_xray(90.0, &multi_tbl, &mut TestRng::Scripted { vals: &[0.99, 0.1, 0.1], idx: 0 }).is_some());
+        assert!(sample_k_xray(60.0, &multi_tbl, &mut TestRng::Scripted { vals: &[0.5, 0.1, 0.1], idx: 0 }).is_none());
+        let mut m_none = false;
+        let mut m_e0_ka = false;
+        let mut m_e1_kb = false;
+        for _ in 0..800 {
+            match sample_k_xray(140.0, &multi_tbl, &mut rng) {
+                None => m_none = true,
+                Some(e) if (e - 28.0).abs() < 1e-9 => m_e0_ka = true,
+                Some(e) if (e - 85.0).abs() < 1e-9 => m_e1_kb = true,
+                Some(e) => assert!(e < 140.0 && e > 0.0),
+            }
+        }
+        assert!(m_none && m_e0_ka && m_e1_kb);
+        multi_tbl.k_xray_energy_kev = [500.0; 6];
+        assert_eq!(
+            sample_k_xray(140.0, &multi_tbl, &mut TestRng::Scripted { vals: &[0.1, 0.1, 0.1], idx: 0 }),
+            None
+        );
+
+        // Pair production energy conservation & unit annihilation direction
+        let (dep, dir) = pair_production_photon(1522.0, &mut rng);
+        assert!((dep - (1522.0 - 2.0 * ELECTRON_REST_MASS_KEV)).abs() < 1e-9);
+        assert!((dir.length() - 1.0).abs() < 1e-6);
+        assert_eq!(pair_production_photon(500.0, &mut rng).0, 0.0);
     }
 }

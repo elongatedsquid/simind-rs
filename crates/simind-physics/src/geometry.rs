@@ -255,4 +255,102 @@ mod tests {
         assert!((d1.length() - 1.0).abs() < 1e-12);
         assert!((d0.dot(d1) - cos_t).abs() < 1e-12);
     }
+
+    #[test]
+    fn isotropic_cone_polar_rotation_and_surface_intersection_invariants() {
+        use simind_core::XoshiroRng;
+        let mut rng = XoshiroRng::from_seed_u64(2025);
+
+        // Isotropic f64 & f32 preserve unit norm and zero mean
+        let mut mean64 = DVec3::ZERO;
+        let mut mean32 = Vec3::ZERO;
+        for _ in 0..2000 {
+            let d = sample_isotropic(&mut rng);
+            let df = sample_isotropic_f32(&mut rng);
+            assert!((d.length() - 1.0).abs() < 1e-4);
+            assert!((df.length() - 1.0).abs() < 1e-4);
+            mean64 += d;
+            mean32 += df;
+        }
+        assert!((mean64 / 2000.0).length() < 0.06);
+        assert!((mean32 / 2000.0).length() < 0.06);
+
+        // Cone importance-sampling invariant: E[weight] == 0.5 * (1 - cos(theta_max)) for both modes
+        // and both small (<= 0.25 rad) and wide (> 0.25 rad) acceptance cones
+        for theta_max in [0.12_f64, 0.80] {
+            let exact_omega_frac = 0.5 * (1.0 - theta_max.cos());
+            for linear in [true, false] {
+                let mut w_sum = 0.0;
+                for _ in 0..8000 {
+                    let (dir, w) = sample_cone_direction(&mut rng, theta_max, linear);
+                    assert!((dir.length() - 1.0).abs() < 1e-4);
+                    assert!(dir.z >= theta_max.cos() - 1e-6);
+                    w_sum += w;
+                }
+                let mean_w = w_sum / 8000.0;
+                assert!((mean_w - exact_omega_frac).abs() < 0.005);
+            }
+        }
+
+        // Polar singularity rotations (+Z, -Z) and oblique rotations in f64 & f32
+        for (d64, d32) in [
+            (DVec3::Z, Vec3::Z),
+            (DVec3::NEG_Z, Vec3::NEG_Z),
+            (DVec3::new(0.6, 0.8, 0.0), Vec3::new(0.6, 0.8, 0.0)),
+        ] {
+            let r64 = rotate_direction_trig(d64, 0.5, 0.6, 0.8);
+            let r32 = rotate_direction_trig_f32(d32, 0.5, 0.6, 0.8);
+            assert!((r64.length() - 1.0).abs() < 1e-12);
+            assert!((r64.dot(d64) - 0.5).abs() < 1e-12);
+            assert!((r32.length() - 1.0).abs() < 1e-5);
+            assert!((r32.dot(d32) - 0.5).abs() < 1e-5);
+        }
+
+        // Zero-direction ray safety (a <= 0 or non-finite t -> 0.0)
+        let h = DVec3::new(4.0, 5.0, 6.0);
+        assert_eq!(path_to_ellipsoid(DVec3::ZERO, DVec3::ZERO, h), 0.0);
+        assert_eq!(path_to_box(DVec3::ZERO, DVec3::ZERO, h), 0.0);
+        assert_eq!(path_to_horiz_cylinder(DVec3::ZERO, DVec3::ZERO, h), 0.0);
+        assert_eq!(path_to_horiz_cylinder_f32(Vec3::ZERO, Vec3::ZERO, 4.0, 0.2, 1.0 / 6.0), 0.0);
+
+        // Exact boundary-hit invariant for ellipsoid, box, horizontal cylinder (f64 & f32, +X/-X caps), and vertical cylinder
+        for dir in [
+            DVec3::X,
+            DVec3::NEG_X,
+            DVec3::Y,
+            DVec3::NEG_Y,
+            DVec3::new(0.5, -0.4, 0.768_114_57).normalize(),
+            DVec3::new(-0.98, 0.1, 0.170_293_86).normalize(),
+        ] {
+            let p0 = DVec3::new(0.5, -0.5, 0.5);
+            let te = path_to_ellipsoid(p0, dir, h);
+            let pe = (p0 + dir * te) / h;
+            assert!((pe.length() - 1.0).abs() < 1e-11);
+
+            let tb = path_to_box(p0, dir, h);
+            let pb = ((p0 + dir * tb) / h).abs();
+            assert!((pb.max_element() - 1.0).abs() < 1e-11);
+
+            let th = path_to_horiz_cylinder(p0, dir, h);
+            let ph = p0 + dir * th;
+            let on_cap = (ph.x.abs() - h.x).abs() < 1e-11;
+            let on_wall = ((ph.y / h.y).powi(2) + (ph.z / h.z).powi(2) - 1.0).abs() < 1e-11;
+            assert!(on_cap || on_wall);
+
+            let tf = path_to_horiz_cylinder_f32(
+                p0.as_vec3(),
+                dir.as_vec3(),
+                h.x as f32,
+                (1.0 / h.y) as f32,
+                (1.0 / h.z) as f32,
+            );
+            assert!((f64::from(tf) - th).abs() < 1e-4);
+
+            let tv = path_to_vert_cylinder(p0, dir, h);
+            let pv = p0 + dir * tv;
+            let v_cap = (pv.y.abs() - h.y).abs() < 1e-11;
+            let v_wall = ((pv.x / h.x).powi(2) + (pv.z / h.z).powi(2) - 1.0).abs() < 1e-11;
+            assert!(v_cap || v_wall);
+        }
+    }
 }

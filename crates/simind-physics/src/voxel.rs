@@ -655,11 +655,219 @@ mod tests {
                 escaped += 1;
             }
         }
-        let got_p = (escaped as f64) / (n as f64);
+        let got_p = (escaped as f64) / f64::from(n);
         let exp_p = (-3.2_f64).exp();
         assert!(
             (got_p - exp_p).abs() < 0.005,
             "woodcock escape prob got={got_p:.4}, expected={exp_p:.4}"
         );
+    }
+
+    enum VoxelTestRng {
+        Xoshiro(XoshiroRng),
+        ConstHigh,
+    }
+    impl SimRng for VoxelTestRng {
+        fn uniform(&mut self) -> f64 {
+            match self {
+                Self::Xoshiro(r) => r.uniform(),
+                Self::ConstHigh => 0.999_999,
+            }
+        }
+    }
+
+    #[test]
+    fn voxel_dda_step_inverse_bone_woodcock_source_and_hu_invariants() {
+        let mut rng = VoxelTestRng::Xoshiro(XoshiroRng::from_seed_u64(54321));
+
+        // Empty 0x0x0 volume & zero-cross-section guards
+        let empty_vp = VoxelPhantom::new(Array3::<f32>::zeros((0, 0, 0)), DVec3::ONE, 1.17, 0.2);
+        let zero_tbl = make_unit_table(0.0);
+        let mut zero_rho_tbl = make_unit_table(0.2);
+        zero_rho_tbl.density_g_cm3 = 0.0;
+        assert_eq!(empty_vp.optical_depth_to_exit(DVec3::ZERO, DVec3::Z, 140.0, &zero_rho_tbl, None, 0, 0), 0.0);
+        assert_eq!(empty_vp.step_by_optical_depth(DVec3::ZERO, DVec3::Z, 1.0, 140.0, &zero_rho_tbl, None, 0, 0), None);
+        assert_eq!(
+            empty_vp.sample_interaction_woodcock(DVec3::ZERO, DVec3::Z, 140.0, &zero_rho_tbl, None, 0, 0, &mut rng),
+            None
+        );
+
+        // Heterogeneous 24x24x24 volume (3x3x3 macro-voxels):
+        // - outer 8-voxel macro shell is empty air (exercises 8x8x8 empty-macro-voxel skipping in all 6 directions!)
+        // - inner block has soft tissue (rho=1.0) and cortical bone (rho=1.8 > 1.17)
+        let mut dens = Array3::<f32>::zeros((24, 24, 24));
+        for k in 8..16 {
+            for j in 8..16 {
+                for i in 8..16 {
+                    dens[[k, j, i]] = if k >= 12 { 1.8 } else { 1.0 };
+                }
+            }
+        }
+        // Include an air pocket inside the active macro-voxel to exercise mixed zero/non-zero voxels
+        dens[[10, 12, 12]] = 0.0;
+        let vp = VoxelPhantom::new(dens, DVec3::splat(0.5), 1.17, 0.2);
+        assert_eq!(vp.dims(), [24, 24, 24]);
+        assert_eq!(vp.macro_dims(), [3, 3, 3]);
+        assert_eq!(vp.density_flat().len(), 24 * 24 * 24);
+        assert_eq!(vp.macro_max_density().len(), 27);
+        assert_eq!(vp.density_at(DVec3::new(-100.0, 0.0, 0.0)), 0.0);
+        assert_eq!(vp.density_at(DVec3::new(100.0, 0.0, 0.0)), 0.0);
+        assert!((vp.density_at(DVec3::new(1.0, 0.0, 0.0)) - 1.8).abs() < 1e-6);
+
+        let h2o_tbl = make_unit_table(0.15);
+        let mut bone_tbl = make_unit_table(0.30);
+        bone_tbl.density_g_cm3 = 0.0; // exercises zero-density mass-atten branch directly
+        assert_eq!(
+            vp.sample_interaction_woodcock(DVec3::ZERO, DVec3::Z, 140.0, &zero_tbl, None, 0, 0, &mut rng),
+            None
+        );
+
+        // Fundamental inverse invariant across all 6 axis directions AND oblique rays:
+        // optical_depth_to_exit(p0, dir) - optical_depth_to_exit(step(p0, dir, tau), dir) == tau!
+        for (p0, dir) in [
+            (DVec3::new(-5.5, 0.2, 0.2), DVec3::X),
+            (DVec3::new(5.5, 0.2, 0.2), DVec3::NEG_X),
+            (DVec3::new(0.2, -5.5, 0.2), DVec3::Y),
+            (DVec3::new(0.2, 5.5, 0.2), DVec3::NEG_Y),
+            (DVec3::new(0.2, 0.2, -5.5), DVec3::Z),
+            (DVec3::new(0.2, 0.2, 5.5), DVec3::NEG_Z),
+            (DVec3::new(-5.0, -5.0, -5.0), DVec3::new(1.0, 1.0, 1.0).normalize()),
+            (DVec3::new(5.0, 5.0, 5.0), DVec3::new(-1.0, -1.0, -1.0).normalize()),
+        ] {
+            let total_tau =
+                vp.optical_depth_to_exit(p0, dir, 140.0, &zero_rho_tbl, Some(&bone_tbl), 0, 0);
+            assert!(total_tau > 0.2);
+
+            for frac in [0.25, 0.75] {
+                let target_tau = total_tau * frac;
+                let hit = vp.step_by_optical_depth(
+                    p0,
+                    dir,
+                    target_tau,
+                    140.0,
+                    &zero_rho_tbl,
+                    Some(&bone_tbl),
+                    0,
+                    0,
+                );
+                assert!(hit.is_some());
+                let (p_hit, _is_bone) = hit.unwrap_or((DVec3::ZERO, false));
+                let rem_tau = vp.optical_depth_to_exit(
+                    p_hit,
+                    dir,
+                    140.0,
+                    &zero_rho_tbl,
+                    Some(&bone_tbl),
+                    0,
+                    0,
+                );
+                assert!(
+                    ((total_tau - rem_tau) - target_tau).abs() < 1e-6,
+                    "inverse DDA violation: total={total_tau}, rem={rem_tau}, target={target_tau}"
+                );
+            }
+            // Target exceeding total optical depth must escape (return None)
+            assert_eq!(
+                vp.step_by_optical_depth(p0, dir, total_tau + 5.0, 140.0, &h2o_tbl, Some(&bone_tbl), 0, 0),
+                None
+            );
+        }
+
+        // Ray passing solely through outer empty macro-voxels escapes with 0 tau and None step
+        let air_pos = DVec3::new(-5.0, -5.0, 0.0);
+        assert_eq!(vp.optical_depth_to_exit(air_pos, DVec3::Z, 140.0, &h2o_tbl, None, 0, 0), 0.0);
+        assert_eq!(vp.step_by_optical_depth(air_pos, DVec3::Z, 0.1, 140.0, &h2o_tbl, None, 0, 0), None);
+        assert_eq!(vp.step_by_optical_depth(DVec3::new(99.0, 0.0, 0.0), DVec3::Z, 0.1, 140.0, &h2o_tbl, None, 0, 0), None);
+
+        // Woodcock tracking through empty macro-voxels + bone/tissue + 4096-step fictitious collision guard
+        let mut saw_bone = false;
+        let mut saw_tissue = false;
+        for _ in 0..400 {
+            if let Some((_, is_b)) = vp.sample_interaction_woodcock(
+                DVec3::new(-5.5, 0.1, 0.1),
+                DVec3::X,
+                140.0,
+                &h2o_tbl,
+                Some(&bone_tbl),
+                0,
+                0,
+                &mut rng,
+            ) {
+                if is_b {
+                    saw_bone = true;
+                } else {
+                    saw_tissue = true;
+                }
+            }
+        }
+        assert!(saw_bone && saw_tissue);
+
+        // High-contrast macro-voxel with tiny step and rejected fictitious collisions hits 4096 cap cleanly,
+        // and boundary-flush volume exercises active-voxel boundary exit + positive-density secondary table
+        let mut contrast = Array3::<f32>::from_elem((4, 4, 4), 1.0e-4);
+        contrast[[2, 2, 2]] = 0.0;
+        contrast[[3, 3, 3]] = 1.0e5;
+        let vp_c = VoxelPhantom::new(contrast, DVec3::splat(1.0), 2.0, 0.2);
+        assert!(vp_c.optical_depth_to_exit(DVec3::ZERO, DVec3::Z, 140.0, &h2o_tbl, Some(&h2o_tbl), 0, 0) > 0.0);
+        assert_eq!(vp_c.step_by_optical_depth(DVec3::ZERO, DVec3::Z, 1.0e9, 140.0, &h2o_tbl, Some(&h2o_tbl), 0, 0), None);
+        // Exterior missing ray pointing away in +Y and forward in +Z exercises out-of-grid index termination guard
+        let ext_pos = DVec3::new(0.0, 5.0, 0.0);
+        let ext_dir = DVec3::new(0.0, 0.5, 0.866_025_4).normalize();
+        assert_eq!(vp_c.optical_depth_to_exit(ext_pos, ext_dir, 140.0, &h2o_tbl, None, 0, 0), 0.0);
+        assert_eq!(vp_c.step_by_optical_depth(ext_pos, ext_dir, 1.0, 140.0, &h2o_tbl, None, 0, 0), None);
+        let _ = vp_c.sample_interaction_woodcock(
+            DVec3::new(0.5, 0.5, -1.9),
+            DVec3::Z,
+            140.0,
+            &h2o_tbl,
+            None,
+            0,
+            0,
+            &mut rng,
+        );
+        assert_eq!(
+            vp_c.sample_interaction_woodcock(
+                DVec3::new(-1.5, -1.5, -1.5),
+                DVec3::X,
+                140.0,
+                &h2o_tbl,
+                None,
+                0,
+                0,
+                &mut VoxelTestRng::ConstHigh,
+            ),
+            None
+        );
+
+        // VoxelSource: empty volume fallback + weighted CDF sampling invariant
+        let shift = DVec3::new(1.0, 2.0, 3.0);
+        let empty_vs = VoxelSource::from_volume(&Array3::<f32>::zeros((2, 2, 2)), DVec3::ONE, shift);
+        assert_eq!(empty_vs.cdf().len(), 0);
+        assert_eq!(empty_vs.coords().len(), 0);
+        assert_eq!(empty_vs.sample_position(&mut rng), shift);
+
+        let mut act = Array3::<f32>::zeros((2, 2, 2));
+        act[[0, 0, 0]] = 1.0;
+        act[[1, 1, 1]] = 3.0;
+        let vs = VoxelSource::from_volume(&act, DVec3::ONE, DVec3::ZERO);
+        assert_eq!(vs.cdf().len(), 2);
+        assert_eq!(vs.coords().len(), 2);
+        let mut pos_octant = 0usize;
+        for _ in 0..2000 {
+            let p = vs.sample_position(&mut rng);
+            if p.x > 0.0 && p.y > 0.0 && p.z > 0.0 {
+                pos_octant += 1;
+            }
+        }
+        assert!(((pos_octant as f64) / 2000.0 - 0.75).abs() < 0.03);
+
+        // HU -> mass density monotonicity and calibration landmarks (-1000 air, 0 water, +1000 bone)
+        assert_eq!(hu_to_density_g_cm3(-1200.0), 0.0);
+        assert_eq!(hu_to_density_g_cm3(-1000.0), 0.0);
+        assert!((hu_to_density_g_cm3(-500.0) - 0.5006).abs() < 1e-4);
+        assert!((hu_to_density_g_cm3(0.0) - 1.0).abs() < 1e-12);
+        assert!((hu_to_density_g_cm3(1000.0) - 1.565).abs() < 1e-6);
+        assert!(hu_to_density_g_cm3(-900.0) < hu_to_density_g_cm3(-100.0));
+        assert!(hu_to_density_g_cm3(-100.0) < hu_to_density_g_cm3(200.0));
     }
 }

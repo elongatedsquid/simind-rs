@@ -203,4 +203,87 @@ mod tests {
         assert!((tac.value_at(5.0) - 50.0).abs() < 1e-12);
         assert!((tac.value_at(20.0) - 75.0).abs() < 1e-12);
     }
+
+    #[test]
+    fn jaszczak_myocard_defect_transmission_and_tac_boundary_invariants() {
+        let mut rng = XoshiroRng::from_seed_u64(314);
+        let shift = DVec3::new(1.0, -2.0, 3.0);
+
+        // Empty and zero-activity Jaszczak handling + volume-weighted sampling invariant
+        let empty_j = JaszczakSource::new(Vec::new(), shift);
+        assert_eq!(empty_j.sample_position(&mut rng), shift);
+
+        let zero_j = JaszczakSource::new(
+            vec![JaszczakSphere {
+                radii_cm: [1.0, 1.0, 1.0],
+                center_cm: [0.0, 0.0, 0.0],
+                wall_or_param: 0.0,
+                activity_rel: 0.0,
+            }],
+            DVec3::ZERO,
+        );
+        assert!(zero_j.sample_position(&mut rng).length() <= 1.0 + 1e-9);
+
+        // Sphere B has 2x radius of Sphere A (8x volume) => ~8/9 of samples land in Sphere B
+        let two_j = JaszczakSource::new(
+            vec![
+                JaszczakSphere {
+                    radii_cm: [0.5, 0.5, 0.5],
+                    center_cm: [-10.0, 0.0, 0.0],
+                    wall_or_param: 0.0,
+                    activity_rel: 1.0,
+                },
+                JaszczakSphere {
+                    radii_cm: [1.0, 1.0, 1.0],
+                    center_cm: [10.0, 0.0, 0.0],
+                    wall_or_param: 0.0,
+                    activity_rel: 1.0,
+                },
+            ],
+            DVec3::ZERO,
+        );
+        let mut in_b = 0usize;
+        for _ in 0..3600 {
+            let p = two_j.sample_position(&mut rng);
+            if p.x > 0.0 {
+                in_b += 1;
+                assert!((p - DVec3::new(10.0, 0.0, 0.0)).length() <= 1.0 + 1e-9);
+            } else {
+                assert!((p - DVec3::new(-10.0, 0.0, 0.0)).length() <= 0.5 + 1e-9);
+            }
+        }
+        assert!(((in_b as f64) / 3600.0 - (8.0 / 9.0)).abs() < 0.025);
+
+        // Myocardium with solid wall (inn == 0), perfusion defect exclusion invariant, and full-defect fallback
+        let mut solid_m = MyocardSource::new(DVec3::new(3.0, 3.0, 3.0), 4.0, shift);
+        solid_m.defect_phi_range = Some((0.5, 2.0));
+        for _ in 0..300 {
+            let p = solid_m.sample_position(&mut rng) - shift;
+            let phi = p.z.atan2(p.y).rem_euclid(TAU);
+            assert!(!(0.5..=2.0).contains(&phi), "sampled inside perfusion defect: phi={phi}");
+        }
+        solid_m.defect_phi_range = Some((0.0, TAU + 1.0));
+        assert_eq!(solid_m.sample_position(&mut rng), shift);
+
+        // TransmissionSource planar bounds invariant
+        let tr = TransmissionSource {
+            energy_kev: 122.0,
+            half_length_x_cm: 12.0,
+            half_width_y_cm: 0.5,
+            shift_cm: shift,
+            polar_angle_rad: 0.0,
+            azimuth_angle_rad: 0.0,
+        };
+        for _ in 0..200 {
+            let p = tr.sample_position(&mut rng) - shift;
+            assert!(p.x.abs() <= 12.0 && p.y.abs() <= 0.5 && p.z == 0.0);
+        }
+
+        // DynamicTac clamping & NaN safety invariants
+        assert_eq!(DynamicTac::new(Vec::new(), Vec::new()).value_at(5.0), 1.0);
+        let tac = DynamicTac::new(vec![2.0, 10.0], vec![20.0, 100.0]);
+        assert_eq!(tac.value_at(0.0), 20.0);
+        assert_eq!(tac.value_at(50.0), 100.0);
+        assert_eq!(tac.value_at(f64::NAN), 20.0);
+    }
 }
