@@ -89,12 +89,17 @@ impl MonteCarloCollimator {
         }
     }
 
-    /// Return `true` if `(x, y)` lies inside the solid collimator septa (`outside_hole_`).
+    /// Return `Some((hx, hy))` uniquely identifying the open collimator hole containing `(x, y)`,
+    /// or `None` if `(x, y)` lies inside the solid collimator septa (`outside_hole_`).
     #[inline(always)]
-    pub fn in_septa(&self, x: f64, y: f64) -> bool {
+    pub fn hole_id(&self, x: f64, y: f64) -> Option<(i64, i64)> {
+        let fx = (x * self.inv_pitch_x).floor();
+        let fy = (y * self.inv_pitch_y).floor();
+        let ix = fx as i64;
+        let iy = fy as i64;
         // Division-free periodic cell wrap into [-pitch/2, +pitch/2)
-        let lx = (x - (x * self.inv_pitch_x).floor() * self.pitch_x_cm) - 0.5 * self.pitch_x_cm;
-        let ly = (y - (y * self.inv_pitch_y).floor() * self.pitch_y_cm) - 0.5 * self.pitch_y_cm;
+        let lx = (x - fx * self.pitch_x_cm) - 0.5 * self.pitch_x_cm;
+        let ly = (y - fy * self.pitch_y_cm) - 0.5 * self.pitch_y_cm;
 
         match self.hole_shape {
             HoleShape::Hexagonal | HoleShape::HexagonalRotated => {
@@ -104,23 +109,46 @@ impl MonteCarloCollimator {
                     let ay = dy.abs();
                     ax <= r_in && (0.5 * ax + HALF_SQRT3 * ay) <= r_in
                 };
-                let c2x = if lx >= 0.0 {
-                    lx - 0.5 * self.pitch_x_cm
+                if inside_hex(lx, ly) {
+                    return Some((2 * ix + 1, 2 * iy + 1));
+                }
+                let (c2x, hx) = if lx >= 0.0 {
+                    (lx - 0.5 * self.pitch_x_cm, 2 * (ix + 1))
                 } else {
-                    lx + 0.5 * self.pitch_x_cm
+                    (lx + 0.5 * self.pitch_x_cm, 2 * ix)
                 };
-                let c2y = if ly >= 0.0 {
-                    ly - 0.5 * self.pitch_y_cm
+                let (c2y, hy) = if ly >= 0.0 {
+                    (ly - 0.5 * self.pitch_y_cm, 2 * (iy + 1))
                 } else {
-                    ly + 0.5 * self.pitch_y_cm
+                    (ly + 0.5 * self.pitch_y_cm, 2 * iy)
                 };
-                !(inside_hex(lx, ly) || inside_hex(c2x, c2y))
+                if inside_hex(c2x, c2y) {
+                    Some((hx, hy))
+                } else {
+                    None
+                }
             }
-            HoleShape::Square => !(lx.abs() <= self.half_hole_x && ly.abs() <= self.half_hole_y),
+            HoleShape::Square => {
+                if lx.abs() <= self.half_hole_x && ly.abs() <= self.half_hole_y {
+                    Some((ix, iy))
+                } else {
+                    None
+                }
+            }
             HoleShape::Circular | HoleShape::Other(_) => {
-                lx * lx + ly * ly > self.half_hole_x * self.half_hole_x
+                if lx * lx + ly * ly <= self.half_hole_x * self.half_hole_x {
+                    Some((ix, iy))
+                } else {
+                    None
+                }
             }
         }
+    }
+
+    /// Return `true` if `(x, y)` lies inside the solid collimator septa (`outside_hole_`).
+    #[inline(always)]
+    pub fn in_septa(&self, x: f64, y: f64) -> bool {
+        self.hole_id(x, y).is_none()
     }
 
     /// Track `photon` through the collimator via Woodcock delta-tracking (`collim_1_`).
@@ -144,7 +172,7 @@ impl MonteCarloCollimator {
             photon.advance(dz_in / photon.dir.z);
         }
 
-        let mut penetrated = false;
+        let entry_hole = self.hole_id(photon.pos.x, photon.pos.y);
         let mut scattered = false;
         let kn_cdf = kn_inv_cdf_lut();
 
@@ -161,9 +189,19 @@ impl MonteCarloCollimator {
 
             // Exited back of collimator toward detector
             if next_z >= self.z_back_cm && photon.dir.z > 0.0 {
+                let t_back = (self.z_back_cm - photon.pos.z) / photon.dir.z;
+                let x_back = photon.pos.x + photon.dir.x * t_back;
+                let y_back = photon.pos.y + photon.dir.y * t_back;
+                let exit_hole = self.hole_id(x_back, y_back);
                 let dz_out = self.z_detector_cm - photon.pos.z;
                 photon.advance(dz_out / photon.dir.z);
-                photon.collimator_flag = if scattered { 2 } else { i32::from(penetrated) };
+                // By hole convexity, an uncollided straight ray stayed purely geometric iff
+                // both entrance and exit lie in the same open hole; otherwise it penetrated septa.
+                photon.collimator_flag = if scattered {
+                    2
+                } else {
+                    i32::from(entry_hole.is_none() || entry_hole != exit_hole)
+                };
                 return true;
             }
             // Backscattered out front of collimator
@@ -177,7 +215,6 @@ impl MonteCarloCollimator {
                 continue;
             }
 
-            penetrated = true;
             match sample_interaction(cs, rng) {
                 InteractionKind::Photoelectric => {
                     if self.simulate_xrays
@@ -328,5 +365,178 @@ impl Collimator {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DVec3;
+    use simind_core::{CrossSectionSample, XoshiroRng};
+
+    fn make_pb_table(photo: f64, compton: f64, coherent: f64, pair: f64) -> CrossSectionTable {
+        let mut t = CrossSectionTable {
+            material: "pb".to_owned(),
+            density_g_cm3: 1.0,
+            effective_z: 82.0,
+            fluorescence_yield: [0.95, 0.0, 0.0],
+            k_xray_energy_kev: [74.0, 85.0, 0.0, 0.0, 0.0, 0.0],
+            k_xray_rel_prob: [0.8, 0.0, 0.0],
+            max_energy_kev: 2000.0,
+            is_solid_state: false,
+            rel_mass: [1.0, 0.0, 0.0],
+            k_binding_energy_kev: [88.0, 0.0, 0.0],
+            x_momentum: vec![0.0, 2.0],
+            scatter_functions: vec![0.0, 82.0],
+            form_factors: vec![82.0, 1.0],
+            photo: vec![photo; 4000],
+            compton: vec![compton; 4000],
+            coherent: vec![coherent; 4000],
+            pair: vec![pair; 4000],
+            linear_lut: vec![CrossSectionSample::new(photo, compton, coherent, pair); 4000],
+            linear_lut_f32: Vec::new(),
+            scatter_ratio_fast: Vec::new(),
+            rayleigh_q_grid: Vec::new(),
+            rayleigh_cdf: Vec::new(),
+        };
+        t.rebuild_lut();
+        t
+    }
+
+    #[test]
+    fn mc_collimator_lattice_periodicity_flags_and_unified_dispatcher_invariants() {
+        let mut rng = XoshiroRng::from_seed_u64(364);
+        let ini = IniConfig::default();
+
+        // Lattice periodicity invariant in_septa(x + k*px, y + m*py) == in_septa(x, y) for Hex, Square, Circular
+        for (shape_code, dy, shx, shy) in [
+            (3.0, 0.0, 0.0, 0.0),
+            (3.0, 0.28, 0.14, 0.24),
+            (2.0, 0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+        ] {
+            let mut cfg = SimConfig::default();
+            let _ = cfg.params.set(12, 20.0);
+            let _ = cfg.params.set(46, 0.24);
+            let _ = cfg.params.set(47, dy);
+            let _ = cfg.params.set(48, 0.06);
+            let _ = cfg.params.set(49, 0.06);
+            let _ = cfg.params.set(50, shx);
+            let _ = cfg.params.set(51, shy);
+            let _ = cfg.params.set(52, 4.0);
+            let _ = cfg.params.set(54, shape_code);
+            let _ = cfg.params.set(83, 10.0);
+            let _ = cfg.flags.set(6, true);
+            let mc = MonteCarloCollimator::from_config(&cfg, &ini);
+
+            // Center of primary cell (0.5*px, 0.5*py) is open hole; test all 4 quadrants + septum walls
+            assert!(!mc.in_septa(0.5 * mc.pitch_x_cm, 0.5 * mc.pitch_y_cm));
+            for &(fx, fy) in &[
+                (0.0, 0.0),
+                (0.5, 0.02),
+                (0.75, 0.75),
+                (0.95, 0.95),
+                (0.25, 0.80),
+                (0.80, 0.25),
+            ] {
+                let tx = fx * mc.pitch_x_cm;
+                let ty = fy * mc.pitch_y_cm;
+                let base = mc.in_septa(tx, ty);
+                assert_eq!(mc.in_septa(tx + 3.0 * mc.pitch_x_cm, ty - 2.0 * mc.pitch_y_cm), base);
+            }
+        }
+
+        // MonteCarloCollimator::transmit guards, geometric/penetration/scatter flags, K-X-rays, and 256-step cap
+        let mut cfg = SimConfig::default();
+        let _ = cfg.params.set(12, 20.0);
+        let _ = cfg.params.set(46, 0.25);
+        let _ = cfg.params.set(48, 0.08);
+        let _ = cfg.params.set(52, 2.0);
+        let _ = cfg.params.set(54, 1.0);
+        let _ = cfg.params.set(83, 10.0);
+        let _ = cfg.flags.set(4, true);
+        let _ = cfg.flags.set(6, true);
+        let mc = MonteCarloCollimator::from_config(&cfg, &ini);
+        let zero_tbl = make_pb_table(0.0, 0.0, 0.0, 0.0);
+        let mix_tbl = make_pb_table(0.5, 0.8, 0.6, 0.2);
+
+        assert!(!mc.transmit(&mut Photon::new(DVec3::ZERO, DVec3::NEG_Z, 364.0, 1.0), &mix_tbl, &mut rng));
+        assert!(!mc.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 5.0, 1.0), &mix_tbl, &mut rng));
+        assert!(!mc.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 364.0, 1.0), &zero_tbl, &mut rng));
+
+        let mut saw_geom = false;
+        let mut saw_pen = false;
+        let mut saw_scat = false;
+        let mut saw_kx = false;
+        for i in 0..1500 {
+            let x0 = (f64::from(i) * 0.037) % mc.pitch_x_cm;
+            let dy_dir = if i % 5 == 2 { 0.0 } else { 0.03 };
+            let dir = DVec3::new(0.08 * (f64::from(i % 5) - 2.0), dy_dir, 1.0).normalize();
+            let z0 = if i == 0 { mc.z_front_cm } else { 0.0 };
+            let mut ph = Photon::new(DVec3::new(x0, 0.5 * mc.pitch_y_cm, z0), dir, 364.0, 1.0);
+            if mc.transmit(&mut ph, &mix_tbl, &mut rng) {
+                assert!((ph.pos.z - mc.z_detector_cm).abs() < 1e-10);
+                saw_geom |= ph.collimator_flag == 0;
+                saw_pen |= ph.collimator_flag == 1;
+                saw_scat |= ph.collimator_flag == 2;
+                saw_kx |= ph.collimator_xray_flag == 1;
+            }
+        }
+        assert!(
+            saw_geom && saw_pen && saw_scat && saw_kx,
+            "geom={saw_geom}, pen={saw_pen}, scat={saw_scat}, kx={saw_kx}"
+        );
+
+        // Unified Collimator enum dispatcher: None, Analytical, MonteCarlo, Dual (above/below cutoff),
+        // Pinhole, FanBeam, and SlitSlat
+        let _ = cfg.flags.set(4, false);
+        let c_none = Collimator::from_config(&cfg, &ini, 200.0);
+        assert_eq!(c_none.acceptance_angle_deg(), 90.0);
+        assert!((c_none.sampling_theta_rad() - 0.5 * PI).abs() < 1e-12);
+        let mut p_ok = Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0);
+        assert!(c_none.transmit(&mut p_ok, None, &mut rng) && (p_ok.pos.z - 20.0).abs() < 1e-12);
+        assert!(!c_none.transmit(&mut Photon::new(DVec3::ZERO, DVec3::NEG_Z, 140.0, 1.0), None, &mut rng));
+
+        let _ = cfg.flags.set(4, true);
+        for (routine_code, energy_hi, energy_lo) in [(0.0, 140.0, 140.0), (1.0, 364.0, 364.0), (2.0, 364.0, 140.0)] {
+            let _ = cfg.params.set(53, routine_code);
+            let c = Collimator::from_config(&cfg, &ini, 200.0);
+            assert!(c.acceptance_angle_deg() > 0.0 && c.sampling_theta_rad() > 0.0);
+            let mut p1 = Photon::new(DVec3::new(0.5 * mc.pitch_x_cm, 0.5 * mc.pitch_y_cm, 0.0), DVec3::Z, energy_hi, 1.0);
+            let _ = c.transmit(&mut p1, Some(&mix_tbl), &mut rng);
+            let mut p2 = Photon::new(DVec3::new(0.5 * mc.pitch_x_cm, 0.5 * mc.pitch_y_cm, 0.0), DVec3::Z, energy_lo, 1.0);
+            let _ = c.transmit(&mut p2, Some(&mix_tbl), &mut rng);
+        }
+
+        let c_ph = Collimator::Pinhole(PinholeCollimator {
+            z_aperture_cm: 10.0,
+            z_detector_cm: 25.0,
+            aperture_radius_cm: 0.5,
+            half_cone_rad: 0.5,
+            offset_xy_cm: [0.0, 0.0],
+        });
+        assert!(c_ph.acceptance_angle_deg() > 20.0 && c_ph.sampling_theta_rad() <= 0.5);
+        assert!(c_ph.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0), None, &mut rng));
+
+        let c_fb = Collimator::FanBeam(FanBeamCollimator {
+            z_detector_cm: 25.0,
+            length_cm: 4.0,
+            focal_length_cm: 40.0,
+            equiv_hole_radius_cm: 0.15,
+            unit_cell_area_cm2: 0.1,
+        });
+        assert!(c_fb.acceptance_angle_deg() > 0.0 && (c_fb.sampling_theta_rad() - 0.45 * PI).abs() < 1e-12);
+        assert!(c_fb.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0), None, &mut rng));
+
+        let c_ss = Collimator::SlitSlat(SlitSlatCollimator {
+            z_slit_cm: 10.0,
+            z_detector_cm: 25.0,
+            slit_half_width_y_cm: 0.5,
+            slat_length_cm: 4.0,
+            slat_gap_x_cm: 0.2,
+            slat_pitch_x_cm: 0.25,
+        });
+        assert!(c_ss.acceptance_angle_deg() > 0.0 && (c_ss.sampling_theta_rad() - 0.45 * PI).abs() < 1e-12);
+        assert!(c_ss.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0), None, &mut rng));
     }
 }

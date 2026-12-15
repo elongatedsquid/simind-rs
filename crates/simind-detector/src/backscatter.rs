@@ -71,3 +71,71 @@ pub fn transport_backscatter<R: SimRng>(
 
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DVec3;
+    use simind_core::{CrossSectionSample, XoshiroRng};
+
+    fn make_bs_table(photo: f64, compton: f64, coherent: f64, pair: f64) -> CrossSectionTable {
+        let mut t = CrossSectionTable {
+            material: "pmt".to_owned(),
+            density_g_cm3: 1.0,
+            effective_z: 10.0,
+            fluorescence_yield: [0.0; 3],
+            k_xray_energy_kev: [0.0; 6],
+            k_xray_rel_prob: [0.0; 3],
+            max_energy_kev: 2000.0,
+            is_solid_state: false,
+            rel_mass: [0.0; 3],
+            k_binding_energy_kev: [0.0; 3],
+            x_momentum: vec![0.0, 2.0],
+            scatter_functions: vec![0.0, 10.0],
+            form_factors: vec![10.0, 1.0],
+            photo: vec![photo; 1000],
+            compton: vec![compton; 1000],
+            coherent: vec![coherent; 1000],
+            pair: vec![pair; 1000],
+            linear_lut: vec![CrossSectionSample::new(photo, compton, coherent, pair); 1000],
+            linear_lut_f32: Vec::new(),
+            scatter_ratio_fast: Vec::new(),
+            rayleigh_q_grid: Vec::new(),
+            rayleigh_cdf: Vec::new(),
+        };
+        t.rebuild_lut();
+        t
+    }
+
+    #[test]
+    fn backscatter_transport_reentry_escape_and_guard_invariants() {
+        let mut rng = XoshiroRng::from_seed_u64(42);
+        let tbl = make_bs_table(0.05, 0.8, 0.4, 0.05);
+        let zero_tbl = make_bs_table(0.0, 0.0, 0.0, 0.0);
+
+        let mut p = Photon::new(DVec3::new(0.0, 0.0, 26.0), DVec3::Z, 140.0, 1.0);
+        assert!(!transport_backscatter(&mut p, 26.0, 0.0, &tbl, 0, 5, 10.0, &mut rng));
+        assert!(!transport_backscatter(&mut p, 26.0, 5.0, &tbl, 0, 0, 10.0, &mut rng));
+        assert!(!transport_backscatter(&mut p, 26.0, 5.0, &zero_tbl, 0, 5, 10.0, &mut rng));
+
+        let mut low_e = Photon::new(DVec3::new(0.0, 0.0, 26.0), DVec3::Z, 5.0, 1.0);
+        assert!(!transport_backscatter(&mut low_e, 26.0, 5.0, &tbl, 0, 5, 10.0, &mut rng));
+
+        // Simulate ensemble: every re-entering photon must land exactly on z_crystal_back with dir.z < 0
+        let mut reentered = 0usize;
+        let mut escaped_or_abs = 0usize;
+        for _ in 0..800 {
+            let mut ph = Photon::new(DVec3::new(0.0, 0.0, 26.0), DVec3::Z, 140.0, 1.0);
+            if transport_backscatter(&mut ph, 26.0, 2.0, &tbl, 0, 2, 10.0, &mut rng) {
+                reentered += 1;
+                assert!((ph.pos.z - 26.0).abs() < 1e-11);
+                assert!(ph.dir.z < 0.0);
+                assert!(ph.energy_kev <= 140.0);
+                assert!((1..=2).contains(&ph.backscatter_order));
+            } else {
+                escaped_or_abs += 1;
+            }
+        }
+        assert!(reentered > 20 && escaped_or_abs > 100);
+    }
+}

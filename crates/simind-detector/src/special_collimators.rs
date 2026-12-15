@@ -143,3 +143,79 @@ impl SlitSlatCollimator {
         photon.weight > 0.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinhole_fanbeam_and_slitslat_magnification_and_cutoff_invariants() {
+        // 1. Pinhole: magnification M = -(z_det - z_ap) / (z_ap - z_src) = -20 / 10 = -2.0
+        let ph = PinholeCollimator {
+            z_aperture_cm: 10.0,
+            z_detector_cm: 30.0,
+            aperture_radius_cm: 0.25,
+            half_cone_rad: 35.0_f64.to_radians(),
+            offset_xy_cm: [0.0, 0.0],
+        };
+        assert!(!ph.transmit(&mut Photon::new(DVec3::ZERO, DVec3::NEG_Z, 140.0, 1.0)));
+        assert!(!ph.transmit(&mut Photon::new(DVec3::new(0.0, 0.0, 15.0), DVec3::Z, 140.0, 1.0)));
+
+        let mut miss_ap = Photon::new(DVec3::new(2.0, 0.0, 0.0), DVec3::Z, 140.0, 1.0);
+        assert!(!ph.transmit(&mut miss_ap) && miss_ap.weight == 0.0);
+
+        let steep_dir = DVec3::new(10.0, 0.0, 10.0).normalize();
+        let mut steep = Photon::new(DVec3::new(-10.0, 0.0, 0.0), steep_dir, 140.0, 1.0);
+        assert!(!ph.transmit(&mut steep) && steep.weight == 0.0);
+
+        let src_p = DVec3::new(-2.0, 1.0, 0.0);
+        let dir_through_ap = (DVec3::new(0.0, 0.0, 10.0) - src_p).normalize();
+        let mut hit_ph = Photon::new(src_p, dir_through_ap, 140.0, 1.0);
+        assert!(ph.transmit(&mut hit_ph));
+        assert!((hit_ph.pos.x - 4.0).abs() < 1e-12);
+        assert!((hit_ph.pos.y - (-2.0)).abs() < 1e-12);
+        assert!((hit_ph.pos.z - 30.0).abs() < 1e-12);
+
+        // 2. FanBeam: focused ray aligned with focal line achieves peak GTF; f=0 acts as parallel-hole
+        let fb = FanBeamCollimator {
+            z_detector_cm: 25.0,
+            length_cm: 4.0,
+            focal_length_cm: 50.0,
+            equiv_hole_radius_cm: 0.15,
+            unit_cell_area_cm2: 0.10,
+        };
+        assert!(!fb.transmit(&mut Photon::new(DVec3::ZERO, DVec3::NEG_Z, 140.0, 1.0)));
+        let mut fb_wide = Photon::new(DVec3::ZERO, DVec3::new(0.5, 0.0, 0.866), 140.0, 1.0);
+        assert!(!fb.transmit(&mut fb_wide) && fb_wide.weight == 0.0);
+
+        // Ray from focal point (0, 0, z_det - focal = -25) hitting (0, 5, 25) has slope_y == y_det / focal => t == 0!
+        let f_dir = DVec3::new(0.0, 5.0, 50.0).normalize();
+        let mut fb_focus = Photon::new(DVec3::new(0.0, 0.0, -25.0), f_dir, 140.0, 1.0);
+        assert!(fb.transmit(&mut fb_focus));
+        let expected_open = std::f64::consts::PI * 0.15 * 0.15 / 0.10;
+        assert!((fb_focus.weight - expected_open).abs() < 1e-12);
+
+        let fb_par = FanBeamCollimator { focal_length_cm: 0.0, ..fb };
+        assert!(fb_par.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0)));
+
+        // 3. SlitSlat: pinhole inversion in Y + triangular parallel-slat acceptance in X
+        let ss = SlitSlatCollimator {
+            z_slit_cm: 10.0,
+            z_detector_cm: 25.0,
+            slit_half_width_y_cm: 0.15,
+            slat_length_cm: 4.0,
+            slat_gap_x_cm: 0.20,
+            slat_pitch_x_cm: 0.25,
+        };
+        assert!(!ss.transmit(&mut Photon::new(DVec3::ZERO, DVec3::NEG_Z, 140.0, 1.0)));
+        assert!(!ss.transmit(&mut Photon::new(DVec3::new(0.0, 0.0, 12.0), DVec3::Z, 140.0, 1.0)));
+        let mut ss_miss_y = Photon::new(DVec3::new(0.0, 2.0, 0.0), DVec3::Z, 140.0, 1.0);
+        assert!(!ss.transmit(&mut ss_miss_y) && ss_miss_y.weight == 0.0);
+        let mut ss_miss_x = Photon::new(DVec3::ZERO, DVec3::new(0.2, 0.0, 0.9798).normalize(), 140.0, 1.0);
+        assert!(!ss.transmit(&mut ss_miss_x) && ss_miss_x.weight == 0.0);
+
+        let mut ss_hit = Photon::new(DVec3::new(3.0, 0.0, 0.0), DVec3::Z, 140.0, 1.0);
+        assert!(ss.transmit(&mut ss_hit));
+        assert!((ss_hit.pos.x - 3.0).abs() < 1e-12 && (ss_hit.weight - 0.8).abs() < 1e-12);
+    }
+}

@@ -216,4 +216,56 @@ mod tests {
             col.acceptance_angle_deg()
         );
     }
+
+    #[test]
+    fn const_gtf_hole_shapes_and_open_area_transmission_invariants() {
+        // Runtime verification of const_sqrt and const_gtf_overlap across full domain
+        assert_eq!(const_sqrt(0.0), 0.0);
+        assert_eq!(const_sqrt(-1.0), 0.0);
+        assert!((const_sqrt(0.25) - 0.5).abs() < 1e-15);
+        assert!((const_sqrt(9.0) - 3.0).abs() < 1e-15);
+        assert_eq!(const_gtf_overlap(1.0), 0.0);
+        assert_eq!(const_gtf_overlap(1.5), 0.0);
+        for i in 0..100 {
+            let t = f64::from(i) * 0.01;
+            let exact = t.acos() - t * (1.0 - t * t).sqrt();
+            assert!((const_gtf_overlap(t) - exact).abs() < 2e-7);
+        }
+
+        // Test all hole shape configurations (Hex default pitch, Square default & explicit dy, Circular shifted & unshifted)
+        for (shape_code, dy, shx, shy) in [
+            (3.0, 0.0, 0.0, 0.0),
+            (2.0, 0.0, 0.0, 0.0),
+            (2.0, 0.25, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.14, 0.24),
+        ] {
+            let mut cfg = SimConfig::default();
+            let _ = cfg.params.set(12, 20.0);
+            let _ = cfg.params.set(46, 0.20);
+            let _ = cfg.params.set(47, dy);
+            let _ = cfg.params.set(48, 0.04);
+            let _ = cfg.params.set(49, 0.04);
+            let _ = cfg.params.set(50, shx);
+            let _ = cfg.params.set(51, shy);
+            let _ = cfg.params.set(52, 4.0);
+            let _ = cfg.params.set(54, shape_code);
+            let col = AnalyticalCollimator::from_config(&cfg);
+
+            // Normal-incidence invariant: transmitted weight equals exact geometric open-area ratio
+            let open_ratio = (PI * col.equiv_hole_radius_cm * col.equiv_hole_radius_cm)
+                / col.unit_cell_area_cm2;
+            let mut ph_norm = Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0);
+            assert!(col.transmit(&mut ph_norm));
+            assert!((ph_norm.pos.z - col.z_detector_cm).abs() < 1e-12);
+            assert!((ph_norm.weight - open_ratio).abs() < 1e-6);
+
+            // Backward and wide-angle rays are rejected with weight = 0
+            let mut ph_back = Photon::new(DVec3::ZERO, DVec3::NEG_Z, 140.0, 1.0);
+            assert!(!col.transmit(&mut ph_back) && ph_back.weight == 0.0);
+
+            let mut ph_wide = Photon::new(DVec3::ZERO, DVec3::new(0.8, 0.0, 0.6), 140.0, 1.0);
+            assert!(!col.transmit(&mut ph_wide) && ph_wide.weight == 0.0);
+        }
+    }
 }

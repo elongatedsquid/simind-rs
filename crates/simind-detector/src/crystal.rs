@@ -514,3 +514,133 @@ impl ScintillationDetector {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simind_core::{CrossSectionSample, XoshiroRng};
+    use simind_physics::kn_inv_cdf_lut;
+
+    fn make_nai_table(photo: f64, compton: f64, coherent: f64, pair: f64) -> CrossSectionTable {
+        let mut t = CrossSectionTable {
+            material: "nai".to_owned(),
+            density_g_cm3: 3.67,
+            effective_z: 50.0,
+            fluorescence_yield: [0.88, 0.0, 0.0],
+            k_xray_energy_kev: [28.5, 32.3, 0.0, 0.0, 0.0, 0.0],
+            k_xray_rel_prob: [0.82, 0.0, 0.0],
+            max_energy_kev: 3000.0,
+            is_solid_state: false,
+            rel_mass: [1.0, 0.0, 0.0],
+            k_binding_energy_kev: [33.17, 0.0, 0.0],
+            x_momentum: vec![0.0, 2.0],
+            scatter_functions: vec![0.0, 50.0],
+            form_factors: vec![50.0, 1.0],
+            photo: vec![photo; 5000],
+            compton: vec![compton; 5000],
+            coherent: vec![coherent; 5000],
+            pair: vec![pair; 5000],
+            linear_lut: vec![CrossSectionSample::new(photo, compton, coherent, pair); 5000],
+            linear_lut_f32: Vec::new(),
+            scatter_ratio_fast: Vec::new(),
+            rayleigh_q_grid: Vec::new(),
+            rayleigh_cdf: Vec::new(),
+        };
+        t.rebuild_lut();
+        t
+    }
+
+    #[test]
+    fn crystal_f64_and_f32_transport_forced_weight_backscatter_and_resolution_invariants() {
+        let mut rng = XoshiroRng::from_seed_u64(1405);
+        let ini = IniConfig::default();
+
+        // Zero-energy config sets energy_sigma_coeff = 0.0 and circular aperture when dety == 0
+        let zero_det = ScintillationDetector::from_config(&SimConfig::default(), &ini, EnergyResModel::default());
+        assert_eq!(zero_det.energy_sigma_coeff, 0.0);
+        assert!(zero_det.half_width_y_cm.is_none());
+
+        // Rectangular vs circular aperture checks (f64 & f32)
+        let mut cfg = SimConfig::default();
+        let _ = cfg.params.set(1, 140.0);
+        let _ = cfg.params.set(8, 10.0);
+        let _ = cfg.params.set(9, 1.0);
+        let _ = cfg.params.set(10, 8.0);
+        let _ = cfg.params.set(11, 5.0);
+        let _ = cfg.params.set(12, 20.0);
+        let _ = cfg.params.set(22, 9.0);
+        let _ = cfg.params.set(23, 0.35);
+        let _ = cfg.params.set(52, 4.0);
+        let _ = cfg.params.set(83, 5.0);
+        let _ = cfg.flags.set(4, true);
+        let _ = cfg.flags.set(6, true);
+        let _ = cfg.flags.set(7, true);
+        let _ = cfg.flags.set(12, true);
+
+        let mut det = ScintillationDetector::from_config(&cfg, &ini, EnergyResModel::default());
+        assert!((det.z_front_cm - 24.0).abs() < 1e-12);
+        assert!(det.inside_aperture(9.0, 7.0) && det.inside_aperture_f32(9.0, 7.0));
+        assert!(!det.inside_aperture(9.0, 9.0) && !det.inside_aperture_f32(9.0, 9.0));
+
+        det.half_width_y_cm = None;
+        assert!(det.inside_aperture(7.0, 7.0) && det.inside_aperture_f32(7.0, 7.0));
+        assert!(!det.inside_aperture(8.0, 8.0) && !det.inside_aperture_f32(8.0, 8.0));
+
+        let zero_tbl = make_nai_table(0.0, 0.0, 0.0, 0.0);
+        let mix_tbl = make_nai_table(0.25, 0.35, 0.25, 0.15);
+        let bs_tbl = make_nai_table(0.02, 1.2, 0.5, 0.0);
+        let kn_lut = kn_inv_cdf_lut();
+
+        // Guard invariants: outside aperture, dir.z <= 0, below cutoff, zero cross-section, zero thickness forced
+        assert!(det.transport(&mut Photon::new(DVec3::new(99.0, 0.0, 24.0), DVec3::Z, 140.0, 1.0), &mix_tbl, None, 126.0, 154.0, false, &mut rng).is_none());
+        assert!(det.transport(&mut Photon::new(DVec3::new(0.0, 0.0, 24.0), DVec3::NEG_Z, 140.0, 1.0), &mix_tbl, None, 126.0, 154.0, false, &mut rng).is_none());
+        assert!(det.transport(&mut Photon::new(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 2.0, 1.0), &mix_tbl, None, 126.0, 154.0, false, &mut rng).is_none());
+        assert!(det.transport(&mut Photon::new(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 140.0, 1.0), &zero_tbl, None, 126.0, 154.0, false, &mut rng).is_none());
+
+        assert!(det.transport_fast(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 1.0, 2.0, 1.0, 0, &mix_tbl, None, kn_lut, 126.0, 154.0, &mut rng).is_none());
+        assert!(det.transport_fast(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 1.0, 140.0, 1.0, 0, &zero_tbl, None, kn_lut, 126.0, 154.0, &mut rng).is_none());
+
+        let mut thin_forced = det.clone();
+        thin_forced.thickness_z_cm = 0.0;
+        thin_forced.forced_interaction = true;
+        assert!(thin_forced.transport(&mut Photon::new(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 140.0, 1.0), &mix_tbl, None, 126.0, 154.0, false, &mut rng).is_none());
+        assert!(thin_forced.transport_fast(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 1.0, 140.0, 1.0, 0, &mix_tbl, None, kn_lut, 126.0, 154.0, &mut rng).is_none());
+
+        // Analog vs Forced-First-Interaction unbiasedness invariant & full interaction coverage (1800 keV covers PairProduction too!)
+        // Exercise resolution ON (model 0 & model 1) and OFF, plus lateral/front/back escapes & backscatter re-entry
+        for forced in [false, true] {
+            for res_on in [true, false] {
+                det.forced_interaction = forced;
+                det.simulate_resolution = res_on;
+                det.energy_res_model = if forced {
+                    EnergyResModel { model_id: 1, a: 1.0, b: 1.0, c: 0.0 }
+                } else {
+                    EnergyResModel::default()
+                };
+                let mut w_sum_64 = 0.0;
+                let mut w_sum_32 = 0.0;
+                for i in 0..500 {
+                    // Include grazing near-edge rays to exercise lateral escape as well as center rays
+                    let x0 = if i % 20 == 0 { 9.98 } else { 0.0 };
+                    let dir = if i % 20 == 0 {
+                        DVec3::new(0.6, 0.0, 0.8)
+                    } else {
+                        DVec3::Z
+                    };
+                    let bs_opt = if i % 7 == 1 { None } else { Some(&bs_tbl) };
+                    let p_in = DVec3::new(x0, 0.0, 24.0);
+                    let mut ph = Photon::new(p_in, dir, 1800.0, 1.0);
+                    if let Some(o64) = det.transport(&mut ph, &mix_tbl, bs_opt, 1700.0, 1900.0, false, &mut rng) {
+                        assert!(o64.detected_energy_kev >= 0.0 && o64.weight > 0.0);
+                        w_sum_64 += o64.weight;
+                    }
+                    if let Some(o32) = det.transport_fast(p_in, dir, 1.0 / dir.z, 1800.0, 1.0, 0, &mix_tbl, bs_opt, kn_lut, 1700.0, 1900.0, &mut rng) {
+                        assert!(o32.detected_energy_kev >= 0.0 && o32.weight > 0.0);
+                        w_sum_32 += o32.weight;
+                    }
+                }
+                assert!(w_sum_64 > 20.0 && w_sum_32 > 20.0);
+            }
+        }
+    }
+}

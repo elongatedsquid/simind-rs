@@ -244,4 +244,98 @@ mod tests {
         let expected = 0.5 * 0.2 + 0.25 * 0.3 + 0.8 * 0.5;
         assert!((v - expected).abs() < 1e-12);
     }
+
+    fn make_czt_table(photo: f64, compton: f64, coherent: f64, pair: f64) -> CrossSectionTable {
+        use simind_core::CrossSectionSample;
+        let mut t = CrossSectionTable {
+            material: "czt".to_owned(),
+            density_g_cm3: 5.78,
+            effective_z: 49.1,
+            fluorescence_yield: [0.85, 0.0, 0.0],
+            k_xray_energy_kev: [23.0, 26.0, 0.0, 0.0, 0.0, 0.0],
+            k_xray_rel_prob: [0.8, 0.0, 0.0],
+            max_energy_kev: 2000.0,
+            is_solid_state: true,
+            rel_mass: [1.0, 0.0, 0.0],
+            k_binding_energy_kev: [27.0, 0.0, 0.0],
+            x_momentum: vec![0.0, 2.0],
+            scatter_functions: vec![0.0, 49.1],
+            form_factors: vec![49.1, 1.0],
+            photo: vec![photo; 4000],
+            compton: vec![compton; 4000],
+            coherent: vec![coherent; 4000],
+            pair: vec![pair; 4000],
+            linear_lut: vec![CrossSectionSample::new(photo, compton, coherent, pair); 4000],
+            linear_lut_f32: Vec::new(),
+            scatter_ratio_fast: Vec::new(),
+            rayleigh_q_grid: Vec::new(),
+            rayleigh_cdf: Vec::new(),
+        };
+        t.rebuild_lut();
+        t
+    }
+
+    #[test]
+    fn czt_hecht_depth_cie_clamping_and_anode_pixel_snapping_invariants() {
+        use glam::DVec3;
+        use simind_core::XoshiroRng;
+        let mut rng = XoshiroRng::from_seed_u64(2026);
+
+        // CIE grid boundary clamping and NaN bracket safety
+        let mut vals = Array3::<f64>::from_elem((2, 2, 2), 0.9);
+        vals[[0, 0, 0]] = 0.7;
+        let grid = CieGrid {
+            x_coords: vec![0.0, 0.246],
+            y_coords: vec![0.0, 0.246],
+            z_coords: vec![0.0, 0.5],
+            values: vals,
+        };
+        assert!((grid.interpolate_3d(-1.0, -1.0, -1.0) - 0.7).abs() < 1e-12);
+        assert!((grid.interpolate_3d(9.0, 9.0, 9.0) - 0.9).abs() < 1e-12);
+        assert!(grid.interpolate_3d(f64::NAN, 0.1, 0.1).is_finite());
+
+        let mut det = CztDetector {
+            z_front_cm: 20.0,
+            thickness_z_cm: 0.5,
+            half_length_x_cm: 10.0,
+            half_width_y_cm: 10.0,
+            pixel_pitch_cm: 0.25,
+            electron_mpath_cm: 5.0,
+            hole_mpath_cm: 0.08,
+            cie_grid: None,
+            fwhm_electronic_kev: 0.0,
+            simulate_xrays: true,
+            cutoff_kev: 5.0,
+            exclude_mask: 0,
+        };
+        // Cathode interaction (z=0) collects more charge than anode interaction (z=D) when lambda_e >> lambda_h
+        assert!(det.hecht_cce(0.02) > det.hecht_cce(0.48));
+
+        let zero_tbl = make_czt_table(0.0, 0.0, 0.0, 0.0);
+        let mix_tbl = make_czt_table(2.0, 1.5, 1.0, 0.5);
+
+        // Aperture, direction, cutoff, and zero-cross-section guards
+        assert!(det.transport(&mut Photon::new(DVec3::new(50.0, 0.0, 20.0), DVec3::Z, 140.0, 1.0), &mix_tbl, &mut rng).is_none());
+        assert!(det.transport(&mut Photon::new(DVec3::new(0.0, 0.0, 20.0), DVec3::NEG_Z, 140.0, 1.0), &mix_tbl, &mut rng).is_none());
+        assert!(det.transport(&mut Photon::new(DVec3::new(0.0, 0.0, 20.0), DVec3::Z, 2.0, 1.0), &mix_tbl, &mut rng).is_none());
+        assert!(det.transport(&mut Photon::new(DVec3::new(0.0, 0.0, 20.0), DVec3::Z, 140.0, 1.0), &zero_tbl, &mut rng).is_none());
+
+        // Both Hecht (cie_grid = None) and 3D CIE (cie_grid = Some) snap detected XY to exact pixel centers
+        for use_cie in [false, true] {
+            det.cie_grid = if use_cie { Some(grid.clone()) } else { None };
+            let mut hits = 0usize;
+            for _ in 0..400 {
+                let mut ph = Photon::new(DVec3::new(0.12, -0.37, 20.0), DVec3::Z, 140.0, 1.0);
+                if let Some(out) = det.transport(&mut ph, &mix_tbl, &mut rng) {
+                    hits += 1;
+                    assert!(out.detected_energy_kev > 0.0 && out.detected_energy_kev <= 140.0 + 1e-9);
+                    for coord in out.detected_xy_cm {
+                        let grid_pos = coord / det.pixel_pitch_cm - 0.5;
+                        assert!((grid_pos - grid_pos.round()).abs() < 1e-12);
+                    }
+                }
+            }
+            assert!(hits > 50);
+        }
+    }
 }
