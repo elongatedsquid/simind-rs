@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Complete Scientific Validation & Parity Suite for `simind-rs` (CPU 1T, CPU MT, GPU)
-vs. Fortran SIMIND V8.0 across EVERY metric reported in `simind.res` + `simind.spe`,
+Self-contained Scientific Validation & Parity Suite for `simind-rs` (CPU 1T, CPU MT, GPU)
+vs. Fortran SIMIND V8.0 across EVERY metric reported in `fortran_simind.res` + `fortran_simind.spe`,
 plus NEMA NU 1 resolution, Beer-Lambert attenuation, 1/sqrt(N) MC convergence, and
 high-energy I-131 MC collimator + cover + non-circular orbit cross-checks.
 
 Usage:
-    python3 scripts/validate_parity.py [--plots output/validation_report.png]
+    python3 validation/validate_parity.py [--no-plots] [--json validation/reports/validation_summary.json]
 """
 
 import argparse
@@ -23,12 +23,16 @@ from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-FORTRAN_DIR = REPO_ROOT.parent
+VAL_DIR = Path(__file__).resolve().parent
+REPO_ROOT = VAL_DIR.parent
 BIN_RELEASE = REPO_ROOT / "target" / "release" / "simind-rs"
-EXAMPLE_TOML = REPO_ROOT / "examples" / "simind.toml"
-FORTRAN_RES = FORTRAN_DIR / "simind.res"
-FORTRAN_SPE = FORTRAN_DIR / "simind.spe"
+
+TC99M_TOML = VAL_DIR / "configs" / "tc99m_legp.toml"
+I131_TOML = VAL_DIR / "configs" / "i131_hegp_mc.toml"
+FORTRAN_RES = VAL_DIR / "oracle" / "fortran_simind.res"
+FORTRAN_SPE = VAL_DIR / "oracle" / "fortran_simind.spe"
+DEFAULT_PLOT = VAL_DIR / "reports" / "validation_report.png"
+DEFAULT_JSON = VAL_DIR / "reports" / "validation_summary.json"
 
 
 def read_nifti_gz(path: Path) -> np.ndarray:
@@ -137,17 +141,19 @@ def run_simind_rs(
 
 class Validator:
     def __init__(self) -> None:
-        self.results: list[tuple[str, bool, str]] = []
+        self.results: list[dict] = []
 
     def check(self, name: str, cond: bool, detail: str) -> None:
-        self.results.append((name, cond, detail))
+        self.results.append({"name": name, "passed": bool(cond), "detail": detail})
         status = "PASS" if cond else "FAIL"
         print(f"  [{status}] {name:<48} {detail}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--plots", type=Path, default=None, help="Optional PNG path for validation plots")
+    parser.add_argument("--plots", type=Path, default=DEFAULT_PLOT, help="PNG output path for plots")
+    parser.add_argument("--no-plots", action="store_true", help="Skip generating matplotlib plots")
+    parser.add_argument("--json", type=Path, default=DEFAULT_JSON, help="JSON output path for report")
     args = parser.parse_args()
 
     if not BIN_RELEASE.exists():
@@ -161,12 +167,11 @@ def main() -> int:
         tmp_dir = Path(tmp)
 
         # =====================================================================
-        # 1. Head-to-Head vs. Fortran SIMIND V8.0 across ALL 3 modes (CPU 1T, CPU MT, GPU)
-        #    and EVERY scalar + spectral + projection measure from simind.res
+        # 1. Head-to-Head vs. Fortran SIMIND V8.0 across CPU 1T, CPU MT, GPU
         # =====================================================================
         print("\n=== 1. Full Metric Matrix vs. Fortran SIMIND V8.0 (CPU 1T, CPU MT, GPU) ===")
         f_res = read_fortran_res(FORTRAN_RES)
-        f_e, f_spe = read_fortran_spe(FORTRAN_SPE)
+        _, f_spe = read_fortran_spe(FORTRAN_SPE)
         f_peak_fwhm, _ = measure_fwhm_1d(f_spe[240:320], 0.5)
 
         modes = [
@@ -178,12 +183,11 @@ def main() -> int:
 
         for label, kw in modes:
             out_d = tmp_dir / f"bench_{label.lower().replace(' ', '_')}"
-            s = run_simind_rs(EXAMPLE_TOML, out_d, **kw)
+            s = run_simind_rs(TC99M_TOML, out_d, **kw)
             r_e, r_spe = read_rust_spectrum(out_d / "spectrum.csv")
             r_proj = read_nifti_gz(out_d / "projections.nii.gz")[0]
             mode_runs[label] = (s, r_e, r_spe, r_proj)
 
-            # Check EVERY metric printed in Fortran simind.res
             checks = [
                 ("AcceptanceAngle (deg)", s["acceptance_angle_deg"], f_res["acceptance_angle_deg"], 1e-4, True),
                 ("Sensitivity (cps/MBq)", s["sensitivity_cps_mbq"], f_res["sensitivity_cps_mbq"], 0.01, True),
@@ -218,7 +222,6 @@ def main() -> int:
                 f"rel_L2={rel_l2*100:.2f}%, peak_FWHM={r_peak_fwhm:.2f} vs {f_peak_fwhm:.2f} keV",
             )
 
-        # Cross-mode 2D projection agreement: CPU 1T vs CPU MT vs GPU
         p_1t = mode_runs["CPU 1T"][3]
         p_mt = mode_runs["CPU MT"][3]
         p_gpu = mode_runs["GPU"][3]
@@ -241,7 +244,7 @@ def main() -> int:
         plot_data["profile"] = (p_mt[31:33, :].mean(axis=0), p_gpu[31:33, :].mean(axis=0))
 
         # =====================================================================
-        # 2. Analytical Physics Law: NEMA Spatial Resolution FWHM(z) in Air
+        # 2. Analytical Physics Law: NEMA Spatial Resolution FWHM(b) in Air
         # =====================================================================
         print("\n=== 2. NEMA NU 1 Spatial Resolution vs. Distance in Air (GE-LEGP) ===")
         fwhm_measured, fwhm_theory = [], []
@@ -284,7 +287,6 @@ energy_window_high_kev = 154.0
             run_simind_rs(t_path, out_d, gpu=True)
             img = read_nifti_gz(out_d / "projections.nii.gz")[0]
             meas_fwhm, _ = measure_fwhm_1d(img[63:65, :].mean(axis=0), 0.15)
-            # Crystal face sits at dist + L(4.1) + mean NaI depth(0.35)
             d_eff = 0.28868
             r_col = 2.0 * 0.4040 * (d_eff / 4.1) * (dist + 4.1 + 0.35)
             r_sys = math.hypot(0.34, r_col)
@@ -358,7 +360,7 @@ pixel_size_cm = 0.44
         se_vals, sens_vals = [], []
         for n_hist in ns:
             t_path = tmp_dir / f"conv_{n_hist}.toml"
-            t_path.write_text(EXAMPLE_TOML.read_text() + "\nstd_error = true\n")
+            t_path.write_text(TC99M_TOML.read_text() + "\nstd_error = true\n")
             out_d = tmp_dir / f"conv_out_{n_hist}"
             s = run_simind_rs(t_path, out_d, gpu=False, histories=n_hist)
             se_img = read_nifti_gz(out_d / "std_error.nii.gz")[0]
@@ -376,54 +378,12 @@ pixel_size_cm = 0.44
         plot_data["conv"] = (ns, se_vals)
 
         # =====================================================================
-        # 5. High-Energy I-131 MC Collimator + Cover + Non-Circular Orbit (CPU 1T vs MT vs GPU)
+        # 5. High-Energy I-131 MC Collimator + Cover + Non-Circular Orbit
         # =====================================================================
         print("\n=== 5. High-Energy I-131 MC Collimator + Cover + Non-Circular Orbit ===")
-        mc_toml = tmp_dir / "mc_i131.toml"
-        mc_toml.write_text(
-            """
-[simulation]
-histories = 1_500_000
-seed = 123
-max_scatter_orders = 2
-[source]
-kind = "ellipsoid"
-isotope = "i131"
-activity_mbq = 2.0
-half_dims_cm = [1.0, 1.0, 1.0]
-[phantom]
-kind = "horizontal_cylinder"
-material = "h2o"
-half_dims_cm = [8.0, 10.0, 10.0]
-[collimator]
-preset = "ge-hegp"
-mode = "monte_carlo"
-material = "pb_sb2"
-[detector]
-crystal = "nai"
-thickness_cm = 1.588
-half_length_x_cm = 25.0
-distance_cm = 25.0
-cover_material = "al"
-cover_thickness_cm = 0.2
-simulate_xrays = true
-[orbit]
-spect_mode = true
-num_projections = 2
-radii_cm = [22.0, 28.0]
-[scoring]
-matrix_i = 64
-matrix_j = 64
-pixel_size_cm = 0.44
-num_energy_channels = 1024
-kev_per_channel = 1.0
-energy_window_low_kev = 328.0
-energy_window_high_kev = 400.0
-"""
-        )
-        mc_1t = run_simind_rs(mc_toml, tmp_dir / "mc_1t", gpu=False, threads=1)
-        mc_mt = run_simind_rs(mc_toml, tmp_dir / "mc_mt", gpu=False)
-        mc_gpu = run_simind_rs(mc_toml, tmp_dir / "mc_gpu", gpu=True)
+        mc_1t = run_simind_rs(I131_TOML, tmp_dir / "mc_1t", gpu=False, threads=1)
+        mc_mt = run_simind_rs(I131_TOML, tmp_dir / "mc_mt", gpu=False)
+        mc_gpu = run_simind_rs(I131_TOML, tmp_dir / "mc_gpu", gpu=True)
         rel_1t_mt = abs(mc_mt["sensitivity_cps_mbq"] - mc_1t["sensitivity_cps_mbq"]) / mc_1t["sensitivity_cps_mbq"]
         rel_mt_gpu = abs(mc_gpu["sensitivity_cps_mbq"] - mc_mt["sensitivity_cps_mbq"]) / mc_mt["sensitivity_cps_mbq"]
         v.check(
@@ -432,7 +392,21 @@ energy_window_high_kev = 400.0
             f"1T={mc_1t['sensitivity_cps_mbq']:.2f}, MT={mc_mt['sensitivity_cps_mbq']:.2f}, GPU={mc_gpu['sensitivity_cps_mbq']:.2f}",
         )
 
-    if args.plots is not None:
+    # Save structured JSON report
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        n_pass = sum(1 for r in v.results if r["passed"])
+        report = {
+            "passed": n_pass,
+            "total": len(v.results),
+            "all_passed": n_pass == len(v.results),
+            "checks": v.results,
+        }
+        args.json.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"\nSaved JSON report to:  {args.json}")
+
+    # Save 4-panel matplotlib report
+    if not args.no_plots and args.plots is not None:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
@@ -487,9 +461,9 @@ energy_window_high_kev = 400.0
         fig.tight_layout()
         args.plots.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(args.plots, dpi=150)
-        print(f"\nSaved validation plots to: {args.plots}")
+        print(f"Saved validation plots: {args.plots}")
 
-    n_pass = sum(1 for _, ok, _ in v.results if ok)
+    n_pass = sum(1 for r in v.results if r["passed"])
     n_tot = len(v.results)
     print(f"\n=== SUMMARY: {n_pass} / {n_tot} validation checks PASSED ===")
     return 0 if n_pass == n_tot else 1

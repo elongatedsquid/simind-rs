@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT_DIR}"
+
+echo "[1/3] Running Rust clippy + workspace unit/integration/GPU tests (34 tests)..."
+cargo clippy --workspace --lib --bins -- -D warnings
+cargo test --workspace
+
+echo "[2/3] Building release binary..."
+cargo build --release --bin simind-rs
+
+echo "[3/3] Running full 54-check scientific parity suite (CPU 1T, CPU MT, GPU)..."
+python3 validation/validate_parity.py "$@"

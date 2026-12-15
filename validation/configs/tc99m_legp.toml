@@ -1,0 +1,64 @@
+# Reference 10M-history Tc-99m point-source SPECT benchmark (GE-LEGP collimator, NaI crystal).
+
+[simulation]
+histories = 10_000_000
+seed = 42
+max_scatter_orders = 3
+cutoff_kev = 0.0
+linear_theta_sampling = true
+simulate_phantom_scatter = true
+
+[source]
+kind = "point"
+energy_kev = 140.0
+activity_mbq = 1.0
+photons_per_decay = 0.879
+position_cm = [0.0, 0.0, 0.0]
+
+[phantom]
+kind = "horizontal_cylinder"
+material = "h2o"
+half_dims_cm = [8.32, 11.0, 11.0]
+
+[collimator]
+preset = "ge-legp"
+mode = "analytical"
+material = "pb_sb2"
+gap_cm = 0.0
+hole_x_cm = 0.25
+hole_y_cm = 0.28868
+septa_x_cm = 0.03
+septa_y_cm = 0.17032
+shift_x_cm = 0.14
+shift_y_cm = 0.24249
+thickness_cm = 4.1
+hole_shape = "hexagonal"
+
+[detector]
+crystal = "nai"
+thickness_cm = 0.953
+half_length_x_cm = 25.0
+half_width_y_cm = 0.0
+distance_cm = 25.0
+backscatter_material = "pmt"
+backscatter_thickness_cm = 10.0
+simulate_backscatter = true
+simulate_xrays = false
+simulate_resolution = true
+forced_interaction = false
+energy_resolution_fwhm_pct = 8.8
+intrinsic_spatial_fwhm_cm = 0.34
+
+[orbit]
+spect_mode = false
+num_projections = 1
+start_angle_deg = 0.0
+
+[scoring]
+matrix_i = 64
+matrix_j = 64
+pixel_size_cm = 0.44
+num_energy_channels = 512
+kev_per_channel = 0.5
+energy_window_low_kev = 126.0
+energy_window_high_kev = 154.0

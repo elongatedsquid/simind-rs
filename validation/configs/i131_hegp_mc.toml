@@ -1,0 +1,43 @@
+[simulation]
+histories = 1_500_000
+seed = 123
+max_scatter_orders = 2
+
+[source]
+kind = "ellipsoid"
+isotope = "i131"
+activity_mbq = 2.0
+half_dims_cm = [1.0, 1.0, 1.0]
+
+[phantom]
+kind = "horizontal_cylinder"
+material = "h2o"
+half_dims_cm = [8.0, 10.0, 10.0]
+
+[collimator]
+preset = "ge-hegp"
+mode = "monte_carlo"
+material = "pb_sb2"
+
+[detector]
+crystal = "nai"
+thickness_cm = 1.588
+half_length_x_cm = 25.0
+distance_cm = 25.0
+cover_material = "al"
+cover_thickness_cm = 0.2
+simulate_xrays = true
+
+[orbit]
+spect_mode = true
+num_projections = 2
+radii_cm = [22.0, 28.0]
+
+[scoring]
+matrix_i = 64
+matrix_j = 64
+pixel_size_cm = 0.44
+num_energy_channels = 1024
+kev_per_channel = 1.0
+energy_window_low_kev = 328.0
+energy_window_high_kev = 400.0
