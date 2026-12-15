@@ -64,11 +64,11 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
-        .init();
+        .try_init();
 
     let cli = Cli::parse();
 
@@ -78,6 +78,11 @@ fn main() -> Result<()> {
             .build_global()
             .context("failed to configure rayon thread pool")?;
     }
+
+    run_cli(&cli)
+}
+
+fn run_cli(cli: &Cli) -> Result<()> {
 
     let db = match &cli.physics_pack {
         Some(path) => PhysicsDatabase::from_file(path)
@@ -101,7 +106,7 @@ fn main() -> Result<()> {
     let crystal_table = db
         .material(&spec.detector.crystal)
         .with_context(|| format!("unknown crystal material '{}'", spec.detector.crystal))?;
-    let collimator_table = Some(db.material(&spec.collimator.material)?);
+    let collimator_table = db.material(&spec.collimator.material)?;
     let cover_table = match &spec.detector.cover_material {
         Some(name) if spec.detector.cover_thickness_cm > 0.0 => Some(db.material(name)?),
         _ => None,
@@ -116,7 +121,7 @@ fn main() -> Result<()> {
         None => IsotopeSampler::Monoenergetic(spec.source.energy_kev.abs()),
     };
 
-    let base_dir = cli.input.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = cli.input.parent().unwrap_or(Path::new("."));
     let phantom = if spec.phantom.kind.eq_ignore_ascii_case("voxel") {
         let rel = spec
             .phantom
@@ -194,8 +199,8 @@ fn main() -> Result<()> {
         orbit = orbit.with_radii_cm(radii.clone());
     }
     let max_collim_mu = collimator_table
-        .as_ref()
-        .map_or(50.0, |t| t.lookup(spec.source.energy_kev.abs().max(20.0), 0).total);
+        .lookup(spec.source.energy_kev.abs().max(20.0), 0)
+        .total;
     let mut detector = ScintillationDetector::from_config(&cfg, &ini, energy_res_model);
     let collimator = match spec.collimator.mode.to_ascii_lowercase().as_str() {
         "pinhole" => {
@@ -267,7 +272,7 @@ fn main() -> Result<()> {
         phantom_table,
         phantom_secondary_table,
         crystal_table,
-        collimator_table,
+        collimator_table: Some(collimator_table),
         cover_table,
         backscatter_table,
         source,
@@ -297,14 +302,7 @@ fn main() -> Result<()> {
     let out = if cli.gpu {
         let gpu = simind_gpu::GpuEngine::new().context("failed to initialize wgpu GPU engine")?;
         println!("Using GPU: {} ({})", gpu.adapter_name, gpu.backend_name);
-        match gpu.run_simulation(&ctx, &opts) {
-            Ok(o) => o,
-            Err(simind_gpu::GpuError::Unsupported(reason)) => {
-                eprintln!("GPU note: {reason}; falling back to multi-core CPU.");
-                run_simulation(&ctx, &opts)
-            }
-            Err(e) => return Err(e).context("GPU simulation failed"),
-        }
+        dispatch_gpu_or_fallback(gpu.run_simulation(&ctx, &opts), &ctx, &opts)?
     } else {
         run_simulation(&ctx, &opts)
     };
@@ -347,11 +345,7 @@ fn main() -> Result<()> {
     }
 
     let s = &out.summary;
-    let hits_per_sec = if s.elapsed_secs > 0.0 {
-        (s.detector_hits as f64 / s.elapsed_secs).round() as u64
-    } else {
-        0
-    };
+    let hits_per_sec = compute_hits_per_sec(s.detector_hits, s.elapsed_secs);
     println!(
         "simind-rs finished {} histories/proj ({} proj) in {:.3} s ({} hits, {} hits/s)",
         s.total_histories,
@@ -369,4 +363,483 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn dispatch_gpu_or_fallback(
+    gpu_result: simind_gpu::Result<simind_engine::SimulationOutput>,
+    ctx: &Arc<SimulationContext>,
+    opts: &RunOptions,
+) -> Result<simind_engine::SimulationOutput> {
+    match gpu_result {
+        Ok(o) => Ok(o),
+        Err(simind_gpu::GpuError::Unsupported(reason)) => {
+            eprintln!("GPU note: {reason}; falling back to multi-core CPU.");
+            Ok(run_simulation(ctx, opts))
+        }
+        Err(e) => Err(e).context("GPU simulation failed"),
+    }
+}
+
+fn compute_hits_per_sec(detector_hits: u64, elapsed_secs: f64) -> u64 {
+    if elapsed_secs > 0.0 && elapsed_secs.is_finite() {
+        (detector_hits as f64 / elapsed_secs).round() as u64
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::Array3;
+    use simind_io::output::SimulationSummary;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "simind_cli_test_{}_{}_{}",
+                std::process::id(),
+                tag,
+                seq
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            assert!(fs::create_dir_all(&dir).is_ok());
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn base_cli(input: PathBuf, output: PathBuf) -> Cli {
+        Cli {
+            input,
+            output,
+            physics_pack: None,
+            threads: 0,
+            seed: None,
+            histories: Some(2_000),
+            mhd: false,
+            gpu: false,
+        }
+    }
+
+    #[test]
+    fn hits_per_sec_and_gpu_error_propagation_invariants() {
+        assert_eq!(compute_hits_per_sec(1_000, 0.5), 2_000);
+        assert_eq!(compute_hits_per_sec(1_000, 0.0), 0);
+        assert_eq!(compute_hits_per_sec(1_000, -2.0), 0);
+        assert_eq!(compute_hits_per_sec(1_000, f64::NAN), 0);
+        assert_eq!(compute_hits_per_sec(1_000, f64::INFINITY), 0);
+
+        let db_res = PhysicsDatabase::embedded();
+        assert!(db_res.is_ok());
+        let Ok(db) = db_res else { unreachable!() };
+        let spec_res = SimSpec::from_toml_str(
+            r#"
+[simulation]
+histories = 500
+seed = 1
+[source]
+kind = "point"
+energy_kev = 140.5
+[phantom]
+kind = "ellipsoid"
+material = "h2o"
+half_dims_cm = [4.0, 4.0, 4.0]
+[collimator]
+preset = "ge-legp"
+[detector]
+crystal = "nai"
+"#,
+            "helper_spec",
+        );
+        assert!(spec_res.is_ok());
+        let Ok(spec) = spec_res else { unreachable!() };
+        let cfg_res = spec.to_engine_configs(&db);
+        assert!(cfg_res.is_ok());
+        let Ok((cfg, ini, erf, _)) = cfg_res else { unreachable!() };
+        let h2o_res = db.material("h2o");
+        let nai_res = db.material("nai");
+        assert!(h2o_res.is_ok() && nai_res.is_ok());
+        let (Ok(h2o), Ok(nai)) = (h2o_res, nai_res) else { unreachable!() };
+        let ctx = Arc::new(SimulationContext::new(cfg, ini, h2o, nai, None, None, erf));
+        let opts = RunOptions {
+            seed: 1,
+            histories_override: Some(500),
+            input_name: "in".to_owned(),
+            output_name: "out".to_owned(),
+            command_line: "test".to_owned(),
+        };
+
+        // Hardware/device failure must propagate as Err (never silently hide a broken GPU)
+        let fatal = dispatch_gpu_or_fallback(Err(simind_gpu::GpuError::NoAdapter), &ctx, &opts);
+        assert!(fatal.is_err());
+
+        // Unsupported feature must fall back cleanly to CPU
+        let fallback = dispatch_gpu_or_fallback(
+            Err(simind_gpu::GpuError::Unsupported("test-mode".to_owned())),
+            &ctx,
+            &opts,
+        );
+        assert!(fallback.is_ok());
+    }
+
+    #[test]
+    fn cli_error_contexts_reject_invalid_inputs_cleanly() {
+        let tmp = TempDir::new("errors");
+
+        // 1. Missing physics pack
+        let valid_toml = tmp.0.join("valid.toml");
+        assert!(fs::write(
+            &valid_toml,
+            "[source]\nenergy_kev = 140.5\n[phantom]\nmaterial = \"h2o\"\n[detector]\ncrystal = \"nai\"\n"
+        ).is_ok());
+        let mut c_pack = base_cli(valid_toml.clone(), tmp.0.join("out1"));
+        c_pack.physics_pack = Some(tmp.0.join("missing.pack"));
+        assert!(run_cli(&c_pack).is_err());
+
+        // 2. Missing input TOML
+        let c_in = base_cli(tmp.0.join("missing.toml"), tmp.0.join("out2"));
+        assert!(run_cli(&c_in).is_err());
+
+        // 3. Unknown phantom material
+        let bad_phant = tmp.0.join("bad_phant.toml");
+        assert!(fs::write(
+            &bad_phant,
+            "[source]\nenergy_kev = 140.5\n[phantom]\nmaterial = \"unobtanium\"\n[detector]\ncrystal = \"nai\"\n"
+        ).is_ok());
+        assert!(run_cli(&base_cli(bad_phant, tmp.0.join("out3"))).is_err());
+
+        // 4. Unknown crystal material
+        let bad_cryst = tmp.0.join("bad_cryst.toml");
+        assert!(fs::write(
+            &bad_cryst,
+            "[source]\nenergy_kev = 140.5\n[phantom]\nmaterial = \"h2o\"\n[detector]\ncrystal = \"kryptonite\"\n"
+        ).is_ok());
+        assert!(run_cli(&base_cli(bad_cryst, tmp.0.join("out4"))).is_err());
+
+        // 5. Voxel phantom missing file & voxel source missing file
+        let bad_vp = tmp.0.join("bad_vp.toml");
+        assert!(fs::write(
+            &bad_vp,
+            "[source]\nenergy_kev = 140.5\n[phantom]\nkind = \"voxel\"\nmaterial = \"h2o\"\n[detector]\ncrystal = \"nai\"\n"
+        ).is_ok());
+        assert!(run_cli(&base_cli(bad_vp, tmp.0.join("out5"))).is_err());
+
+        let bad_vs = tmp.0.join("bad_vs.toml");
+        assert!(fs::write(
+            &bad_vs,
+            "[source]\nkind = \"voxel\"\nenergy_kev = 140.5\n[phantom]\nmaterial = \"h2o\"\n[detector]\ncrystal = \"nai\"\n"
+        ).is_ok());
+        assert!(run_cli(&base_cli(bad_vs, tmp.0.join("out6"))).is_err());
+
+        // 6. Uncreatable output directory (blocked by regular file as parent)
+        let blocker = tmp.0.join("blocker_file");
+        assert!(fs::write(&blocker, "x").is_ok());
+        assert!(run_cli(&base_cli(valid_toml, blocker.join("child"))).is_err());
+    }
+
+    #[test]
+    fn cli_voxel_spect_scorers_external_pack_and_conservation_invariants() {
+        let tmp = TempDir::new("voxel_full");
+
+        let pack_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/physics.pack");
+        assert!(pack_path.exists());
+
+        let mut dens = Array3::<f32>::zeros((8, 8, 8));
+        let mut act = Array3::<f32>::zeros((8, 8, 8));
+        dens.fill(1.0);
+        act[[4, 4, 4]] = 1.0;
+        assert!(write_nifti_f32(tmp.0.join("dens.nii.gz"), &dens, [1.0, 1.0, 1.0]).is_ok());
+        assert!(write_nifti_f32(tmp.0.join("act.nii.gz"), &act, [1.0, 1.0, 1.0]).is_ok());
+
+        let spec_toml = tmp.0.join("voxel_mc.toml");
+        assert!(fs::write(
+            &spec_toml,
+            r#"
+[simulation]
+histories = 4_000
+seed = 99
+max_scatter_orders = 2
+
+[source]
+kind = "voxel"
+file = "act.nii.gz"
+isotope = "tc99m"
+activity_mbq = 2.0
+
+[phantom]
+kind = "voxel"
+file = "dens.nii.gz"
+material = "h2o"
+secondary_material = "bone"
+
+[collimator]
+preset = "ge-legp"
+mode = "monte_carlo"
+material = "pb_sb2"
+
+[detector]
+crystal = "nai"
+thickness_cm = 0.953
+half_length_x_cm = 20.0
+distance_cm = 18.0
+cover_material = "al"
+cover_thickness_cm = 0.1
+backscatter_material = "pmt"
+simulate_backscatter = true
+
+[orbit]
+spect_mode = true
+num_projections = 2
+radii_cm = [18.0, 20.0]
+
+[scoring]
+matrix_i = 16
+matrix_j = 16
+pixel_size_cm = 1.2
+energy_window_low_kev = 126.0
+energy_window_high_kev = 154.0
+listmode = true
+std_error = true
+penetrate = true
+pileup_dead_time_us = 2.5
+extra_windows = [
+    { lower_kev = 126.0, upper_kev = 154.0, scatter_flag = 0 },
+]
+"#,
+        )
+        .is_ok());
+
+        let out_dir = tmp.0.join("out_voxel");
+        let mut cli = base_cli(spec_toml, out_dir.clone());
+        cli.physics_pack = Some(pack_path);
+        cli.histories = None;
+        cli.seed = Some(1234);
+        cli.mhd = true;
+        assert!(run_cli(&cli).is_ok());
+
+        let summary_txt = fs::read_to_string(out_dir.join("summary.json"));
+        assert!(summary_txt.is_ok());
+        let Ok(summary_txt) = summary_txt else { unreachable!() };
+        let parsed_summary = serde_json::from_str::<SimulationSummary>(&summary_txt);
+        assert!(parsed_summary.is_ok());
+        let Ok(summary) = parsed_summary else { unreachable!() };
+        assert!(summary.is_all_finite());
+        assert_eq!(summary.total_histories, 4_000);
+
+        assert!(out_dir.join("projections.mhd").exists());
+        assert!(out_dir.join("projections.raw").exists());
+        assert!(out_dir.join("listmode.csv").exists());
+        assert!(out_dir.join("std_error.nii.gz").exists());
+
+        let p_tot = read_nifti_f32(out_dir.join("projections.nii.gz"));
+        let p_g = read_nifti_f32(out_dir.join("penetrate_geom.nii.gz"));
+        let p_p = read_nifti_f32(out_dir.join("penetrate_pen.nii.gz"));
+        let p_s = read_nifti_f32(out_dir.join("penetrate_scat.nii.gz"));
+        let w_tot = read_nifti_f32(out_dir.join("window_1_total.nii.gz"));
+        let w_sca = read_nifti_f32(out_dir.join("window_1_scatter.nii.gz"));
+        assert!(p_tot.is_ok() && p_g.is_ok() && p_p.is_ok() && p_s.is_ok() && w_tot.is_ok() && w_sca.is_ok());
+        let Ok((proj, _)) = p_tot else { unreachable!() };
+        let Ok((g, _)) = p_g else { unreachable!() };
+        let Ok((p, _)) = p_p else { unreachable!() };
+        let Ok((s, _)) = p_s else { unreachable!() };
+        let Ok((wt, _)) = w_tot else { unreachable!() };
+        let Ok((ws, _)) = w_sca else { unreachable!() };
+
+        // Conservation invariant: geometric + penetration + collimator-scatter == photopeak projection total
+        // Note: projections.nii.gz is normalized by nr_proj (2.0), whereas 2D penetrate maps accumulate across projections (let's check ratio / normalization!)
+        let sum_proj: f64 = proj.iter().map(|&v| f64::from(v)).sum();
+        let sum_parts: f64 = g
+            .iter()
+            .zip(p.iter())
+            .zip(s.iter())
+            .map(|((&gv, &pv), &sv)| f64::from(gv + pv + sv))
+            .sum();
+        assert!(
+            (sum_parts - sum_proj).abs() <= 1.0e-3 * sum_proj.max(1.0),
+            "penetration partition sum ({sum_parts}) must match projection integral ({sum_proj})"
+        );
+
+        // Dominance invariant: total window counts >= scatter window counts pixel-by-pixel
+        for (&tv, &sv) in wt.iter().zip(ws.iter()) {
+            assert!(tv + 1.0e-5 >= sv && sv >= 0.0);
+        }
+    }
+
+    #[test]
+    fn cli_specialized_sources_collimators_czt_and_gpu_modes() {
+        let tmp = TempDir::new("special_modes");
+
+        // 1. Jaszczak + Pinhole + CZT + --gpu graceful fallback to CPU
+        let jasz_toml = tmp.0.join("jasz_pinhole_czt.toml");
+        assert!(fs::write(
+            &jasz_toml,
+            r#"
+[simulation]
+histories = 2_000
+seed = 7
+
+[source]
+kind = "jaszczak"
+energy_kev = 140.5
+spheres = [
+    { center_cm = [0.0, 0.0, 0.0], radii_cm = [1.5, 1.5, 1.5], activity_rel = 1.0 },
+]
+
+[phantom]
+kind = "ellipsoid"
+material = "h2o"
+half_dims_cm = [5.0, 5.0, 5.0]
+
+[collimator]
+mode = "pinhole"
+focal_length_cm = 12.0
+aperture_radius_cm = 0.25
+half_cone_deg = 30.0
+
+[detector]
+model = "czt"
+crystal = "czt"
+distance_cm = 12.0
+simulate_backscatter = false
+"#,
+        )
+        .is_ok());
+        let mut c_jasz = base_cli(jasz_toml, tmp.0.join("out_jasz"));
+        c_jasz.gpu = simind_gpu::GpuEngine::new().is_ok();
+        assert!(run_cli(&c_jasz).is_ok());
+
+        // 2. Myocardium (with defect) + FanBeam
+        let myo_toml = tmp.0.join("myo_fan.toml");
+        assert!(fs::write(
+            &myo_toml,
+            r#"
+[simulation]
+histories = 2_000
+seed = 8
+[source]
+kind = "myocardium"
+energy_kev = 140.5
+half_dims_cm = [3.0, 3.0, 4.0]
+myocard_wall_thickness_cm = 1.0
+myocard_defect_deg = [20.0, 80.0]
+[phantom]
+kind = "ellipsoid"
+material = "h2o"
+half_dims_cm = [8.0, 8.0, 8.0]
+[collimator]
+preset = "ge-legp"
+mode = "fan_beam"
+focal_length_cm = 40.0
+[detector]
+crystal = "nai"
+"#,
+        )
+        .is_ok());
+        assert!(run_cli(&base_cli(myo_toml, tmp.0.join("out_myo"))).is_ok());
+
+        // 3. Myocard (without defect) + Transmission + SlitSlat
+        let myo2_toml = tmp.0.join("myo_plain.toml");
+        assert!(fs::write(
+            &myo2_toml,
+            r#"
+[simulation]
+histories = 1_000
+seed = 9
+[source]
+kind = "myocard"
+energy_kev = 140.5
+half_dims_cm = [3.0, 3.0, 4.0]
+myocard_wall_thickness_cm = 1.0
+[phantom]
+kind = "ellipsoid"
+material = "h2o"
+half_dims_cm = [6.0, 6.0, 6.0]
+[collimator]
+mode = "slit_slat"
+focal_length_cm = 10.0
+slit_width_cm = 0.2
+slat_height_cm = 3.0
+slat_gap_cm = 0.15
+slat_septa_cm = 0.05
+[detector]
+crystal = "nai"
+"#,
+        )
+        .is_ok());
+        assert!(run_cli(&base_cli(myo2_toml, tmp.0.join("out_myo2"))).is_ok());
+
+        let trans_toml = tmp.0.join("trans.toml");
+        assert!(fs::write(
+            &trans_toml,
+            r#"
+[simulation]
+histories = 2_000
+seed = 10
+[source]
+kind = "transmission"
+energy_kev = 140.5
+half_dims_cm = [4.0, 4.0, 0.1]
+position_cm = [0.0, 0.0, -10.0]
+[phantom]
+kind = "ellipsoid"
+material = "h2o"
+half_dims_cm = [5.0, 5.0, 5.0]
+[collimator]
+preset = "ge-legp"
+[detector]
+crystal = "nai"
+distance_cm = 15.0
+"#,
+        )
+        .is_ok());
+        assert!(run_cli(&base_cli(trans_toml, tmp.0.join("out_trans"))).is_ok());
+
+        // 4. Native --gpu execution on analytical config + seed determinism check on CPU
+        let anal_toml = tmp.0.join("anal.toml");
+        assert!(fs::write(
+            &anal_toml,
+            r#"
+[simulation]
+histories = 5_000
+seed = 55
+[source]
+kind = "point"
+energy_kev = 140.5
+[phantom]
+kind = "ellipsoid"
+material = "h2o"
+half_dims_cm = [5.0, 5.0, 5.0]
+[collimator]
+preset = "ge-legp"
+[detector]
+crystal = "nai"
+"#,
+        )
+        .is_ok());
+        let out_cpu_a = tmp.0.join("out_cpu_a");
+        let out_cpu_b = tmp.0.join("out_cpu_b");
+        assert!(run_cli(&base_cli(anal_toml.clone(), out_cpu_a.clone())).is_ok());
+        assert!(run_cli(&base_cli(anal_toml.clone(), out_cpu_b.clone())).is_ok());
+        let pa = read_nifti_f32(out_cpu_a.join("projections.nii.gz"));
+        let pb = read_nifti_f32(out_cpu_b.join("projections.nii.gz"));
+        assert!(pa.is_ok() && pb.is_ok());
+        let (Ok((va, _)), Ok((vb, _))) = (pa, pb) else { unreachable!() };
+        assert_eq!(va, vb, "identical seeds must produce bit-identical projections");
+
+        let mut c_gpu = base_cli(anal_toml, tmp.0.join("out_gpu"));
+        c_gpu.gpu = simind_gpu::GpuEngine::new().is_ok();
+        assert!(run_cli(&c_gpu).is_ok());
+    }
 }
