@@ -3,9 +3,15 @@ name = "simind-cli"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "simind_cli"
+path = "src/lib.rs"
+test = false
+
 [[bin]]
 name = "simind-rs"
 path = "src/main.rs"
+test = false
 
 [lints]
 workspace = true
