@@ -196,12 +196,15 @@ fn main() -> Result<()> {
     let max_collim_mu = collimator_table
         .as_ref()
         .map_or(50.0, |t| t.lookup(spec.source.energy_kev.abs().max(20.0), 0).total);
+    let mut detector = ScintillationDetector::from_config(&cfg, &ini, energy_res_model);
     let collimator = match spec.collimator.mode.to_ascii_lowercase().as_str() {
         "pinhole" => {
-            let z_det = cfg.params.distance_to_detector_cm();
+            let z_ap = cfg.params.distance_to_detector_cm();
             let f = spec.collimator.focal_length_cm.max(1.0);
+            let z_det = z_ap + f;
+            detector.z_front_cm = z_det;
             Collimator::Pinhole(PinholeCollimator {
-                z_aperture_cm: z_det - f,
+                z_aperture_cm: z_ap,
                 z_detector_cm: z_det,
                 aperture_radius_cm: spec.collimator.aperture_radius_cm.max(0.01),
                 half_cone_rad: spec.collimator.half_cone_deg.to_radians(),
@@ -209,7 +212,7 @@ fn main() -> Result<()> {
             })
         }
         "fan_beam" | "fanbeam" => {
-            let z_det = cfg.params.distance_to_detector_cm();
+            let z_det = detector.z_front_cm;
             let l = cfg.params.collimator_thickness_cm().max(0.5);
             let r = 0.5 * cfg.params.collimator_hole_x_cm().max(0.05);
             let pitch = cfg.params.collimator_hole_x_cm() + cfg.params.collimator_septa_x_cm();
@@ -222,12 +225,14 @@ fn main() -> Result<()> {
             })
         }
         "slit_slat" | "slitslat" => {
-            let z_det = cfg.params.distance_to_detector_cm();
+            let z_slit = cfg.params.distance_to_detector_cm();
             let f = spec.collimator.focal_length_cm.max(1.0);
+            let z_det = z_slit + f;
+            detector.z_front_cm = z_det;
             let gap = spec.collimator.slat_gap_cm.max(0.01);
             let septa = spec.collimator.slat_septa_cm.max(0.0);
             Collimator::SlitSlat(SlitSlatCollimator {
-                z_slit_cm: z_det - f,
+                z_slit_cm: z_slit,
                 z_detector_cm: z_det,
                 slit_half_width_y_cm: 0.5 * spec.collimator.slit_width_cm.max(0.01),
                 slat_length_cm: spec.collimator.slat_height_cm.max(0.1),
@@ -237,7 +242,6 @@ fn main() -> Result<()> {
         }
         _ => Collimator::from_config(&cfg, &ini, max_collim_mu),
     };
-    let detector = ScintillationDetector::from_config(&cfg, &ini, energy_res_model);
     let czt_detector = if spec.detector.model.eq_ignore_ascii_case("czt") {
         Some(CztDetector {
             z_front_cm: detector.z_front_cm,
