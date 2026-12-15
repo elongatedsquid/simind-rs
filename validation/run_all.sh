@@ -11,5 +11,5 @@ cargo test --workspace
 echo "[2/3] Building release binary..."
 cargo build --release --bin simind-rs
 
-echo "[3/3] Running full 54-check scientific parity suite (CPU 1T, CPU MT, GPU)..."
+echo "[3/3] Running full 77-check statistical, mathematical, physical & code parity suite..."
 python3 validation/validate_parity.py "$@"

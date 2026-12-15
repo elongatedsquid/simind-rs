@@ -11,3 +11,4 @@
 *.mhd
 *.lmf
 *.nrm
+!validation/oracle/*
