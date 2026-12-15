@@ -108,7 +108,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `thickness_cm` | `f64` | `0.953` | Crystal thickness along Z (cm). |
 | `half_length_x_cm` | `f64` | `25.0` | Half-length along X (cm), or crystal radius when `half_width_y_cm == 0.0`. |
 | `half_width_y_cm` | `f64` | `0.0` | Half-width along Y (cm). Set to `0.0` for a circular detector of radius `half_length_x_cm`. |
-| `distance_cm` | `f64` | `25.0` | Distance from phantom origin `(0, 0, 0)` to the crystal front face along `+Z` (cm). |
+| `distance_cm` | `f64` | `25.0` | Distance from phantom origin `(0, 0, 0)` to the collimator entrance face along `+Z` (cm), matching SIMIND Index 12 (crystal front face sits at `distance_cm + collimator.thickness_cm + collimator.gap_cm`, or `distance_cm` when `collimator.mode = "none"`). |
 | `cover_material` | `string?` | *(none)* | Optional entrance cover material (e.g. `"al"`). Active when set and `cover_thickness_cm > 0.0`. |
 | `cover_thickness_cm` | `f64` | `0.0` | Protective cover thickness in front of the crystal (cm). |
 | `backscatter_material` | `string?` | `"pmt"` | Backscatter compartment material behind the crystal (e.g. `"pmt"`, `"pyrex"`). |

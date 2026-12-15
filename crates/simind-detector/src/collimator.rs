@@ -76,8 +76,10 @@ impl AnalyticalCollimator {
         let p = &cfg.params;
         let length_cm = p.collimator_thickness_cm().max(1.0e-6);
         let gap_cm = p.collimator_to_detector_gap_cm();
-        let z_detector_cm = p.distance_to_detector_cm();
-        let z_collimator_front_cm = z_detector_cm - length_cm - gap_cm;
+        // SIMIND Index 12 (`Distance to det`) is the distance from phantom origin to the
+        // collimator entrance face; the crystal front face sits behind the collimator + gap.
+        let z_collimator_front_cm = p.distance_to_detector_cm();
+        let z_detector_cm = z_collimator_front_cm + length_cm + gap_cm;
 
         let dx = p.collimator_hole_x_cm();
         let dy = p.collimator_hole_y_cm();

@@ -68,8 +68,15 @@ impl ScintillationDetector {
             0.0
         };
         let spatial_sigma_cm = fwhm_spatial_cm * FWHM_TO_SIGMA;
+        let z_front_cm = if cfg.flags.use_collimator() {
+            p.distance_to_detector_cm()
+                + p.collimator_thickness_cm()
+                + p.collimator_to_detector_gap_cm()
+        } else {
+            p.distance_to_detector_cm()
+        };
         Self {
-            z_front_cm: p.distance_to_detector_cm(),
+            z_front_cm,
             thickness_z_cm: p.detector_thickness_z_cm(),
             half_length_x_cm: p.detector_length_x_cm(),
             half_width_y_cm: if dety > 0.0 { Some(dety) } else { None },

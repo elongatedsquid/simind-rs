@@ -40,9 +40,9 @@ impl MonteCarloCollimator {
         let p = &cfg.params;
         let length = p.collimator_thickness_cm().max(1.0e-6);
         let gap = p.collimator_to_detector_gap_cm();
-        let z_detector_cm = p.distance_to_detector_cm();
-        let z_back_cm = z_detector_cm - gap;
-        let z_front_cm = z_back_cm - length;
+        let z_front_cm = p.distance_to_detector_cm();
+        let z_back_cm = z_front_cm + length;
+        let z_detector_cm = z_back_cm + gap;
 
         let hole_x_cm = p.collimator_hole_x_cm();
         let hole_y_cm = if p.collimator_hole_y_cm() > 0.0 {
