@@ -1085,7 +1085,7 @@ impl GpuEngine {
         let summary = SimulationSummary {
             input_name: opts.input_name.clone(),
             output_name: opts.output_name.clone(),
-            total_histories: total_histories_per_proj * (nr_proj as u64),
+            total_histories: total_histories_per_proj,
             detector_hits: total_hits,
             elapsed_secs,
             acceptance_angle_deg: ctx.collimator.acceptance_angle_deg(),
@@ -1362,47 +1362,48 @@ mod tests {
         let map_err = GpuError::from(wgpu::BufferAsyncError);
         assert!(map_err.to_string().contains("readback buffer"));
 
-        for candidate in [
+        for gpu in [
             pollster::block_on(GpuEngine::new_with_options(
                 wgpu::Backends::empty(),
                 wgpu::Limits::default(),
             )),
             GpuEngine::new(),
-        ] {
-            if let Ok(gpu) = candidate {
-                // Impossible device limits -> RequestDevice error
-                let bad_limits = wgpu::Limits {
-                    max_bind_groups: u32::MAX,
-                    ..wgpu::Limits::default()
-                };
-                let bad_dev = pollster::block_on(GpuEngine::new_with_options(
-                    wgpu::Backends::PRIMARY,
-                    bad_limits,
-                ));
-                assert!(matches!(bad_dev, Err(GpuError::RequestDevice(_))));
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // Impossible device limits -> RequestDevice error
+            let bad_limits = wgpu::Limits {
+                max_bind_groups: u32::MAX,
+                ..wgpu::Limits::default()
+            };
+            let bad_dev = pollster::block_on(GpuEngine::new_with_options(
+                wgpu::Backends::PRIMARY,
+                bad_limits,
+            ));
+            assert!(matches!(bad_dev, Err(GpuError::RequestDevice(_))));
 
-                // Valid readback buffer round-trip + destroyed readback buffer error without panic
-                let ok_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ok-readback"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                let ok_res = read_u32_buffer(&gpu.device, &ok_buf);
-                assert_eq!(ok_res.ok(), Some(vec![0_u32; 4]));
+            // Valid readback buffer round-trip + destroyed readback buffer error without panic
+            let ok_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ok-readback"),
+                size: 16,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let ok_res = read_u32_buffer(&gpu.device, &ok_buf);
+            assert_eq!(ok_res.ok(), Some(vec![0_u32; 4]));
 
-                gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let dead_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("dead-readback"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                dead_buf.destroy();
-                let read_res = read_u32_buffer(&gpu.device, &dead_buf);
-                let _ = pollster::block_on(gpu.device.pop_error_scope());
-                assert!(read_res.is_err());
-            }
+            gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let dead_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dead-readback"),
+                size: 16,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            dead_buf.destroy();
+            let read_res = read_u32_buffer(&gpu.device, &dead_buf);
+            let _ = pollster::block_on(gpu.device.pop_error_scope());
+            assert!(read_res.is_err());
         }
     }
 }

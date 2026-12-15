@@ -255,6 +255,7 @@ extra_windows = [
     };
     let cpu = run_simulation(&ctx, &opts);
     let gpu_out = gpu.run_simulation(&ctx, &opts)?;
+    assert_eq!(gpu_out.summary.total_histories, cpu.summary.total_histories);
 
     let rel_sens = (gpu_out.summary.sensitivity_cps_mbq - cpu.summary.sensitivity_cps_mbq).abs()
         / cpu.summary.sensitivity_cps_mbq;
@@ -370,6 +371,7 @@ energy_window_high_kev = 400.0
     };
     let cpu = run_simulation(&ctx, &opts);
     let gpu_out = gpu.run_simulation(&ctx, &opts)?;
+    assert_eq!(gpu_out.summary.total_histories, cpu.summary.total_histories);
 
     let rel_sens = (gpu_out.summary.sensitivity_cps_mbq - cpu.summary.sensitivity_cps_mbq).abs()
         / cpu.summary.sensitivity_cps_mbq;
