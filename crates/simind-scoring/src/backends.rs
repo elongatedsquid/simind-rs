@@ -169,3 +169,73 @@ impl LukeScorer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn penetrate_std_error_pileup_pix_spectra_and_luke_conservation_invariants() {
+        // 1. PenetrateScorer: additive merge & partition conservation
+        let mut pen_a = PenetrateScorer::new(4, 4);
+        let mut pen_b = PenetrateScorer::new(4, 4);
+        pen_a.record(1, 2, 3.0, 0);
+        pen_a.record(1, 2, 1.5, 1);
+        pen_b.record(1, 2, 0.5, 2);
+        pen_a.merge(&pen_b);
+        let sum_parts =
+            pen_a.geometric[[1, 2]] + pen_a.penetrated[[1, 2]] + pen_a.scattered[[1, 2]];
+        assert!((sum_parts - 5.0).abs() < 1e-12);
+
+        // 2. StdErrorScorer: sqrt(sum w^2) == sqrt(N) for N unit-weight events
+        let mut se_a = StdErrorScorer::new(2, 2);
+        let mut se_b = StdErrorScorer::new(2, 2);
+        for _ in 0..5 {
+            se_a.record(0, 1, 1.0);
+        }
+        for _ in 0..4 {
+            se_b.record(0, 1, 1.0);
+        }
+        se_a.merge(&se_b);
+        let map = se_a.std_error_map();
+        assert!((se_a.sum_w[[0, 1]] - 9.0).abs() < 1e-12);
+        assert!((map[[0, 1]] - 3.0).abs() < 1e-12);
+
+        // 3. PileupScorer: paralyzable survival exp(-R * tau) & event counter merge
+        let mut pu_a = PileupScorer::new(2.0e-6, 500_000.0);
+        pu_a.total_events = 10;
+        pu_a.piled_events = 3;
+        let mut pu_b = PileupScorer::new(2.0e-6, 500_000.0);
+        pu_b.total_events = 5;
+        pu_b.piled_events = 2;
+        pu_a.merge(&pu_b);
+        assert_eq!(pu_a.total_events, 15);
+        assert_eq!(pu_a.piled_events, 5);
+        assert!((pu_a.survival_fraction() - (-1.0_f64).exp()).abs() < 1e-12);
+
+        // 4. PixSpectraScorer: channel binning, out-of-range & zero-width guards, and merge
+        let mut zero_ps = PixSpectraScorer::new(2, 2, 8, 0.0);
+        zero_ps.record(0, 0, 5.0, 1.0);
+        assert_eq!(zero_ps.spectra.sum(), 0.0);
+
+        let mut ps_a = PixSpectraScorer::new(2, 2, 8, 10.0);
+        let mut ps_b = PixSpectraScorer::new(2, 2, 8, 10.0);
+        ps_a.record(0, 0, -5.0, 9.0);
+        ps_a.record(0, 0, 999.0, 9.0);
+        ps_a.record(1, 1, 25.0, 2.5);
+        ps_b.record(1, 1, 28.0, 1.5);
+        ps_a.merge(&ps_b);
+        assert!((ps_a.spectra[[1, 1, 2]] - 4.0).abs() < 1e-12);
+        assert!((ps_a.spectra.sum() - 4.0).abs() < 1e-12);
+
+        // 5. LukeScorer: radial hypot binning, out-of-bounds guard, and merge
+        let mut lk_a = LukeScorer::new(5, 1.0);
+        let mut lk_b = LukeScorer::new(5, 1.0);
+        lk_a.record(3.0, 4.0, 9.0); // r = 5.0 -> idx = 5 (out of bounds)
+        lk_a.record(0.6, 0.8, 2.0); // r = 1.0 -> idx = 1
+        lk_b.record(0.0, 1.5, 3.0); // r = 1.5 -> idx = 1
+        lk_a.merge(&lk_b);
+        assert!((lk_a.radial_bins[1] - 5.0).abs() < 1e-12);
+        assert!((lk_a.radial_bins.iter().sum::<f64>() - 5.0).abs() < 1e-12);
+    }
+}

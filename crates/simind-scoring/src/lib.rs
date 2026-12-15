@@ -33,3 +33,20 @@ pub trait Scorer: Send {
 pub struct NullScorer;
 
 impl Scorer for NullScorer {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DVec3;
+
+    #[test]
+    fn null_scorer_lifecycle_hooks_are_noops() {
+        let mut s = NullScorer;
+        let p = Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0);
+        s.on_phantom_interact(&p);
+        s.on_forced_emit(&p);
+        s.on_detector_entry(&p);
+        s.on_crystal_interact(&p);
+        s.merge(NullScorer);
+    }
+}

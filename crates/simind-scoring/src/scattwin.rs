@@ -65,7 +65,10 @@ impl ScattWinScorer {
 
     /// Write per-window NIfTI-1 volumes (`<out_dir>/window_N_total.nii.gz` and `window_N_scatter.nii.gz`).
     pub fn write_window_nifti(&self, out_dir: impl AsRef<Path>) -> simind_io::Result<()> {
-        let out_dir = out_dir.as_ref();
+        self.write_window_nifti_path(out_dir.as_ref())
+    }
+
+    fn write_window_nifti_path(&self, out_dir: &Path) -> simind_io::Result<()> {
         let (nw, nj, ni) = self.total_proj.dim();
         let spacing = [self.pixel_size_cm, self.pixel_size_cm, self.pixel_size_cm];
         for w in 0..nw {
@@ -85,5 +88,52 @@ impl ScattWinScorer {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simind_io::read_nifti_f32;
+
+    #[test]
+    fn scattwin_primary_scatter_ordering_merge_and_nifti_export() {
+        let mut cfg = SimConfig::default();
+        let _ = cfg.params.set(28, 1.0);
+        let _ = cfg.params.set(76, 4.0);
+        let _ = cfg.params.set(77, 4.0);
+        let wins = vec![
+            EnergyWindow { lower_kev: 126.0, upper_kev: 154.0, scatter_flag: 0 },
+            EnergyWindow { lower_kev: 100.0, upper_kev: 125.0, scatter_flag: 1 },
+        ];
+        let mut sw_a = ScattWinScorer::new(wins.clone(), &cfg);
+        let mut sw_b = ScattWinScorer::new(wins, &cfg);
+
+        // Out-of-bounds XY and out-of-window energy are ignored
+        sw_a.record_hit(140.0, [99.0, 0.0], 5.0, 0);
+        sw_a.record_hit(50.0, [0.1, 0.1], 5.0, 0);
+
+        // Primary hit adds only to total_proj; scattered hit adds to both total_proj and scatter_proj
+        sw_a.record_hit(140.0, [0.1, 0.1], 3.0, 0);
+        sw_b.record_hit(140.0, [0.1, 0.1], 2.0, 1);
+        sw_b.record_hit(115.0, [0.1, 0.1], 1.5, 2);
+        sw_a.merge(&sw_b);
+
+        assert!((sw_a.total_proj[[0, 2, 2]] - 5.0).abs() < 1e-12);
+        assert!((sw_a.scatter_proj[[0, 2, 2]] - 2.0).abs() < 1e-12);
+        assert!(sw_a.scatter_proj.iter().zip(&sw_a.total_proj).all(|(s, t)| s <= t));
+
+        let tmp_dir = std::env::temp_dir().join("simind_rs_sw_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        assert!(sw_a.write_window_nifti(&tmp_dir).is_ok());
+        assert!(read_nifti_f32(tmp_dir.join("window_1_total.nii.gz"))
+            .is_ok_and(|(t1, _)| (t1[[0, 2, 2]] - 5.0).abs() < 1e-5));
+
+        // Failure writing total file & failure writing scatter file
+        assert!(sw_a.write_window_nifti(tmp_dir.join("missing_subdir")).is_err());
+        let partial_dir = tmp_dir.join("partial");
+        let _ = std::fs::create_dir_all(partial_dir.join("window_1_scatter.nii.gz"));
+        assert!(sw_a.write_window_nifti(&partial_dir).is_err());
     }
 }

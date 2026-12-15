@@ -49,10 +49,9 @@ impl CollimForcedScorer {
                 ksum += g;
             }
         }
-        if ksum > 0.0 {
-            for v in &mut kernel {
-                v.re /= ksum;
-            }
+        let inv_ksum = ksum.recip();
+        for v in &mut kernel {
+            v.re *= inv_ksum;
         }
 
         let mut data: Vec<Complex<f64>> = self
@@ -116,9 +115,20 @@ mod tests {
     #[test]
     fn fft_2d_gaussian_convolution_preserves_total_counts() {
         let mut sc = CollimForcedScorer::new(32, 32);
-        sc.image[[16, 16]] = 100.0;
+        sc.image[[16, 16]] = 60.0;
+        let mut sc2 = CollimForcedScorer::new(32, 32);
+        sc2.image[[16, 16]] = 40.0;
+        sc.merge(&sc2);
+
+        // Zero/negative sigma or empty matrix returns exact unmodified image
+        assert_eq!(sc.convolve_gaussian_2d(0.0), sc.image);
+        assert_eq!(CollimForcedScorer::new(0, 0).convolve_gaussian_2d(2.0).len(), 0);
+
         let blurred = sc.convolve_gaussian_2d(2.0);
         assert!((blurred.sum() - 100.0).abs() < 1e-9);
         assert!(blurred[[16, 16]] < 100.0 && blurred[[16, 16]] > 0.0);
+        // Isotropy invariant: 4 axial neighbors at distance 1 pixel must be identical
+        assert!((blurred[[16, 17]] - blurred[[17, 16]]).abs() < 1e-12);
+        assert!((blurred[[16, 15]] - blurred[[15, 16]]).abs() < 1e-12);
     }
 }

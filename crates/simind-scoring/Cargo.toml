@@ -11,3 +11,6 @@ simind-core.workspace = true
 simind-io.workspace = true
 ndarray.workspace = true
 rustfft.workspace = true
+
+[dev-dependencies]
+glam.workspace = true

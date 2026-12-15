@@ -1,7 +1,7 @@
 //! Event-by-event listmode scoring with structured CSV output.
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::fmt::Write as _;
+use std::fs;
 use std::path::Path;
 
 /// Single listmode detection event.
@@ -59,20 +59,15 @@ impl ListmodeScorer {
 
     /// Write events as standard self-describing CSV (`listmode.csv`).
     pub fn write_csv(&self, path: impl AsRef<Path>) -> simind_io::Result<()> {
-        let path = path.as_ref();
-        let file = File::create(path).map_err(|source| simind_io::IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let mut w = BufWriter::new(file);
-        writeln!(w, "x_cm,y_cm,energy_kev,weight,proj_index,scatter_order,collimator_flag,is_xray")
-            .map_err(|source| simind_io::IoError::WriteFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        self.write_csv_path(path.as_ref())
+    }
+
+    fn write_csv_path(&self, path: &Path) -> simind_io::Result<()> {
+        let mut out = String::with_capacity(self.events.len() * 56 + 80);
+        out.push_str("x_cm,y_cm,energy_kev,weight,proj_index,scatter_order,collimator_flag,is_xray\n");
         for ev in &self.events {
-            writeln!(
-                w,
+            let _ = writeln!(
+                out,
                 "{:.5},{:.5},{:.3},{:.6e},{},{},{},{}",
                 ev.x_cm,
                 ev.y_cm,
@@ -82,15 +77,37 @@ impl ListmodeScorer {
                 ev.scatter_order,
                 ev.collimator_flag,
                 u8::from(ev.is_xray),
-            )
-            .map_err(|source| simind_io::IoError::WriteFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            );
         }
-        w.flush().map_err(|source| simind_io::IoError::WriteFile {
+        fs::write(path, out).map_err(|source| simind_io::IoError::WriteFile {
             path: path.to_path_buf(),
             source,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listmode_record_clamping_merge_and_csv_roundtrip() {
+        let mut a = ListmodeScorer::new();
+        let mut b = ListmodeScorer::new();
+        a.record(1.25, -2.5, 140.5, 0.75, 0, 999, 1, false);
+        b.record(0.0, 0.5, 74.2, 0.25, 3, 2, 200, true);
+        a.merge(b);
+        assert_eq!(a.events.len(), 2);
+        assert_eq!(a.events[0].scatter_order, 255);
+        assert_eq!(a.events[1].collimator_flag, 127);
+
+        let tmp_dir = std::env::temp_dir().join("simind_rs_lm_test");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let csv_p = tmp_dir.join("listmode.csv");
+        assert!(a.write_csv(&csv_p).is_ok());
+        let txt = fs::read_to_string(&csv_p).unwrap_or_default();
+        assert_eq!(txt.lines().count(), 3);
+        assert!(txt.contains(",255,1,0") && txt.contains(",2,127,1"));
+        assert!(a.write_csv(tmp_dir.join("no_dir/listmode.csv")).is_err());
     }
 }

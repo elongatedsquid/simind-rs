@@ -1332,6 +1332,7 @@ dependencies = [
 name = "simind-scoring"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "ndarray",
  "rustfft",
  "simind-core",
