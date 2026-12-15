@@ -28,7 +28,7 @@ validation/
 
 ## Quickstart
 
-Run everything (Clippy `--all-targets -D warnings`, 76 Rust unit/integration/GPU/CLI tests at 100.00% `cargo-llvm-cov` line & function coverage across all 34 source files, release build, and all 77 scientific/statistical/code checks + 12-panel PNG):
+Run everything (Clippy `--all-targets -D warnings`, 76 Rust unit/integration/GPU/CLI tests at 100.00% `cargo-llvm-cov` line & function coverage across all 35 source files, release build, and all 77 scientific/statistical/code checks + 12-panel PNG):
 
 ```bash
 ./validation/run_all.sh
@@ -44,7 +44,7 @@ python3 validation/validate_parity.py --no-plots
 
 ## What Is Verified (153 Total Automated Checks, 100.00% Line & Function Coverage)
 
-- **76 Rust Workspace Tests (`cargo test --workspace`, `8,874 / 8,874` lines = 100.00%, `533 / 533` functions = 100.00%):** fast-math & `const fn` LUT accuracy, degree-7 Chebyshev `f32x8` SIMD kernels, $SO(3)$ rotation & polar-singularity invariants, unbiased cone importance-sampling weights, Klein-Nishina normalization & inverse-CDF moments, Rayleigh $q$-CDF & single/multi-element K-X-rays, exact ray-surface hit equations, 3D Amanatides-Woo DDA & macro-voxel Woodcock optical-depth inverse identities, MC collimator hexagonal/square/circular lattice hole IDs & septal-penetration partitioning, CZT Hecht/CIE, Jaszczak/Myocard/DynamicTAC, FFT PSF count conservation, NIfTI/MHD/TOML/`physics.pack` round-trips & NaN/corruption rejection, CLI end-to-end workflows, deterministic seed reproducibility, and CPU-vs-GPU parity across analytical, 3D voxel SPECT, Dual/None/MC collimators, and I-131 runs.
+- **76 Rust Workspace Tests (`cargo test --workspace`, `8,528 / 8,528` lines = 100.00%, `524 / 524` functions = 100.00%, `11,952 / 11,976` regions = 99.80%):** fast-math & `const fn` LUT accuracy, degree-7 Chebyshev `f32x8` SIMD kernels, $SO(3)$ rotation & polar-singularity invariants, unbiased cone importance-sampling weights, Klein-Nishina normalization & inverse-CDF moments, Rayleigh $q$-CDF & single/multi-element K-X-rays, exact ray-surface hit equations, 3D Amanatides-Woo DDA & macro-voxel Woodcock optical-depth inverse identities, MC collimator hexagonal/square/circular lattice hole IDs & septal-penetration partitioning, CZT Hecht/CIE, Jaszczak/Myocard/DynamicTAC, FFT PSF count conservation, NIfTI/MHD/TOML/`physics.pack` round-trips & NaN/corruption rejection, CLI library + binary end-to-end workflows, deterministic seed reproducibility, and CPU-vs-GPU parity across analytical, 3D voxel SPECT, Dual/None/MC collimators, native GPU `penetrate` & `std_error` scorers, and I-131 runs.
 - **77 Statistical, Mathematical, Physical & Code Checks (`validate_parity.py` + 12-Panel PNG):**
   1. **All 14 Fortran `simind.res` Metrics (CPU 1T, CPU MT, GPU):** `AcceptanceAngle`, `Sensitivity` (`cps/MBq` & `cpm/µCi`), `CountRate` (E-window & spectrum), `Efficiency` (spectrum & E-window), `MaxValue` (spectrum & projection), `Scatter/Primary`, `Scatter/Total`, and `Scatter orders 1/2/3 (%)`.
   2. **512-Channel Energy Spectrum & Klein-Nishina Landmarks:** Full-spectrum $L_2$, Pearson $R^2 > 0.9986$, photopeak FWHM, $180^\circ$ backscatter peak (`92.2 keV`), and Compton edge valley (`47.8 keV`).

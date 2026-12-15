@@ -26,6 +26,7 @@ simind-rs <INPUT_TOML> [OPTIONS]
 | `--seed <U64>` | — | `u64` | `[simulation].seed` | Override the master PRNG seed (`xoshiro256++`). |
 | `--histories <N>` | `-n` | `u64` | `[simulation].histories` | Override total photon histories per projection. |
 | `--mhd` | — | `bool` | `false` | Also export ITK MetaImage (`projections.mhd` + `projections.raw`). |
+| `--gpu` | — | `bool` | `false` | Execute on the GPU via `wgpu` (Vulkan / Metal / DX12), including native GPU `extra_windows`, `penetrate`, `std_error`, and `pileup_dead_time_us` scoring (falls back automatically to multi-core CPU for CPU-only modes such as `listmode`, `czt`, or specialized pinhole/Jaszczak geometries). |
 
 ---
 
@@ -154,8 +155,8 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `energy_window_high_kev` | `f64` | `154.0` | Primary photopeak window upper bound (keV). |
 | `extra_windows` | `Array<Table>` | `[]` | Optional list of additional energy windows (`{ lower_kev, upper_kev, scatter_flag }`) for multi-window scatter scoring. Each window writes `window_N_total.nii.gz` and `window_N_scatter.nii.gz`. |
 | `listmode` | `bool` | `false` | Write event-by-event list-mode output (`listmode.csv`). |
-| `std_error` | `bool` | `false` | Write pixel-wise Monte Carlo standard error volume (`std_error.nii.gz`). |
-| `penetrate` | `bool` | `false` | Write geometric / septal-penetration / septal-scatter split volumes (`penetrate_geom.nii.gz`, `penetrate_pen.nii.gz`, `penetrate_scat.nii.gz`). |
+| `std_error` | `bool` | `false` | Write pixel-wise Monte Carlo standard error volume (`std_error.nii.gz`, supported natively on both CPU and `--gpu`). |
+| `penetrate` | `bool` | `false` | Write geometric / septal-penetration / septal-scatter split volumes (`penetrate_geom.nii.gz`, `penetrate_pen.nii.gz`, `penetrate_scat.nii.gz`, supported natively on both CPU and `--gpu`). |
 | `pileup_dead_time_us` | `f64` | `0.0` | Paralyzable dead-time resolving time in microseconds (`> 0.0` reports dead-time survival fraction). |
 
 ---
@@ -194,6 +195,9 @@ Running `simind-rs sim.toml -o out/` creates:
 | `out/projections.nii.gz` | NIfTI-1 (`f32`) | 3D projection stack `(num_projections, matrix_j, matrix_i)` with `pixdim` set to `pixel_size_cm * 10` mm. |
 | `out/projections.mhd` + `.raw` | MetaImage | Written when `--mhd` is passed (compatible with ITK / SimpleITK / 3D Slicer / OpenGATE). |
 | `out/window_N_total.nii.gz` & `window_N_scatter.nii.gz` | NIfTI-1 (`f32`) | Written for each entry in `[scoring].extra_windows`. |
+| `out/std_error.nii.gz` | NIfTI-1 (`f32`) | Pixel-wise standard error $\sqrt{\sum w^2}$ volume when `[scoring].std_error = true` (CPU & `--gpu`). |
+| `out/penetrate_{geom,pen,scat}.nii.gz` | NIfTI-1 (`f32`) | Geometric, septal-penetration, and collimator-scatter projection components when `[scoring].penetrate = true` (CPU & `--gpu`). |
+| `out/listmode.csv` | CSV | Event-by-event detections when `[scoring].listmode = true` (CPU). |
 
 ---
 
