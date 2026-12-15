@@ -2,19 +2,20 @@
 
 use simind_engine::{run_simulation, RunOptions, SimulationContext};
 use simind_io::{PhysicsDatabase, SimSpec};
+use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
 #[test]
-fn simind_toml_benchmark_matches_golden_oracle() {
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+fn simind_toml_benchmark_matches_golden_oracle() -> Result<(), Box<dyn Error>> {
+    let db = PhysicsDatabase::embedded()?;
     let spec_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/simind.toml");
-    let spec = SimSpec::from_file(&spec_path).expect("parse examples/simind.toml");
-    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+    let spec = SimSpec::from_file(&spec_path)?;
+    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db)?;
 
-    let phantom_tbl = db.material(&spec.phantom.material).expect("h2o");
-    let crystal_tbl = db.material(&spec.detector.crystal).expect("nai");
-    let bs_tbl = db.material("pmt").expect("pmt");
+    let phantom_tbl = db.material(&spec.phantom.material)?;
+    let crystal_tbl = db.material(&spec.detector.crystal)?;
+    let bs_tbl = db.material("pmt")?;
 
     let ctx = Arc::new(SimulationContext::new(
         cfg,
@@ -62,4 +63,5 @@ fn simind_toml_benchmark_matches_golden_oracle() {
         "scatter/primary = {}",
         s.scatter_to_primary
     );
+    Ok(())
 }

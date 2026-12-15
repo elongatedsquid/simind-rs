@@ -2,21 +2,24 @@
 
 use simind_engine::{run_simulation, RunOptions, SimulationContext};
 use simind_io::{PhysicsDatabase, SimSpec};
+use std::error::Error;
 use std::sync::Arc;
 
+type TestResult = Result<(), Box<dyn Error>>;
+
 #[test]
-fn deterministic_seed_reproducibility_on_benchmark() {
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+fn deterministic_seed_reproducibility_on_benchmark() -> TestResult {
+    let db = PhysicsDatabase::embedded()?;
     let spec = SimSpec::default();
-    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db)?;
 
     let ctx = Arc::new(SimulationContext::new(
         cfg,
         ini,
-        db.material("h2o").expect("h2o"),
-        db.material("nai").expect("nai"),
+        db.material("h2o")?,
+        db.material("nai")?,
         None,
-        Some(db.material("pmt").expect("pmt")),
+        Some(db.material("pmt")?),
         erf,
     ));
 
@@ -35,20 +38,21 @@ fn deterministic_seed_reproducibility_on_benchmark() {
         (out1.summary.sensitivity_cps_mbq - out2.summary.sensitivity_cps_mbq).abs() < 1e-12,
         "non-deterministic sensitivity"
     );
+    Ok(())
 }
 
 #[test]
-fn collimator_preset_suite_runs_cleanly() {
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
-    let h2o = db.material("h2o").expect("h2o");
-    let nai = db.material("nai").expect("nai");
-    let pmt = db.material("pmt").expect("pmt");
+fn collimator_preset_suite_runs_cleanly() -> TestResult {
+    let db = PhysicsDatabase::embedded()?;
+    let h2o = db.material("h2o")?;
+    let nai = db.material("nai")?;
+    let pmt = db.material("pmt")?;
 
     for preset in ["ge-lehr", "ge-legp", "ge-megp", "ge-hegp"] {
         let mut spec = SimSpec::default();
         spec.collimator.preset = Some(preset.to_owned());
         spec.simulation.histories = 15_000;
-        let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+        let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db)?;
 
         let ctx = Arc::new(SimulationContext::new(
             cfg,
@@ -75,4 +79,5 @@ fn collimator_preset_suite_runs_cleanly() {
             out.summary.detector_hits
         );
     }
+    Ok(())
 }

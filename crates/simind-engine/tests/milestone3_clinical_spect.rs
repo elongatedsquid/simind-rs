@@ -1,4 +1,4 @@
-//! Voxel SPECT + multi-window NIfTI scoring + Monte Carlo collimator integration tests.
+//! Voxel SPECT + multi-window `NIfTI` scoring + Monte Carlo collimator integration tests.
 
 use glam::DVec3;
 use ndarray::Array3;
@@ -7,11 +7,14 @@ use simind_detector::{Collimator, ScintillationDetector};
 use simind_engine::{run_simulation, PhantomModel, RunOptions, SimulationContext, SourceModel};
 use simind_io::{read_nifti_f32, write_nifti_f32, PhysicsDatabase, SimSpec};
 use simind_physics::{IsotopeSampler, SpectOrbit, VoxelPhantom, VoxelSource};
+use std::error::Error;
 use std::sync::Arc;
 
+type TestResult = Result<(), Box<dyn Error>>;
+
 #[test]
-fn voxel_nifti_spect_and_scattwin_run_cleanly() {
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+fn voxel_nifti_spect_and_scattwin_run_cleanly() -> TestResult {
+    let db = PhysicsDatabase::embedded()?;
     let mut spec = SimSpec::default();
     spec.simulation.histories = 15_000;
     spec.orbit.spect_mode = true;
@@ -29,7 +32,7 @@ fn voxel_nifti_spect_and_scattwin_run_cleanly() {
         },
     ];
 
-    let (cfg, ini, erf, wins) = spec.to_engine_configs(&db).expect("lower spec");
+    let (cfg, ini, erf, wins) = spec.to_engine_configs(&db)?;
 
     // Build synthetic 16x16x16 water cylinder + central hot sphere and round-trip via NIfTI
     let mut density = Array3::<f32>::zeros((16, 16, 16));
@@ -51,21 +54,21 @@ fn voxel_nifti_spect_and_scattwin_run_cleanly() {
     }
 
     let tmp = std::env::temp_dir().join("simind_rs_voxel_test");
-    std::fs::create_dir_all(&tmp).expect("mkdir");
+    std::fs::create_dir_all(&tmp)?;
     let spacing = [1.0, 1.0, 1.0];
     let dens_path = tmp.join("density.nii.gz");
     let act_path = tmp.join("activity.nii.gz");
-    write_nifti_f32(&dens_path, &density, spacing).expect("write density");
-    write_nifti_f32(&act_path, &activity, spacing).expect("write activity");
+    write_nifti_f32(&dens_path, &density, spacing)?;
+    write_nifti_f32(&act_path, &activity, spacing)?;
 
-    let (dens_loaded, sp_d) = read_nifti_f32(&dens_path).expect("read density");
-    let (act_loaded, sp_a) = read_nifti_f32(&act_path).expect("read activity");
+    let (dens_loaded, sp_d) = read_nifti_f32(&dens_path)?;
+    let (act_loaded, sp_a) = read_nifti_f32(&act_path)?;
 
-    let phantom_tbl = db.material("h2o").expect("h2o");
-    let bone_tbl = db.material("bone").expect("bone");
-    let crystal_tbl = db.material("nai").expect("nai");
-    let bs_tbl = db.material("pmt").expect("pmt");
-    let tc99m = db.isotope("tc99m").expect("tc99m");
+    let phantom_tbl = db.material("h2o")?;
+    let bone_tbl = db.material("bone")?;
+    let crystal_tbl = db.material("nai")?;
+    let bs_tbl = db.material("pmt")?;
+    let tc99m = db.isotope("tc99m")?;
 
     let orbit = SpectOrbit::from_config(&cfg);
     let collimator = Collimator::from_config(&cfg, &ini, 50.0);
@@ -111,24 +114,25 @@ fn voxel_nifti_spect_and_scattwin_run_cleanly() {
     let out = run_simulation(&ctx, &opts);
     assert_eq!(out.projections.dim().0, 4);
     assert!(out.summary.detector_hits > 1_000);
-    let sw = out.scattwin.as_ref().expect("scattwin active");
+    let sw = out.scattwin.as_ref().ok_or("scattwin active")?;
     assert!(sw.total_proj.sum() > 0.0);
-    sw.write_window_nifti(&tmp).expect("write window nifti");
+    sw.write_window_nifti(&tmp)?;
     assert!(tmp.join("window_1_total.nii.gz").exists());
+    Ok(())
 }
 
 #[test]
-fn monte_carlo_collimator_transmits_photons() {
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+fn monte_carlo_collimator_transmits_photons() -> TestResult {
+    let db = PhysicsDatabase::embedded()?;
     let mut spec = SimSpec::default();
     spec.collimator.mode = "monte_carlo".to_owned();
     spec.simulation.histories = 20_000;
-    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db)?;
 
-    let phantom_tbl = db.material("h2o").expect("h2o");
-    let crystal_tbl = db.material("nai").expect("nai");
-    let col_tbl = db.material("pb_sb2").expect("pb_sb2");
-    let bs_tbl = db.material("pmt").expect("pmt");
+    let phantom_tbl = db.material("h2o")?;
+    let crystal_tbl = db.material("nai")?;
+    let col_tbl = db.material("pb_sb2")?;
+    let bs_tbl = db.material("pmt")?;
 
     let mut ctx = SimulationContext::new(
         cfg.clone(),
@@ -153,4 +157,5 @@ fn monte_carlo_collimator_transmits_photons() {
 
     let out = run_simulation(&Arc::new(ctx), &opts);
     assert!(out.summary.detector_hits > 500, "MC collimator hits = {}", out.summary.detector_hits);
+    Ok(())
 }

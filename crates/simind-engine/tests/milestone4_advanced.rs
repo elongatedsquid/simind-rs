@@ -11,15 +11,18 @@ use simind_engine::{PhantomModel, RunOptions, SimulationContext, SourceModel, ru
 use simind_io::{PhysicsDatabase, SimSpec};
 use simind_physics::{AnalyticalPhantom, IsotopeSampler, JaszczakSource, SpectOrbit};
 use simind_scoring::{ListmodeScorer, LukeScorer, PenetrateScorer, PixSpectraScorer, StdErrorScorer};
+use std::error::Error;
 use std::sync::Arc;
 
+type TestResult = Result<(), Box<dyn Error>>;
+
 #[test]
-fn jaszczak_spheres_simulation_runs_and_scores() {
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
+fn jaszczak_spheres_simulation_runs_and_scores() -> TestResult {
+    let db = PhysicsDatabase::embedded()?;
     let mut spec = SimSpec::default();
     spec.orbit.spect_mode = true;
     spec.orbit.num_projections = 2;
-    let (cfg, ini_cfg, _erf, _wins) = spec.to_engine_configs(&db).expect("lower spec");
+    let (cfg, ini_cfg, _erf, _wins) = spec.to_engine_configs(&db)?;
     let spheres = vec![
         JaszczakSphere {
             radii_cm: [1.5, 1.5, 1.5],
@@ -34,8 +37,8 @@ fn jaszczak_spheres_simulation_runs_and_scores() {
             activity_rel: 1.0,
         },
     ];
-    let h2o = db.material("h2o").expect("h2o");
-    let nai = db.material("nai").expect("nai");
+    let h2o = db.material("h2o")?;
+    let nai = db.material("nai")?;
 
     let ctx = Arc::new(SimulationContext {
         collimator: Collimator::from_config(&cfg, &ini_cfg, 100.0),
@@ -68,12 +71,13 @@ fn jaszczak_spheres_simulation_runs_and_scores() {
         },
     );
     assert!(out.summary.detector_hits > 0);
+    Ok(())
 }
 
 #[test]
-fn czt_detector_and_special_collimators_and_scorers() {
-    let db = PhysicsDatabase::embedded().expect("embedded physics.pack");
-    let czt_tbl = db.material("cdte").expect("cdte");
+fn czt_detector_and_special_collimators_and_scorers() -> TestResult {
+    let db = PhysicsDatabase::embedded()?;
+    let czt_tbl = db.material("cdte")?;
 
     let czt = CztDetector {
         z_front_cm: 20.0,
@@ -144,4 +148,5 @@ fn czt_detector_and_special_collimators_and_scorers() {
     };
     let mut p3 = Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0);
     assert!(ss.transmit(&mut p3));
+    Ok(())
 }
