@@ -641,21 +641,16 @@ fn simulate_chunk<R: SimRng>(
                 break;
             }
             let p_interact = 1.0 - fast_exp(-tau_exit);
-            if p_interact <= 0.0 {
-                break;
-            }
-            let target_tau = -fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30));
+            let target_tau = (-fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30)))
+                .clamp(1.0e-15, tau_exit * 0.999_999);
 
             let (new_pos, is_secondary) = match &ctx.phantom {
                 PhantomModel::Analytical(_) => {
                     let cs = ctx.phantom_table.lookup(analog.energy_kev, phantom_excl1);
-                    if cs.total <= 0.0 {
-                        break;
-                    }
                     (analog.pos + analog.dir * (target_tau * cs.inv_total), false)
                 }
-                PhantomModel::Voxel(v) => {
-                    let Some((pos_hit, is_bone)) = v.step_by_optical_depth(
+                PhantomModel::Voxel(v) => v
+                    .step_by_optical_depth(
                         analog.pos,
                         analog.dir,
                         target_tau,
@@ -664,11 +659,8 @@ fn simulate_chunk<R: SimRng>(
                         ctx.phantom_secondary_table.as_ref(),
                         phantom_excl1,
                         phantom_excl2,
-                    ) else {
-                        break;
-                    };
-                    (pos_hit, is_bone)
-                }
+                    )
+                    .unwrap_or((analog.pos, false)),
             };
             analog.pos = new_pos;
 
@@ -1000,13 +992,10 @@ fn simulate_chunk_analytical<R: SimRng>(
                             inv_z_f32,
                         );
                         let tau_exit = cs.total * d_exit;
-                        if tau_exit <= 1.0e-7_f32 {
+                        if tau_exit <= 1.0e-6_f32 {
                             break;
                         }
                         let p_interact = 1.0_f32 - fast_exp_f32(-tau_exit);
-                        if p_interact <= 0.0_f32 {
-                            break;
-                        }
                         let step = -fast_ln_f32(
                             (1.0_f32 - rng.uniform_f32() * p_interact).max(1.0e-30_f32),
                         ) * cs.inv_total;
@@ -1198,9 +1187,6 @@ fn simulate_chunk_analytical<R: SimRng>(
                 break;
             }
             let p_interact = 1.0 - fast_exp(-tau_exit);
-            if p_interact <= 0.0 {
-                break;
-            }
             let step = -fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30)) * cs.inv_total;
             analog_pos += analog_dir * step;
 

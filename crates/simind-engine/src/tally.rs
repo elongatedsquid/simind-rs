@@ -116,3 +116,73 @@ impl Tally {
         self.total_spectrum_weight += other.total_spectrum_weight;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tally_spectrum_overflow_scatter_order_strided_projection_and_merge_invariants() {
+        let mut cfg = SimConfig::default();
+        let _ = cfg.params.set(28, 1.0);
+        let _ = cfg.params.set(76, 4.0);
+        let _ = cfg.params.set(77, 4.0);
+        let _ = cfg.params.set(80, 16.0);
+
+        let mut t_a = Tally::new(&cfg, 2);
+        let mut t_b = Tally::new(&cfg, 2);
+        // Transpose t_b.projection in-place so as_slice_mut() returns None, testing strided indexing fallback
+        t_b.projection.swap_axes(0, 1);
+
+        // Disabled spectrum binning (inv_kev_per_channel = 0) & out-of-range channel (bin >= 16)
+        let hi_primary = DetectionOutcome {
+            detected_energy_kev: 140.0,
+            detected_xy_cm: [0.1, 0.1],
+            weight: 2.0,
+            scatter_order: 0,
+        };
+        t_a.record_detection(&hi_primary, 0.0, 126.0, 154.0, 1.0);
+        t_a.record_detection(&hi_primary, 1.0, 126.0, 154.0, 1.0); // bin 140 >= 16 clipped safely
+
+        // Scatter order exceeding max_scatter_orders (order 5 > 2) & non-contiguous projection write
+        let hi_scat = DetectionOutcome {
+            detected_energy_kev: 140.0,
+            detected_xy_cm: [0.1, 0.1],
+            weight: 1.5,
+            scatter_order: 5,
+        };
+        t_b.record_detection(&hi_scat, 0.1, 126.0, 154.0, 1.0);
+
+        // Out-of-bounds XY (both negative < 0 and positive >= ni/nj) count in scalar E-window tally safely
+        let oob_neg = DetectionOutcome {
+            detected_energy_kev: 140.0,
+            detected_xy_cm: [-99.0, -99.0],
+            weight: 0.25,
+            scatter_order: 1,
+        };
+        let oob_pos = DetectionOutcome {
+            detected_energy_kev: 140.0,
+            detected_xy_cm: [99.0, 99.0],
+            weight: 0.25,
+            scatter_order: 1,
+        };
+        t_b.record_detection(&oob_neg, 0.1, 126.0, 154.0, 1.0);
+        t_b.record_detection(&oob_pos, 0.1, 126.0, 154.0, 1.0);
+
+        // Out-of-window event counts in spectrum & total_spectrum_weight but NOT in E-window or projection
+        let out_of_win = DetectionOutcome {
+            detected_energy_kev: 80.0,
+            detected_xy_cm: [0.1, 0.1],
+            weight: 1.0,
+            scatter_order: 1,
+        };
+        t_a.record_detection(&out_of_win, 0.1, 126.0, 154.0, 1.0);
+
+        t_a.merge(&t_b);
+        assert_eq!(t_a.detector_hits, 6);
+        assert!((t_a.primary_ewin_weight - 4.0).abs() < 1e-12);
+        assert!((t_a.scatter_ewin_weight - 2.0).abs() < 1e-12);
+        assert!((t_a.scatter_order_ewin[0] - 0.5).abs() < 1e-12);
+        assert!((t_a.projection[[2, 2]] - 5.5).abs() < 1e-5);
+    }
+}
