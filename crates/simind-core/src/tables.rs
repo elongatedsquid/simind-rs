@@ -233,13 +233,15 @@ impl CrossSectionTable {
 
 #[inline]
 fn interp_monotonic(xs: &[f64], ys: &[f64], x: f64) -> f64 {
-    if xs.is_empty() {
+    let n = xs.len().min(ys.len());
+    if n == 0 {
         return 0.0;
     }
+    let xs = &xs[..n];
     if x <= xs[0] {
         return ys[0];
     }
-    let last = xs.len() - 1;
+    let last = n - 1;
     if x >= xs[last] {
         return ys[last];
     }
@@ -554,6 +556,8 @@ mod tests {
         let mut bad_ff = table;
         bad_ff.form_factors.pop();
         assert!(bad_ff.validate().is_err());
+        bad_ff.form_factors.clear();
+        assert_eq!(bad_ff.form_factor(0.5), 0.0);
     }
 
     #[test]
