@@ -106,8 +106,8 @@ struct SimUniforms {
 
     ff_off: u32,
     ray_off: u32,
-    _pad_u1: u32,
-    _pad_u2: u32,
+    std_err_off: u32,
+    pen_off: u32,
 
     // Emission & transport scalars (160 bytes)
     hv0: f32,
@@ -292,9 +292,9 @@ impl GpuEngine {
                 "solid-state CZT detector is currently CPU-only".to_owned(),
             ));
         }
-        if ctx.extra_scoring.needs_per_event_hooks() {
+        if ctx.extra_scoring.listmode {
             return Err(GpuError::Unsupported(
-                "per-event listmode/std_error/penetrate scoring is currently CPU-only".to_owned(),
+                "per-event listmode CSV scoring is currently CPU-only".to_owned(),
             ));
         }
 
@@ -710,7 +710,21 @@ impl GpuEngine {
         });
 
         let npix = ni * nj;
-        let total_proj_elems = npix * (nr_proj + num_extra_win * 2);
+        let mut total_proj_elems = npix * (nr_proj + num_extra_win * 2);
+        let std_err_off = if ctx.extra_scoring.std_error {
+            let off = total_proj_elems as u32;
+            total_proj_elems += npix * nr_proj;
+            off
+        } else {
+            0_u32
+        };
+        let pen_off = if ctx.extra_scoring.penetrate {
+            let off = total_proj_elems as u32;
+            total_proj_elems += npix * nr_proj * 3;
+            off
+        } else {
+            0_u32
+        };
         let proj_bytes = (total_proj_elems * std::mem::size_of::<u32>()) as u64;
         let spec_bytes = (nrchan * std::mem::size_of::<u32>()) as u64;
         let stats_len = 16usize;
@@ -875,8 +889,8 @@ impl GpuEngine {
 
             ff_off,
             ray_off,
-            _pad_u1: 0,
-            _pad_u2: 0,
+            std_err_off,
+            pen_off,
 
             hv0,
             initial_weight: initial_weight as f32,
@@ -1114,6 +1128,44 @@ impl GpuEngine {
             None
         };
 
+        let std_error = if ctx.extra_scoring.std_error {
+            let mut arr = Array3::<f32>::zeros((nr_proj, nj, ni));
+            for proj_idx in 0..nr_proj {
+                let base = (std_err_off as usize) + proj_idx * npix;
+                for j in 0..nj {
+                    for i in 0..ni {
+                        let sum_w2 = f32::from_bits(proj_data[base + j * ni + i]).max(0.0);
+                        arr[[proj_idx, j, i]] = sum_w2.sqrt();
+                    }
+                }
+            }
+            Some(arr)
+        } else {
+            None
+        };
+
+        let (penetrate_geom, penetrate_pen, penetrate_scat) = if ctx.extra_scoring.penetrate {
+            let mut geom = Array3::<f32>::zeros((nr_proj, nj, ni));
+            let mut pen = Array3::<f32>::zeros((nr_proj, nj, ni));
+            let mut scat = Array3::<f32>::zeros((nr_proj, nj, ni));
+            for proj_idx in 0..nr_proj {
+                let g_base = (pen_off as usize) + proj_idx * npix;
+                let p_base = (pen_off as usize) + (nr_proj + proj_idx) * npix;
+                let s_base = (pen_off as usize) + (2 * nr_proj + proj_idx) * npix;
+                for j in 0..nj {
+                    for i in 0..ni {
+                        let idx = j * ni + i;
+                        geom[[proj_idx, j, i]] = f32::from_bits(proj_data[g_base + idx]);
+                        pen[[proj_idx, j, i]] = f32::from_bits(proj_data[p_base + idx]);
+                        scat[[proj_idx, j, i]] = f32::from_bits(proj_data[s_base + idx]);
+                    }
+                }
+            }
+            (Some(geom), Some(pen), Some(scat))
+        } else {
+            (None, None, None)
+        };
+
         let spectrum_norm: Vec<f64> = total_spectrum.into_iter().map(|v| v / proj_norm).collect();
         Ok(SimulationOutput {
             summary,
@@ -1121,10 +1173,10 @@ impl GpuEngine {
             projections,
             scattwin: total_scattwin,
             listmode: None,
-            std_error: None,
-            penetrate_geom: None,
-            penetrate_pen: None,
-            penetrate_scat: None,
+            std_error,
+            penetrate_geom,
+            penetrate_pen,
+            penetrate_scat,
             pileup_survival_fraction,
         })
     }

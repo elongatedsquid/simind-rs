@@ -359,7 +359,11 @@ energy_window_high_kev = 400.0
         detector,
         czt_detector: None,
         energy_windows: wins,
-        extra_scoring: ExtraScoringConfig::default(),
+        extra_scoring: ExtraScoringConfig {
+            std_error: true,
+            penetrate: true,
+            ..ExtraScoringConfig::default()
+        },
     });
 
     let opts = RunOptions {
@@ -386,6 +390,75 @@ energy_window_high_kev = 400.0
         "MC collimator + cover eff(spec) mismatch: CPU={}, GPU={}",
         cpu.summary.efficiency_spectrum,
         gpu_out.summary.efficiency_spectrum
+    );
+
+    // Native GPU penetrate partition conservation & CPU component parity:
+    // geom + pen + scat == projections pixel-by-pixel, and component totals match CPU
+    let gpu_g = gpu_out.penetrate_geom.as_ref().ok_or("missing gpu geom")?;
+    let gpu_p = gpu_out.penetrate_pen.as_ref().ok_or("missing gpu pen")?;
+    let gpu_s = gpu_out.penetrate_scat.as_ref().ok_or("missing gpu scat")?;
+    let cpu_g = cpu.penetrate_geom.as_ref().ok_or("missing cpu geom")?;
+    let cpu_p = cpu.penetrate_pen.as_ref().ok_or("missing cpu pen")?;
+    let cpu_s = cpu.penetrate_scat.as_ref().ok_or("missing cpu scat")?;
+
+    let gpu_proj_sum: f64 = gpu_out.projections.iter().map(|&v| f64::from(v)).sum();
+    let gpu_part_sum: f64 = gpu_g
+        .iter()
+        .zip(gpu_p.iter())
+        .zip(gpu_s.iter())
+        .map(|((&g, &p), &s)| f64::from(g + p + s))
+        .sum();
+    assert!(
+        (gpu_part_sum - gpu_proj_sum).abs() <= 1.0e-3 * gpu_proj_sum.max(1.0),
+        "GPU penetrate partition sum ({gpu_part_sum}) != projection sum ({gpu_proj_sum})"
+    );
+    for (label, gs, cs) in [
+        (
+            "geom",
+            gpu_g.iter().map(|&v| f64::from(v)).sum::<f64>(),
+            cpu_g.iter().map(|&v| f64::from(v)).sum::<f64>(),
+        ),
+        (
+            "pen",
+            gpu_p.iter().map(|&v| f64::from(v)).sum::<f64>(),
+            cpu_p.iter().map(|&v| f64::from(v)).sum::<f64>(),
+        ),
+        (
+            "scat",
+            gpu_s.iter().map(|&v| f64::from(v)).sum::<f64>(),
+            cpu_s.iter().map(|&v| f64::from(v)).sum::<f64>(),
+        ),
+    ] {
+        assert!(gs > 0.0, "expected non-zero GPU I-131 {label} component");
+        let rel = (gs - cs).abs() / cs.max(1.0e-9);
+        assert!(
+            rel < 0.08,
+            "GPU vs CPU penetrate {label} mismatch: GPU={gs}, CPU={cs}"
+        );
+    }
+
+    // Native GPU std_error l2 <= l1 norm invariant & CPU parity
+    let gpu_se = gpu_out.std_error.as_ref().ok_or("missing gpu std_error")?;
+    let cpu_se = cpu.std_error.as_ref().ok_or("missing cpu std_error")?;
+    for (&se, &pr) in gpu_se.iter().zip(gpu_out.projections.iter()) {
+        assert!(
+            se >= 0.0 && se <= pr + 1.0e-3 * pr.max(1.0),
+            "pixel std_error ({se}) must satisfy 0 <= l2 <= l1 ({pr})"
+        );
+    }
+    let gpu_se_l2 = gpu_se
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    let cpu_se_l2 = cpu_se
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    assert!(
+        (gpu_se_l2 - cpu_se_l2).abs() / cpu_se_l2 < 0.05,
+        "GPU vs CPU std_error global L2 mismatch: GPU={gpu_se_l2}, CPU={cpu_se_l2}"
     );
     Ok(())
 }

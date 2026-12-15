@@ -70,8 +70,8 @@ struct SimUniforms {
 
     ff_off: u32,
     ray_off: u32,
-    _pad_u1: u32,
-    _pad_u2: u32,
+    std_err_off: u32,
+    pen_off: u32,
 
     // Emission & transport scalars (160 bytes)
     hv0: f32,
@@ -943,7 +943,7 @@ fn voxel_step_by_optical_depth(pos: vec3<f32>, dir: vec3<f32>, target_tau: f32, 
 fn eval_gtf(t: f32) -> f32 {
     let tc = clamp(t, 0.0, 1.0);
     let sqrt_1mt = sqrt(max(1.0 - tc, 0.0));
-    let acos_t = sqrt_1mt * (1.5707963 + tc * (-0.2145988 + tc * (0.08897899 + tc * (-0.050174305 + tc * 0.03089188))));
+    let acos_t = sqrt_1mt * (1.5707963 + tc * (-0.2145988 + tc * (0.08897899 + tc * (-0.050174305 + tc * (0.03089188 + tc * (-0.017088126 + tc * (0.00667009 + tc * -0.0012624911)))))));
     return max(cfg.gtf_scale * (acos_t - tc * sqrt(max(1.0 - tc * tc, 0.0))), 0.0);
 }
 
@@ -954,32 +954,52 @@ fn inside_aperture(x: f32, y: f32) -> bool {
     return x * x + y * y <= cfg.det_half_x * cfg.det_half_x;
 }
 
-fn in_septa(x: f32, y: f32) -> bool {
-    let lx = (x - floor(x * cfg.collim_inv_pitch_x) * cfg.collim_pitch_x) - 0.5 * cfg.collim_pitch_x;
-    let ly = (y - floor(y * cfg.collim_inv_pitch_y) * cfg.collim_pitch_y) - 0.5 * cfg.collim_pitch_y;
+fn hole_id(x: f32, y: f32) -> vec3<i32> {
+    let fx = floor(x * cfg.collim_inv_pitch_x);
+    let fy = floor(y * cfg.collim_inv_pitch_y);
+    let ix = i32(fx);
+    let iy = i32(fy);
+    let lx = (x - fx * cfg.collim_pitch_x) - 0.5 * cfg.collim_pitch_x;
+    let ly = (y - fy * cfg.collim_pitch_y) - 0.5 * cfg.collim_pitch_y;
     if cfg.collim_hole_shape == 0u {
         let r_in = cfg.collim_half_hx;
         let ax1 = abs(lx);
         let ay1 = abs(ly);
         if ax1 <= r_in && (0.5 * ax1 + HALF_SQRT3 * ay1) <= r_in {
-            return false;
+            return vec3<i32>(2 * ix + 1, 2 * iy + 1, 1);
         }
         let c2x = select(lx + 0.5 * cfg.collim_pitch_x, lx - 0.5 * cfg.collim_pitch_x, lx >= 0.0);
+        let hx = select(2 * ix, 2 * (ix + 1), lx >= 0.0);
         let c2y = select(ly + 0.5 * cfg.collim_pitch_y, ly - 0.5 * cfg.collim_pitch_y, ly >= 0.0);
+        let hy = select(2 * iy, 2 * (iy + 1), ly >= 0.0);
         let ax2 = abs(c2x);
         let ay2 = abs(c2y);
-        return !(ax2 <= r_in && (0.5 * ax2 + HALF_SQRT3 * ay2) <= r_in);
+        if ax2 <= r_in && (0.5 * ax2 + HALF_SQRT3 * ay2) <= r_in {
+            return vec3<i32>(hx, hy, 1);
+        }
+        return vec3<i32>(0, 0, 0);
     }
     if cfg.collim_hole_shape == 1u {
-        return !(abs(lx) <= cfg.collim_half_hx && abs(ly) <= cfg.collim_half_hy);
+        if abs(lx) <= cfg.collim_half_hx && abs(ly) <= cfg.collim_half_hy {
+            return vec3<i32>(ix, iy, 1);
+        }
+        return vec3<i32>(0, 0, 0);
     }
-    return (lx * lx + ly * ly) > (cfg.collim_half_hx * cfg.collim_half_hx);
+    if (lx * lx + ly * ly) <= (cfg.collim_half_hx * cfg.collim_half_hx) {
+        return vec3<i32>(ix, iy, 1);
+    }
+    return vec3<i32>(0, 0, 0);
+}
+
+fn in_septa(x: f32, y: f32) -> bool {
+    return hole_id(x, y).z == 0;
 }
 
 fn transport_mc_collimator(
     pos: ptr<function, vec3<f32>>,
     dir: ptr<function, vec3<f32>>,
     energy: ptr<function, f32>,
+    col_flag: ptr<function, u32>,
     rng: ptr<function, vec4<u32>>,
 ) -> bool {
     var p = *pos;
@@ -992,6 +1012,8 @@ fn transport_mc_collimator(
     if dz_in > 0.0 {
         p = p + d * (dz_in / d.z);
     }
+    let entry_h = hole_id(p.x, p.y);
+    var scattered = false;
     let use_xrays = (cfg.flags & 64u) != 0u;
 
     for (var step_i = 0u; step_i < 256u; step_i = step_i + 1u) {
@@ -1005,6 +1027,14 @@ fn transport_mc_collimator(
         let step = -log(max(rng_f32(rng), 1.0e-30)) * cs.inv_total;
         let next_z = p.z + d.z * step;
         if next_z >= cfg.collim_z_back && d.z > 0.0 {
+            let p_back = p + d * ((cfg.collim_z_back - p.z) / d.z);
+            if scattered {
+                *col_flag = 2u;
+            } else {
+                let exit_h = hole_id(p_back.x, p_back.y);
+                let same_hole = entry_h.z == 1 && exit_h.z == 1 && entry_h.x == exit_h.x && entry_h.y == exit_h.y;
+                *col_flag = select(1u, 0u, same_hole);
+            }
             p = p + d * ((cfg.z_detector - p.z) / d.z);
             *pos = p;
             *dir = d;
@@ -1025,6 +1055,7 @@ fn transport_mc_collimator(
                 if ex > 0.0 {
                     e = ex;
                     d = sample_isotropic(rng);
+                    scattered = true;
                     continue;
                 }
             }
@@ -1033,9 +1064,11 @@ fn transport_mc_collimator(
             let ce = compton_scatter(e, 4u, rng);
             e = ce.y;
             d = rotate_dir(d, ce.x, TAU * rng_f32(rng));
+            scattered = true;
         } else if r < cs.photo + cs.compton + cs.rayleigh {
             let cos_t = rayleigh_scatter(e, 4u, rng);
             d = rotate_dir(d, cos_t, TAU * rng_f32(rng));
+            scattered = true;
         } else {
             return false;
         }
@@ -1221,6 +1254,7 @@ fn transport_crystal(
     e_in: f32,
     w_in: f32,
     scatter_order: u32,
+    col_flag: u32,
     proj_idx: u32,
     rng: ptr<function, vec4<u32>>,
     ls: ptr<function, LocalStats>,
@@ -1335,7 +1369,7 @@ fn transport_crystal(
     var det_e = deposited;
     var det_x = centroid.x;
     var det_y = centroid.y;
-    let always_blur_xy = cfg.num_extra_win > 0u;
+    let always_blur_xy = cfg.num_extra_win > 0u || cfg.std_err_off > 0u || cfg.pen_off > 0u;
 
     if (cfg.flags & 8u) != 0u {
         let sigma_e = sigma_energy_kev(deposited);
@@ -1385,6 +1419,13 @@ fn transport_crystal(
             } else {
                 atomic_add_proj(proj_base + pidx, weight);
             }
+            if cfg.std_err_off > 0u {
+                atomic_add_proj(cfg.std_err_off + proj_base + pidx, weight * weight);
+            }
+            if cfg.pen_off > 0u {
+                let c_clamped = min(col_flag, 2u);
+                atomic_add_proj(cfg.pen_off + (c_clamped * cfg.proj_idx + proj_idx) * npix + pidx, weight);
+            }
         }
     }
 
@@ -1424,6 +1465,7 @@ fn trace_to_detector(
     var energy = e_in;
     var weight = w_in;
     var inv_w = inv_w_in;
+    var col_flag = 0u;
 
     // 1. Collimator
     if cfg.collim_mode == 0u || (cfg.collim_mode == 2u && energy <= cfg.collim_dual_cutoff) {
@@ -1436,7 +1478,7 @@ fn trace_to_detector(
         let dz = cfg.z_detector - pos.z;
         pos = vec3<f32>(pos.x + dir.x * inv_w * dz, pos.y + dir.y * inv_w * dz, cfg.z_detector);
     } else if cfg.collim_mode == 1u || cfg.collim_mode == 2u {
-        if !transport_mc_collimator(&pos, &dir, &energy, rng) {
+        if !transport_mc_collimator(&pos, &dir, &energy, &col_flag, rng) {
             return;
         }
         if dir.z <= 1.0e-7 { return; }
@@ -1462,7 +1504,7 @@ fn trace_to_detector(
     }
 
     // 3. Crystal detector
-    transport_crystal(pos, dir, inv_w, energy, weight, scatter_order, proj_idx, rng, ls);
+    transport_crystal(pos, dir, inv_w, energy, weight, scatter_order, col_flag, proj_idx, rng, ls);
 }
 
 @compute @workgroup_size(256)
@@ -1567,6 +1609,7 @@ fn main(
                                 inv_w,
                                 hv0,
                                 w_enter,
+                                0u,
                                 0u,
                                 proj_idx,
                                 &rng,
@@ -1721,6 +1764,7 @@ fn main(
                                         forced_e,
                                         w_enter,
                                         order,
+                                        0u,
                                         proj_idx,
                                         &rng,
                                         &ls,
