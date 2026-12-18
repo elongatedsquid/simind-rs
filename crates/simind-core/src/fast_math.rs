@@ -62,11 +62,27 @@ pub fn fast_exp(x: f64) -> f64 {
     p * f64::from_bits(scale_bits)
 }
 
-/// Division-free, branch-free `ln(x)` for positive finite `x > 0`, accurate to `< 1e-10`.
+/// Fast `ln(x)` accurate to `< 1e-10` on positive finite floats, with IEEE-754 handling of `<= 0`, subnormals, `Inf`, and `NaN`.
 #[inline(always)]
 pub fn fast_ln(x: f64) -> f64 {
-    let bits = x.to_bits();
-    let exp_raw = ((bits >> 52) & 0x7FF) as i64 - 1023;
+    let mut bits = x.to_bits();
+    let mut exp_bias = 1023_i64;
+    // Single unsigned check catches negative, zero, subnormal, Inf, and NaN off the hot path.
+    if bits.wrapping_sub(0x0010_0000_0000_0000) >= 0x7FE0_0000_0000_0000 {
+        if x.is_nan() || x < 0.0 {
+            return f64::NAN;
+        }
+        if x == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if x == f64::INFINITY {
+            return f64::INFINITY;
+        }
+        // Positive subnormal: normalize by scaling by 2^54.
+        bits = (x * ((1_u64 << 54) as f64)).to_bits();
+        exp_bias += 54;
+    }
+    let exp_raw = ((bits >> 52) & 0x7FF) as i64 - exp_bias;
     let idx = ((bits >> (52 - LN_LUT_BITS)) as usize) & (LN_LUT_SIZE - 1);
     let m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | (1023_u64 << 52));
 
@@ -107,11 +123,25 @@ pub fn fast_exp_f32(x: f32) -> f32 {
     p * f32::from_bits(scale_bits)
 }
 
-/// Division-free, branch-free `f32` `ln(x)` for positive finite `x > 0`, accurate to `< 1e-6`.
+/// Fast `f32` `ln(x)` accurate to `< 1e-6` on positive finite floats, with IEEE-754 handling of `<= 0`, subnormals, `Inf`, and `NaN`.
 #[inline(always)]
 pub fn fast_ln_f32(x: f32) -> f32 {
-    let bits = x.to_bits();
-    let exp_raw = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mut bits = x.to_bits();
+    let mut exp_bias = 127_i32;
+    if bits.wrapping_sub(0x0080_0000) >= 0x7F00_0000 {
+        if x.is_nan() || x < 0.0 {
+            return f32::NAN;
+        }
+        if x == 0.0 {
+            return f32::NEG_INFINITY;
+        }
+        if x == f32::INFINITY {
+            return f32::INFINITY;
+        }
+        bits = (x * ((1_u32 << 25) as f32)).to_bits();
+        exp_bias += 25;
+    }
+    let exp_raw = ((bits >> 23) & 0xFF) as i32 - exp_bias;
     let idx = ((bits >> (23 - LN_LUT_BITS)) as usize) & (LN_LUT_SIZE - 1);
     let m = f32::from_bits((bits & 0x007F_FFFF) | (127_u32 << 23));
 
@@ -197,5 +227,20 @@ mod tests {
             assert!((fast_ln_f32(e) - x).abs() < 2e-4);
             prev32 = e;
         }
+
+        // Domain & IEEE-754 edge cases for fast_ln / fast_ln_f32
+        assert_eq!(fast_ln(0.0), f64::NEG_INFINITY);
+        assert!(fast_ln(-1.0).is_nan());
+        assert!(fast_ln(f64::NAN).is_nan());
+        assert_eq!(fast_ln(f64::INFINITY), f64::INFINITY);
+        let sub64 = 1.0e-315_f64;
+        assert!((fast_ln(sub64) - sub64.ln()).abs() < 1e-6);
+
+        assert_eq!(fast_ln_f32(0.0), f32::NEG_INFINITY);
+        assert!(fast_ln_f32(-1.0).is_nan());
+        assert!(fast_ln_f32(f32::NAN).is_nan());
+        assert_eq!(fast_ln_f32(f32::INFINITY), f32::INFINITY);
+        let sub32 = 1.0e-41_f32;
+        assert!((fast_ln_f32(sub32) - sub32.ln()).abs() < 1e-3);
     }
 }

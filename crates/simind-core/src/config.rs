@@ -11,6 +11,24 @@ pub const SMC_TEXT_COUNT: usize = 8;
 /// Number of data file slots in an `.smc` V2 file.
 pub const SMC_DATAFILE_COUNT: usize = 12;
 
+#[inline]
+const fn round_i32(v: f64) -> i32 {
+    if v >= 0.0 {
+        (v + 0.5) as i32
+    } else {
+        (v - 0.5) as i32
+    }
+}
+
+#[inline]
+const fn round_usize(v: f64) -> usize {
+    if v <= 0.0 {
+        0
+    } else {
+        (v + 0.5) as usize
+    }
+}
+
 /// Raw 120-element `.smc` parameter array with typed accessors matching `COMMON /c_smc_/`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmcParams {
@@ -107,7 +125,7 @@ impl SmcParams {
     }
     /// Index 19: Emission acceptance solid-angle mode (`tetdeg`).
     pub const fn emission_mode(&self) -> i32 {
-        self.raw[18] as i32
+        round_i32(self.raw[18])
     }
     /// Index 20: Upper energy window threshold (keV, or `%` if negative).
     pub const fn upper_energy_window_raw(&self) -> f64 {
@@ -147,12 +165,12 @@ impl SmcParams {
     }
     /// Index 29: Number of SPECT projections.
     pub const fn num_projections(&self) -> usize {
-        let n = self.raw[28] as usize;
+        let n = round_usize(self.raw[28]);
         if n == 0 { 1 } else { n }
     }
     /// Index 30: SPECT rotation mode.
     pub const fn rotation_mode(&self) -> i32 {
-        self.raw[29] as i32
+        round_i32(self.raw[29])
     }
     /// Index 41: Starting SPECT angle (degrees).
     pub const fn start_angle_deg(&self) -> f64 {
@@ -202,16 +220,16 @@ impl SmcParams {
     }
     /// Indices 76–77: Projection image matrix size (I, J).
     pub const fn matrix_size_i(&self) -> usize {
-        let n = self.raw[75] as usize;
+        let n = round_usize(self.raw[75]);
         if n == 0 { 64 } else { n }
     }
     pub const fn matrix_size_j(&self) -> usize {
-        let n = self.raw[76] as usize;
+        let n = round_usize(self.raw[76]);
         if n == 0 { 64 } else { n }
     }
     /// Index 80: Number of energy spectrum channels (`nrchan`).
     pub const fn num_energy_channels(&self) -> usize {
-        let n = self.raw[79] as usize;
+        let n = round_usize(self.raw[79]);
         if n == 0 { 512 } else { n }
     }
     /// Index 31: Density/source map pixel size (cm).
@@ -220,12 +238,12 @@ impl SmcParams {
     }
     /// Index 33: First slice index in voxel phantom (1-based).
     pub const fn ct_start_slice(&self) -> usize {
-        let s = self.raw[32] as usize;
+        let s = round_usize(self.raw[32]);
         if s == 0 { 1 } else { s }
     }
     /// Index 34: Number of slices in voxel phantom.
     pub const fn ct_num_slices(&self) -> usize {
-        let n = self.raw[33] as usize;
+        let n = round_usize(self.raw[33]);
         if n == 0 { 1 } else { n }
     }
     /// Index 38: Ray-trace step size in voxel phantom (cm).
@@ -235,32 +253,32 @@ impl SmcParams {
     }
     /// Index 78–79, 81–82: Density and source map matrix sizes (I, J).
     pub const fn density_matrix_i(&self) -> usize {
-        let n = self.raw[77] as usize;
+        let n = round_usize(self.raw[77]);
         if n == 0 { 128 } else { n }
     }
     pub const fn density_matrix_j(&self) -> usize {
-        let n = self.raw[80] as usize;
+        let n = round_usize(self.raw[80]);
         if n == 0 { self.density_matrix_i() } else { n }
     }
     pub const fn source_matrix_i(&self) -> usize {
-        let n = self.raw[78] as usize;
+        let n = round_usize(self.raw[78]);
         if n == 0 { 128 } else { n }
     }
     pub const fn source_matrix_j(&self) -> usize {
-        let n = self.raw[81] as usize;
+        let n = round_usize(self.raw[81]);
         if n == 0 { self.source_matrix_i() } else { n }
     }
     /// Index 45: Zubal code section number.
     pub const fn zubal_section(&self) -> i32 {
-        self.raw[44] as i32
+        round_i32(self.raw[44])
     }
     /// Raw Index 14 (negative values select voxel/Zubal phantoms: -1=smi, -2=zubal .dat, -3=xcat .bin).
     pub const fn phantom_type_raw(&self) -> i32 {
-        self.raw[13] as i32
+        round_i32(self.raw[13])
     }
     /// Raw Index 15 (negative values select voxel/Zubal sources: -1=smi, -2=zubal .dat, -3=xcat .bin).
     pub const fn source_type_raw(&self) -> i32 {
-        self.raw[14] as i32
+        round_i32(self.raw[14])
     }
     /// Whether photon energy should be sampled from an isotope decay table (`Index 1 < 0`).
     pub const fn is_isotope_mode(&self) -> bool {
@@ -554,8 +572,8 @@ impl PhantomType {
             2 => Self::RectangularBox,
             3 => Self::VerticalCylinder,
             4 => Self::HorizontalCylinder,
-            5..=8 => Self::VoxelMap,
-            9..=12 => Self::ZubalOrCodeMap,
+            -1 | 5..=8 => Self::VoxelMap,
+            -3 | -2 | 9..=12 => Self::ZubalOrCodeMap,
             other => Self::Other(other),
         }
     }
@@ -595,7 +613,7 @@ impl SourceType {
             3 => Self::VerticalCylinder,
             4 => Self::HorizontalCylinder,
             5 => Self::Point,
-            6..=8 => Self::VoxelMap,
+            -3..=-1 | 6..=8 => Self::VoxelMap,
             9 => Self::Jaszczak,
             10 => Self::Myocardium,
             other => Self::Other(other),
@@ -982,5 +1000,19 @@ mod tests {
         ] {
             assert_eq!(ScorerKind::from_code(code), expected);
         }
+
+        // Negative SIMIND voxel/Zubal codes (-1, -2, -3) and float-rounding resilience
+        assert_eq!(PhantomType::from_code(-1), PhantomType::VoxelMap);
+        assert_eq!(PhantomType::from_code(-2), PhantomType::ZubalOrCodeMap);
+        assert_eq!(PhantomType::from_code(-3), PhantomType::ZubalOrCodeMap);
+        assert_eq!(SourceType::from_code(-1), SourceType::VoxelMap);
+        assert_eq!(SourceType::from_code(-2), SourceType::VoxelMap);
+        assert_eq!(SourceType::from_code(-3), SourceType::VoxelMap);
+
+        let mut p = SmcParams::default();
+        assert!(p.set(29, 63.999_999).is_ok());
+        assert!(p.set(76, 127.999_999).is_ok());
+        assert_eq!(p.num_projections(), 64);
+        assert_eq!(p.matrix_size_i(), 128);
     }
 }

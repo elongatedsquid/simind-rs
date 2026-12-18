@@ -84,14 +84,16 @@ pub trait SimRng {
     /// Uniform `f32` in `[0, 1)`.
     #[inline]
     fn uniform_f32(&mut self) -> f32 {
-        self.uniform() as f32
+        const MAX_LT_ONE: f32 = f32::from_bits(0x3F7F_FFFF);
+        (self.uniform() as f32).min(MAX_LT_ONE)
     }
 
     /// Sample an independent `f32` uniform in `[0, 1)` AND a unit 2D vector `(cos_phi, sin_phi)`.
     #[inline]
     fn uniform_and_unit_circle_f32(&mut self) -> (f32, f32, f32) {
+        const MAX_LT_ONE: f32 = f32::from_bits(0x3F7F_FFFF);
         let (u, c, s) = self.uniform_and_unit_circle();
-        (u as f32, c as f32, s as f32)
+        ((u as f32).min(MAX_LT_ONE), c as f32, s as f32)
     }
 
     /// Pair of independent `f32` standard normal `N(0, 1)` variates.
@@ -129,13 +131,13 @@ impl XoshiroRng {
     /// Derive an independent substream for a parallel chunk / thread.
     #[must_use]
     pub fn split_for_chunk(&self, chunk_id: u64) -> Self {
-        let mut cloned = self.inner.clone();
-        for _ in 0..chunk_id.min(16) {
-            cloned.jump();
-        }
         if chunk_id >= 16 {
             let mixed = chunk_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             return Self::from_seed_u64(self.inner.clone().next_u64() ^ mixed);
+        }
+        let mut cloned = self.inner.clone();
+        for _ in 0..chunk_id {
+            cloned.jump();
         }
         Self {
             inner: cloned,
@@ -245,6 +247,13 @@ mod tests {
         }
     }
 
+    struct NearOneRng;
+    impl SimRng for NearOneRng {
+        fn uniform(&mut self) -> f64 {
+            1.0 - f64::EPSILON
+        }
+    }
+
     #[test]
     fn trig_lut_all_quadrants_and_rng_statistical_invariants() {
         // Test const_cos_sin at runtime across all 4 quadrants [0, TAU)
@@ -308,5 +317,10 @@ mod tests {
         let var = sum2 / f64::from(n_samples) - mean * mean;
         assert!(mean.abs() < 0.08, "normal mean {mean}");
         assert!((var - 1.0).abs() < 0.10, "normal var {var}");
+
+        // Default SimRng::uniform_f32 strictly stays in half-open [0.0, 1.0) even near 1.0_f64
+        let mut near_one = NearOneRng;
+        assert!(near_one.uniform_f32() < 1.0);
+        assert!(near_one.uniform_and_unit_circle_f32().0 < 1.0);
     }
 }

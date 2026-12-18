@@ -89,9 +89,7 @@ impl Photon {
     /// Compute energy-weighted interaction centroid in the crystal.
     #[inline]
     pub fn interaction_centroid(&self) -> DVec3 {
-        if self.crystal_interactions <= 1 {
-            self.pos
-        } else if self.deposited_energy_kev > 0.0 {
+        if self.deposited_energy_kev > 0.0 {
             self.centroid_pos_sum / self.deposited_energy_kev
         } else {
             self.pos
@@ -130,5 +128,15 @@ mod tests {
         // (30 * 2 + 90 * 10) / 120 = 960 / 120 = 8.0, strictly inside [2.0, 10.0]
         assert!((c.x - 8.0).abs() < 1e-12);
         assert!((2.0..=10.0).contains(&c.x));
+
+        // Single depositing Compton interaction followed by transport/escape preserves interaction site
+        let mut single = Photon::new(DVec3::new(1.0, -2.0, 10.0), DVec3::Z, 140.0, 1.0);
+        single.deposit_energy(40.0);
+        single.advance(5.0);
+        assert!(
+            (single.interaction_centroid() - DVec3::new(1.0, -2.0, 10.0)).length() < 1e-12,
+            "single interaction centroid drifted to {:?}",
+            single.interaction_centroid()
+        );
     }
 }

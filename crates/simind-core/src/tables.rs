@@ -114,10 +114,16 @@ impl CrossSectionTable {
             self.linear_lut_f32.push(CrossSectionSampleF32::from_f64(sample));
         }
         let z_eff = self.effective_z.max(1.0);
+        let s_norm = self
+            .scatter_functions
+            .last()
+            .copied()
+            .filter(|&v| v > 0.0)
+            .unwrap_or(z_eff);
         self.scatter_ratio_fast = (0..=400)
             .map(|i| {
                 let x = f64::from(i) * 0.005;
-                (interp_monotonic(&self.x_momentum, &self.scatter_functions, x) / z_eff)
+                (interp_monotonic(&self.x_momentum, &self.scatter_functions, x) / s_norm)
                     .clamp(0.0, 1.0)
             })
             .collect();
@@ -171,8 +177,11 @@ impl CrossSectionTable {
     #[inline(always)]
     pub fn lookup_unmasked_f32(&self, energy_kev: f32) -> CrossSectionSampleF32 {
         let lut = &self.linear_lut_f32;
-        let max_idx = lut.len().saturating_sub(1);
-        let idx = ((energy_kev * 2.0 + 0.5) as usize).min(max_idx);
+        if lut.is_empty() {
+            return CrossSectionSampleF32::from_f64(CrossSectionSample::new(0.0, 0.0, 0.0, 0.0));
+        }
+        let max_idx = lut.len() - 1;
+        let idx = ((energy_kev.max(0.0) * 2.0 + 0.5) as usize).min(max_idx);
         lut[idx]
     }
 
@@ -180,8 +189,11 @@ impl CrossSectionTable {
     #[inline(always)]
     pub fn lookup_unmasked(&self, energy_kev: f64) -> CrossSectionSample {
         let lut = &self.linear_lut;
-        let max_idx = lut.len().saturating_sub(1);
-        let idx = ((energy_kev * (1.0 / CR4_ENERGY_STEP_KEV) + 0.5) as usize).min(max_idx);
+        if lut.is_empty() {
+            return CrossSectionSample::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let max_idx = lut.len() - 1;
+        let idx = ((energy_kev.max(0.0) * (1.0 / CR4_ENERGY_STEP_KEV) + 0.5) as usize).min(max_idx);
         lut[idx]
     }
 
@@ -208,14 +220,32 @@ impl CrossSectionTable {
         s
     }
 
-    /// Fast $O(1)$ lookup of incoherent scatter ratio `S(x, Z) / Z` in `[0, 1]`.
+    /// Fast lookup of incoherent scatter ratio `S(x, Z) / S_max` in `[0, 1]`
+    /// across the full `.cr4` momentum transfer range (matching Fortran `scatter_function_`).
     #[inline(always)]
     pub fn scatter_ratio(&self, x: f64) -> f64 {
-        if x >= 2.0 {
+        let lut = &self.scatter_ratio_fast;
+        if lut.is_empty() || !x.is_finite() {
             return 1.0;
         }
-        let idx = ((x * 200.0) as usize).min(self.scatter_ratio_fast.len().saturating_sub(1));
-        self.scatter_ratio_fast[idx]
+        if x <= 0.0 {
+            return lut[0];
+        }
+        let last = lut.len() - 1;
+        if x <= 2.0 {
+            let pos = x * 200.0;
+            let i0 = (pos as usize).min(last);
+            let i1 = (i0 + 1).min(last);
+            let frac = (pos - (i0 as f64)).clamp(0.0, 1.0);
+            return lut[i0] + frac * (lut[i1] - lut[i0]);
+        }
+        let s_norm = self
+            .scatter_functions
+            .last()
+            .copied()
+            .filter(|&v| v > 0.0)
+            .unwrap_or_else(|| self.effective_z.max(1.0));
+        (self.scatter_function(x) / s_norm).clamp(0.0, 1.0)
     }
 
     /// Interpolate incoherent scatter function `S(x, Z)` at momentum transfer `x`.
@@ -328,7 +358,7 @@ impl EnergyResModel {
     #[inline]
     pub fn fwhm_kev(&self, energy_kev: f64, fwhm_pct_at_ref: f64, ref_energy_kev: f64) -> f64 {
         let e = energy_kev.max(0.0);
-        match self.model_id {
+        let raw = match self.model_id {
             1 => self.a + self.b * (e + self.c).max(0.0).sqrt(),
             2 => self.a + self.b * (e + self.c * e * e).max(0.0).sqrt(),
             3 => self.a + self.b * (self.c * e).exp(),
@@ -341,7 +371,8 @@ impl EnergyResModel {
                     (fwhm_pct_at_ref / 100.0) * (e * ref_energy_kev).sqrt()
                 }
             }
-        }
+        };
+        raw.max(0.0)
     }
 }
 
@@ -581,5 +612,58 @@ mod tests {
 
         let m5 = EnergyResModel { model_id: 5, a: 1.0, b: 0.5, c: 0.25 };
         assert!((m5.fwhm_kev(4.0, 0.0, 0.0) - 7.0).abs() < 1e-12);
+
+        // Negative intercept at low energy must clamp to >= 0.0 across all parametric models
+        for model_id in 1..=5 {
+            let neg = EnergyResModel { model_id, a: -50.0, b: 0.1, c: 0.0 };
+            assert_eq!(neg.fwhm_kev(1.0, 10.0, 140.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn scatter_ratio_above_two_angstrom_and_empty_lut_guards() {
+        // High-Z material where S(x, Z)/Z is still < 1.0 well past x = 2.0 A^-1
+        let mut rec = sample_material_record();
+        rec.effective_z = 82.0;
+        rec.x_momentum = vec![0.0, 1.0, 2.0, 5.0, 15.0, 50.0];
+        rec.scatter_functions = vec![0.0, 35.0, 58.0, 74.0, 80.5, 82.0];
+        rec.form_factors = vec![82.0, 50.0, 30.0, 12.0, 3.0, 0.5];
+        let table = rec.to_table();
+
+        let r2 = table.scatter_ratio(2.0);
+        let r5 = table.scatter_ratio(5.0);
+        let r60 = table.scatter_ratio(60.0);
+        assert!((r2 - 58.0 / 82.0).abs() < 1e-3, "r2={r2}");
+        assert!((r5 - 74.0 / 82.0).abs() < 1e-3, "r5={r5}");
+        assert!((r60 - 1.0).abs() < 1e-6, "r60={r60}");
+
+        // Unbuilt / empty CrossSectionTable must not panic on lookup or scatter_ratio
+        let empty = CrossSectionTable {
+            material: "empty".to_owned(),
+            density_g_cm3: 1.0,
+            effective_z: 1.0,
+            fluorescence_yield: [0.0; 3],
+            k_xray_energy_kev: [0.0; 6],
+            k_xray_rel_prob: [0.0; 3],
+            max_energy_kev: 0.0,
+            is_solid_state: false,
+            rel_mass: [0.0; 3],
+            k_binding_energy_kev: [0.0; 3],
+            x_momentum: Vec::new(),
+            scatter_functions: Vec::new(),
+            form_factors: Vec::new(),
+            photo: Vec::new(),
+            compton: Vec::new(),
+            coherent: Vec::new(),
+            pair: Vec::new(),
+            linear_lut: Vec::new(),
+            linear_lut_f32: Vec::new(),
+            scatter_ratio_fast: Vec::new(),
+            rayleigh_q_grid: Vec::new(),
+            rayleigh_cdf: Vec::new(),
+        };
+        assert_eq!(empty.lookup_unmasked(140.0).total, 0.0);
+        assert_eq!(empty.lookup_unmasked_f32(140.0).total, 0.0);
+        assert_eq!(empty.scatter_ratio(1.0), 1.0);
     }
 }
