@@ -407,7 +407,15 @@ impl CztDetector {
             }
         }
 
-        let thresh = self.cutoff_kev.max(1.0e-6);
+        // Pixel ASIC discriminator threshold: reject sub-noise-floor Gaussian charge-cloud tails
+        // (`< 50 eV`, or below the electronic noise FWHM when resolution blurring is active)
+        // so unhit neighbor pads do not false-trigger pure Gaussian electronic noise spikes.
+        let noise_floor = if self.simulate_resolution {
+            self.fwhm_electronic_kev
+        } else {
+            0.0
+        };
+        let thresh = self.cutoff_kev.max(noise_floor).max(0.05);
         let sigma_elec = self.fwhm_electronic_kev.max(0.0) / 2.354_820_045_030_949_3;
         for (ix, iy, q_kev) in pad_hits {
             if q_kev <= thresh {

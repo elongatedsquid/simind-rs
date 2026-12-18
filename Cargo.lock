@@ -1244,6 +1244,7 @@ dependencies = [
  "simind-gpu",
  "simind-io",
  "simind-physics",
+ "simind-scoring",
  "tracing",
  "tracing-subscriber",
 ]

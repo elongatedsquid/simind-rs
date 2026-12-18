@@ -312,9 +312,11 @@ impl GpuEngine {
         if ctx.extra_scoring.collim_forced_sigma_pix > 0.0
             || ctx.extra_scoring.pix_spectra
             || ctx.extra_scoring.luke_num_bins > 0
+            || (ctx.extra_scoring.pileup_dead_time_us > 0.0
+                && ctx.extra_scoring.pileup_pulse_summing)
         {
             return Err(GpuError::Unsupported(
-                "specialized collim_forced / pix_spectra / luke scorers are currently CPU-only"
+                "specialized collim_forced / pix_spectra / luke / pulse-summing pileup scorers are currently CPU-only"
                     .to_owned(),
             ));
         }
@@ -434,6 +436,7 @@ impl GpuEngine {
                 penetrate_scat,
                 pileup_survival_fraction,
                 pileup_projections,
+                pileup_spectrum: None,
                 collim_forced: None,
                 pix_spectra: None,
                 luke: None,
@@ -1334,6 +1337,7 @@ impl GpuEngine {
             penetrate_scat,
             pileup_survival_fraction,
             pileup_projections,
+            pileup_spectrum: None,
             collim_forced: None,
             pix_spectra: None,
             luke: None,

@@ -593,5 +593,83 @@ pixel_size_cm = 0.75
         total_aniso > 0.0,
         "anisotropic NIfTI source was mis-scaled outside FOV!"
     );
+
+    // End-to-end Metzler pinhole_penetration + multi-anode CZT + coincident pulse-summing pileup + streaming listmode
+    let full_feat_toml = tmp.0.join("full_feat.toml");
+    fs::write(
+        &full_feat_toml,
+        r#"
+[simulation]
+histories = 3_000
+seed = 2027
+
+[source]
+kind = "point"
+energy_kev = 140.0
+activity_mbq = 500.0
+
+[phantom]
+kind = "ellipsoid"
+material = "h2o"
+half_dims_cm = [4.0, 4.0, 4.0]
+
+[collimator]
+mode = "pinhole"
+material = "pb_sb2"
+focal_length_cm = 12.0
+aperture_radius_cm = 0.20
+half_cone_deg = 30.0
+pinhole_penetration = true
+
+[detector]
+model = "czt"
+crystal = "czt"
+thickness_cm = 0.5
+half_length_x_cm = 15.0
+half_width_y_cm = 15.0
+distance_cm = 10.0
+simulate_backscatter = false
+simulate_xrays = true
+czt_pixel_pitch_cm = 0.25
+czt_cloud_sigma_cm = 0.03
+czt_multi_pixel = true
+
+[scoring]
+matrix_i = 32
+matrix_j = 32
+pixel_size_cm = 0.5
+num_energy_channels = 640
+kev_per_channel = 0.5
+listmode = true
+penetrate = true
+std_error = true
+pileup_dead_time_us = 3.0
+pileup_pulse_summing = true
+"#,
+    )?;
+    let out_full_feat = tmp.0.join("out_full_feat");
+    run_cli(&base_cli(full_feat_toml, out_full_feat.clone()))?;
+    assert!(out_full_feat.join("listmode.csv").exists());
+    assert!(out_full_feat.join("pileup_projections.nii.gz").exists());
+    assert!(out_full_feat.join("pileup_spectrum.csv").exists());
+    let lm_text = fs::read_to_string(out_full_feat.join("listmode.csv"))?;
+    let mut lm_iter = lm_text.lines();
+    assert_eq!(
+        lm_iter.next(),
+        Some("x_cm,y_cm,energy_kev,weight,proj_index,scatter_order,collimator_flag,is_xray")
+    );
+    let lm_rows: Vec<&str> = lm_iter.collect();
+    assert!(
+        lm_rows.len() >= 15,
+        "expected streamed listmode.csv event rows, got {}",
+        lm_rows.len()
+    );
+    for row in &lm_rows {
+        assert_eq!(row.split(',').count(), 8, "malformed listmode CSV row: {row}");
+    }
+    let pu_spec_lines = fs::read_to_string(out_full_feat.join("pileup_spectrum.csv"))?
+        .lines()
+        .count();
+    assert_eq!(pu_spec_lines, 641);
     Ok(())
 }

@@ -21,6 +21,7 @@ simind-core.workspace = true
 simind-io.workspace = true
 simind-physics.workspace = true
 simind-detector.workspace = true
+simind-scoring.workspace = true
 simind-engine.workspace = true
 simind-gpu.workspace = true
 anyhow.workspace = true

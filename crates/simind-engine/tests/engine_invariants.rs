@@ -6,13 +6,15 @@ use ndarray::Array3;
 use simind_core::{CrossSectionSample, EnergyResModel};
 use simind_detector::{Collimator, CztDetector, ScintillationDetector};
 use simind_engine::{
-    run_simulation, ExtraScoringConfig, PhantomModel, RunOptions, SimulationContext, SourceModel,
+    run_simulation, run_simulation_streaming, ExtraScoringConfig, PhantomModel, RunOptions,
+    SimulationContext, SourceModel,
 };
 use simind_io::{PhysicsDatabase, Result, SimSpec};
 use simind_physics::{
     AnalyticalPhantom, AnalyticalSource, IsotopeSampler, MyocardSource, SpectOrbit,
     TransmissionSource, VoxelPhantom,
 };
+use simind_scoring::ListmodeCsvWriter;
 use std::sync::Arc;
 
 #[test]
@@ -63,6 +65,7 @@ fn extra_scorers_myocard_transmission_cover_and_czt_conservation_invariants() ->
             std_error: true,
             penetrate: true,
             pileup_dead_time_us: 2.5,
+            pileup_pulse_summing: true,
             collim_forced_sigma_pix: 1.5,
             pix_spectra: true,
             luke_num_bins: 8,
@@ -87,11 +90,41 @@ fn extra_scorers_myocard_transmission_cover_and_czt_conservation_invariants() ->
     assert!(out.summary.is_all_finite());
     assert!(out.pileup_survival_fraction.is_some_and(|f| f > 0.0 && f <= 1.0));
     assert!(out.pileup_projections.is_some());
+    assert!(out.pileup_spectrum.as_ref().is_some_and(|ps| ps.iter().sum::<f64>() > 0.0));
     assert!(out.collim_forced.is_some());
     assert!(out.pix_spectra.as_ref().is_some_and(|ps| ps.spectra.sum() > 0.0));
     assert!(out.luke.as_ref().is_some_and(|lk| lk.radial_bins.iter().sum::<f64>() > 0.0));
     assert!(out.std_error.is_some());
-    assert!(out.listmode.is_some());
+    let expected_lm_count = out.listmode.as_ref().map_or(0_u64, |lm| lm.events.len() as u64);
+    assert!(expected_lm_count > 0);
+
+    // Wave-chunked streaming listmode must match non-streaming projections and CSV event rows bit-for-bit
+    let tmp_mem_csv = std::env::temp_dir().join(format!("simind_mem_lm_{}.csv", std::process::id()));
+    let tmp_stream_csv =
+        std::env::temp_dir().join(format!("simind_stream_lm_{}.csv", std::process::id()));
+    if let Some(lm) = &out.listmode {
+        lm.write_csv(&tmp_mem_csv)?;
+    }
+    let mut lm_writer = ListmodeCsvWriter::create(&tmp_stream_csv)?;
+    let out_stream = run_simulation_streaming(&arc_ctx, &opts, Some(&mut lm_writer))?;
+    let streamed_rows = lm_writer.finish()?;
+    assert_eq!(streamed_rows, expected_lm_count);
+    assert_eq!(out_stream.projections, out.projections);
+    assert!(out_stream
+        .listmode
+        .as_ref()
+        .is_some_and(|lm| lm.events.is_empty() && lm.total_recorded() == expected_lm_count));
+    let mem_bytes = std::fs::read(&tmp_mem_csv).map_err(|source| simind_io::IoError::Io {
+        path: tmp_mem_csv.clone(),
+        source,
+    })?;
+    let stream_bytes = std::fs::read(&tmp_stream_csv).map_err(|source| simind_io::IoError::Io {
+        path: tmp_stream_csv.clone(),
+        source,
+    })?;
+    let _ = std::fs::remove_file(&tmp_mem_csv);
+    let _ = std::fs::remove_file(&tmp_stream_csv);
+    assert_eq!(stream_bytes, mem_bytes);
 
     // Exact penetrate partition additivity invariant: geom + pen + scat == projections
     if let (Some(g), Some(p), Some(s)) = (&out.penetrate_geom, &out.penetrate_pen, &out.penetrate_scat) {
@@ -166,8 +199,8 @@ fn extra_scorers_myocard_transmission_cover_and_czt_conservation_invariants() ->
             hole_mpath_cm: 0.5,
             cie_grid: None,
             fwhm_electronic_kev: 3.0,
-            cloud_sigma_cm: 0.0,
-            multi_pixel_readout: false,
+            cloud_sigma_cm: 0.03,
+            multi_pixel_readout: true,
             simulate_resolution: true,
             simulate_xrays: false,
             cutoff_kev: 5.0,

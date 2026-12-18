@@ -9,7 +9,8 @@ use simind_detector::{
     PinholeCollimator, ScintillationDetector, SlitSlatCollimator,
 };
 use simind_engine::{
-    run_simulation, ExtraScoringConfig, PhantomModel, RunOptions, SimulationContext, SourceModel,
+    run_simulation, run_simulation_streaming, ExtraScoringConfig, PhantomModel, RunOptions,
+    SimulationContext, SourceModel,
 };
 use simind_io::{
     read_nifti_f32, write_mhd_f32, write_nifti_f32, write_spectrum_csv, write_summary_json,
@@ -19,6 +20,7 @@ use simind_physics::{
     AnalyticalPhantom, AnalyticalSource, IsotopeSampler, JaszczakSource, MyocardSource,
     SpectOrbit, TransmissionSource, VoxelPhantom, VoxelSource,
 };
+use simind_scoring::ListmodeCsvWriter;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -279,6 +281,7 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
             std_error: spec.scoring.std_error,
             penetrate: spec.scoring.penetrate,
             pileup_dead_time_us: spec.scoring.pileup_dead_time_us,
+            pileup_pulse_summing: spec.scoring.pileup_pulse_summing,
             collim_forced_sigma_pix: spec.scoring.collim_forced_sigma_pix,
             pix_spectra: spec.scoring.pix_spectra,
             luke_num_bins: spec.scoring.luke_num_bins,
@@ -293,12 +296,36 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
         command_line: std::env::args().collect::<Vec<_>>().join(" "),
     };
 
+    fs::create_dir_all(&cli.output)
+        .with_context(|| format!("failed to create output dir '{}'", cli.output.display()))?;
+
     let exec_sim = || -> Result<simind_engine::SimulationOutput> {
         if cli.gpu {
             let gpu =
                 simind_gpu::GpuEngine::new().context("failed to initialize wgpu GPU engine")?;
             println!("Using GPU: {} ({})", gpu.adapter_name, gpu.backend_name);
-            dispatch_gpu_or_fallback(gpu.run_simulation(&ctx, &opts), &ctx, &opts)
+            match gpu.run_simulation(&ctx, &opts) {
+                Ok(o) => Ok(o),
+                Err(simind_gpu::GpuError::Unsupported(reason)) => {
+                    eprintln!("GPU note: {reason}; falling back to multi-core CPU.");
+                    if ctx.extra_scoring.listmode {
+                        let mut lm_writer =
+                            ListmodeCsvWriter::create(cli.output.join("listmode.csv"))?;
+                        let o =
+                            run_simulation_streaming(&ctx, &opts, Some(&mut lm_writer))?;
+                        let _ = lm_writer.finish()?;
+                        Ok(o)
+                    } else {
+                        Ok(run_simulation(&ctx, &opts))
+                    }
+                }
+                Err(e) => Err(e).context("GPU simulation failed"),
+            }
+        } else if ctx.extra_scoring.listmode {
+            let mut lm_writer = ListmodeCsvWriter::create(cli.output.join("listmode.csv"))?;
+            let o = run_simulation_streaming(&ctx, &opts, Some(&mut lm_writer))?;
+            let _ = lm_writer.finish()?;
+            Ok(o)
         } else {
             Ok(run_simulation(&ctx, &opts))
         }
@@ -312,9 +339,6 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
     } else {
         exec_sim()?
     };
-
-    fs::create_dir_all(&cli.output)
-        .with_context(|| format!("failed to create output dir '{}'", cli.output.display()))?;
 
     let pix = ctx.config.params.pixel_size_cm();
     let spacing = [pix, pix, pix];
@@ -335,7 +359,9 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
     if let Some(sw) = &out.scattwin {
         sw.write_window_nifti(&cli.output)?;
     }
-    if let Some(lm) = &out.listmode {
+    if let Some(lm) = &out.listmode
+        && lm.streamed_events == 0
+    {
         lm.write_csv(cli.output.join("listmode.csv"))?;
     }
     if let Some(se) = &out.std_error {
@@ -355,6 +381,13 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
     }
     if let Some(pp) = &out.pileup_projections {
         write_nifti_f32(cli.output.join("pileup_projections.nii.gz"), pp, spacing)?;
+    }
+    if let Some(ps_spec) = &out.pileup_spectrum {
+        write_spectrum_csv(
+            cli.output.join("pileup_spectrum.csv"),
+            ps_spec,
+            ctx.config.params.kev_per_channel(),
+        )?;
     }
     if let Some(cf) = &out.collim_forced {
         write_nifti_f32(cli.output.join("collim_forced.nii.gz"), cf, spacing)?;

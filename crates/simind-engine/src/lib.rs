@@ -5,6 +5,6 @@ pub mod tally;
 
 pub use runner::{
     ExtraScoringConfig, PhantomModel, RunOptions, SimulationContext, SimulationOutput, SourceModel,
-    run_simulation,
+    run_simulation, run_simulation_streaming,
 };
 pub use tally::{Tally, TallyF64};
