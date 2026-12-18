@@ -405,10 +405,13 @@ pub fn run_simulation_streaming(
         use_pulse_summing.then(|| vec![0.0_f64; cfg.params.num_energy_channels()]);
 
     let num_threads = rayon::current_num_threads().max(1);
+    // Thread-count-independent deterministic chunk partition (`-j 1` == `-j N` bit-for-bit):
+    // keep ~64+ histories per chunk on small runs (preserving f32x8 SIMD batches) and cap at
+    // 64 chunks per projection for multi-core work stealing across worker threads.
     let num_chunks = if total_histories_per_proj == 0 {
         0
     } else {
-        (num_threads * 8).min(total_histories_per_proj as usize)
+        total_histories_per_proj.div_ceil(64).clamp(1, 64) as usize
     };
     let (base_chunk, rem) = if num_chunks > 0 {
         (

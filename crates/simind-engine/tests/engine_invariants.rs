@@ -126,6 +126,30 @@ fn extra_scorers_myocard_transmission_cover_and_czt_conservation_invariants() ->
     let _ = std::fs::remove_file(&tmp_stream_csv);
     assert_eq!(stream_bytes, mem_bytes);
 
+    // Bit-exact thread-count invariance: 1 worker thread vs 5 worker threads must produce
+    // identical projections, spectrum, and per-history std_error!
+    let pool_1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .map_err(|e| simind_io::IoError::Parse {
+            file: "rayon".to_owned(),
+            line: 0,
+            message: e.to_string(),
+        })?;
+    let pool_5 = rayon::ThreadPoolBuilder::new()
+        .num_threads(5)
+        .build()
+        .map_err(|e| simind_io::IoError::Parse {
+            file: "rayon".to_owned(),
+            line: 0,
+            message: e.to_string(),
+        })?;
+    let out_1t = pool_1.install(|| run_simulation(&arc_ctx, &opts));
+    let out_5t = pool_5.install(|| run_simulation(&arc_ctx, &opts));
+    assert_eq!(out_1t.projections, out_5t.projections);
+    assert_eq!(out_1t.spectrum, out_5t.spectrum);
+    assert_eq!(out_1t.std_error, out_5t.std_error);
+
     // Exact penetrate partition additivity invariant: geom + pen + scat == projections
     if let (Some(g), Some(p), Some(s)) = (&out.penetrate_geom, &out.penetrate_pen, &out.penetrate_scat) {
         for (((&gv, &pv), &sv), &tv) in g.iter().zip(p).zip(s).zip(&out.projections) {
