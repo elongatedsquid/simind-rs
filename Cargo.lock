@@ -1283,7 +1283,6 @@ dependencies = [
  "simind-io",
  "simind-physics",
  "simind-scoring",
- "thiserror 2.0.21",
  "wide",
 ]
 
