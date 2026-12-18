@@ -335,6 +335,53 @@ fn sim_spec_toml_roundtrip_overrides_and_lowering_invariants() -> Result<()> {
     trans.source.kind = "transmission".to_owned();
     let (tr_cfg, _, _, _) = trans.to_engine_configs(&db)?;
     assert!(tr_cfg.flags.transmission_spect());
+
+    // Isotope primary photopeak & photons_per_decay lowering + negative percentage window centering
+    let mut i131_spec = SimSpec::default();
+    i131_spec.source.isotope = Some("i131".to_owned());
+    i131_spec.scoring.energy_window_low_kev = -20.0;
+    i131_spec.scoring.energy_window_high_kev = -20.0;
+    let (i131_cfg, _, _, _) = i131_spec.to_engine_configs(&db)?;
+    assert!((i131_cfg.params.photon_energy_kev().abs() - 364.489).abs() < 0.5);
+    assert!(i131_cfg.params.photons_per_decay() > 1.04 && i131_cfg.params.photons_per_decay() < 1.07);
+    let (i131_lo, i131_hi) = i131_cfg.params.resolved_energy_window_kev();
+    assert!((i131_lo - 364.489 * 0.9).abs() < 0.5 && (i131_hi - 364.489 * 1.1).abs() < 0.5);
+
+    // `preset = "none"` clears default preset, and custom circular override omits hexagonal shift/hole_y pollution
+    let mut custom_circ = SimSpec::default();
+    custom_circ.collimator.preset = Some("none".to_owned());
+    custom_circ.collimator.hole_shape = Some("circular".to_owned());
+    custom_circ.collimator.hole_x_cm = Some(0.30);
+    custom_circ.collimator.septa_x_cm = Some(0.05);
+    custom_circ.collimator.thickness_cm = Some(4.0);
+    let (cc_cfg, _, _, _) = custom_circ.to_engine_configs(&db)?;
+    assert_eq!(cc_cfg.collimator_code(), "none");
+    assert!((cc_cfg.params.collimator_hole_y_cm() - 0.30).abs() < 1e-9);
+    assert!((cc_cfg.params.collimator_septa_y_cm() - 0.05).abs() < 1e-9);
+    assert_eq!(cc_cfg.params.collimator_shift_x_cm(), 0.0);
+    assert_eq!(cc_cfg.params.collimator_shift_y_cm(), 0.0);
+
+    // Strict validation rejects unknown enums, inverted energy windows, and mismatched orbit.radii_cm
+    for bad_fn in [
+        |s: &mut SimSpec| s.source.kind = "sphere".to_owned(),
+        |s: &mut SimSpec| s.phantom.kind = "sphere".to_owned(),
+        |s: &mut SimSpec| s.collimator.mode = "fan-beam".to_owned(),
+        |s: &mut SimSpec| s.collimator.hole_shape = Some("octagon".to_owned()),
+        |s: &mut SimSpec| s.detector.model = "cdte".to_owned(),
+        |s: &mut SimSpec| {
+            s.scoring.energy_window_low_kev = 160.0;
+            s.scoring.energy_window_high_kev = 120.0;
+        },
+        |s: &mut SimSpec| {
+            s.orbit.spect_mode = true;
+            s.orbit.num_projections = 4;
+            s.orbit.radii_cm = Some(vec![20.0, 22.0]);
+        },
+    ] {
+        let mut bs = SimSpec::default();
+        bad_fn(&mut bs);
+        assert!(bs.to_engine_configs(&db).is_err());
+    }
     Ok(())
 }
 
@@ -460,10 +507,32 @@ fn nifti_datatypes_scaling_mhd_and_error_invariants() -> Result<()> {
     trunc_vox[0..4].copy_from_slice(&348_i32.to_le_bytes());
     trunc_vox[40..48].copy_from_slice(&[3, 0, 2, 0, 2, 0, 2, 0]);
     trunc_vox[70..72].copy_from_slice(&16_i16.to_le_bytes());
+    trunc_vox[80..84].copy_from_slice(&1.0_f32.to_le_bytes());
+    trunc_vox[84..88].copy_from_slice(&1.0_f32.to_le_bytes());
+    trunc_vox[88..92].copy_from_slice(&1.0_f32.to_le_bytes());
     trunc_vox[108..112].copy_from_slice(&352.0_f32.to_le_bytes());
     let tv_path = tmp_dir.join("trunc_vox.nii");
     let _ = std::fs::write(&tv_path, &trunc_vox);
     assert!(read_nifti_f32(&tv_path).is_err());
+
+    // Zero pixdim spacing, non-positive dim, and +Inf scaled voxel value must all be rejected cleanly
+    let mut zero_pixdim = zero_slope.clone();
+    zero_pixdim[80..84].copy_from_slice(&0.0_f32.to_le_bytes());
+    let zp_path = tmp_dir.join("zero_pixdim.nii");
+    let _ = std::fs::write(&zp_path, &zero_pixdim);
+    assert!(read_nifti_f32(&zp_path).is_err());
+
+    let mut zero_dim = zero_slope.clone();
+    zero_dim[42..44].copy_from_slice(&0_i16.to_le_bytes());
+    let zd_path = tmp_dir.join("zero_dim.nii");
+    let _ = std::fs::write(&zd_path, &zero_dim);
+    assert!(read_nifti_f32(&zd_path).is_err());
+
+    let mut inf_vox = zero_slope;
+    inf_vox[352..356].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    let iv_path = tmp_dir.join("inf_vox.nii");
+    let _ = std::fs::write(&iv_path, &inf_vox);
+    assert!(read_nifti_f32(&iv_path).is_err());
     Ok(())
 }
 

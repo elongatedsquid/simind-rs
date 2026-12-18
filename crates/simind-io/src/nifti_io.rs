@@ -73,9 +73,20 @@ pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])>
     for d in &mut dim {
         *d = cur.read_i16::<LittleEndian>().unwrap_or(0);
     }
-    let nx = usize::try_from(dim[1].max(1)).unwrap_or(1);
-    let ny = usize::try_from(dim[2].max(1)).unwrap_or(1);
-    let nz = usize::try_from(dim[3].max(1)).unwrap_or(1);
+    let (Some(nx), Some(ny), Some(nz)) = (
+        usize::try_from(dim[1]).ok().filter(|&v| v > 0),
+        usize::try_from(dim[2]).ok().filter(|&v| v > 0),
+        usize::try_from(dim[3]).ok().filter(|&v| v > 0),
+    ) else {
+        return Err(IoError::Parse {
+            file: path.display().to_string(),
+            line: 0,
+            message: format!(
+                "invalid non-positive NIfTI dimensions dim[1..=3]=({}, {}, {})",
+                dim[1], dim[2], dim[3]
+            ),
+        });
+    };
 
     // datatype at offset 70
     cur.set_position(70);
@@ -97,10 +108,28 @@ pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])>
         f64::from(pixdim[2].abs()) * unit_to_cm,
         f64::from(pixdim[3].abs()) * unit_to_cm,
     ];
+    if spacing_cm.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+        return Err(IoError::Parse {
+            file: path.display().to_string(),
+            line: 0,
+            message: format!(
+                "invalid non-positive or non-finite NIfTI voxel spacing pixdim[1..=3]=({}, {}, {})",
+                pixdim[1], pixdim[2], pixdim[3]
+            ),
+        });
+    }
 
     // vox_offset at offset 108, scl_slope at 112, scl_inter at 116
     cur.set_position(108);
-    let vox_offset = cur.read_f32::<LittleEndian>().unwrap_or(352.0).max(348.0) as usize;
+    let vox_offset_raw = cur.read_f32::<LittleEndian>().unwrap_or(352.0);
+    if !vox_offset_raw.is_finite() || vox_offset_raw < 348.0 {
+        return Err(IoError::Parse {
+            file: path.display().to_string(),
+            line: 0,
+            message: format!("invalid NIfTI vox_offset={vox_offset_raw} (expected >= 348)"),
+        });
+    }
+    let vox_offset = vox_offset_raw as usize;
     let scl_slope_raw = cur.read_f32::<LittleEndian>().unwrap_or(0.0);
     let scl_inter_raw = cur.read_f32::<LittleEndian>().unwrap_or(0.0);
     // Per NIfTI-1 spec: if scl_slope == 0.0 (or non-finite), neither slope nor intercept is applied.
@@ -144,11 +173,19 @@ pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])>
             NIFTI_DT_INT16 => f32::from(cur.read_i16::<LittleEndian>().unwrap_or(0)),
             _ => f32::from(cur.read_u8().unwrap_or(0)),
         };
-        *dst = if apply_scaling {
+        let scaled = if apply_scaling {
             v * scl_slope_raw + scl_inter_raw
         } else {
             v
         };
+        if !scaled.is_finite() {
+            return Err(IoError::Parse {
+                file: path.display().to_string(),
+                line: 0,
+                message: format!("non-finite voxel value ({scaled}) in NIfTI payload"),
+            });
+        }
+        *dst = scaled;
     }
 
     Ok((arr, spacing_cm))

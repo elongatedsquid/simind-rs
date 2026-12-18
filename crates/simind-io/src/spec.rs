@@ -381,7 +381,10 @@ impl SimSpec {
         };
 
         if let Some(code) = &self.collimator.preset {
-            cfg.text_vars[0].clone_from(code);
+            let trimmed = code.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                cfg.text_vars[0].clone_from(&trimmed.to_owned());
+            }
         }
         cfg.text_vars[1].clone_from(&self.source.kind);
         if let Some(iso) = &self.source.isotope {
@@ -405,13 +408,108 @@ impl SimSpec {
             cfg.data_files[6].clone_from(bs);
         }
 
-        let p = &mut cfg.params;
-        let hvinit = if self.source.isotope.is_some() {
-            let e_ref = self.source.energy_kev.abs();
-            -if e_ref > 0.0 { e_ref } else { 140.0 }
+        let det_model_lower = self.detector.model.trim().to_ascii_lowercase();
+        if !matches!(det_model_lower.as_str(), "scintillation" | "nai" | "czt") {
+            return Err(IoError::Parse {
+                file: "sim.toml".to_owned(),
+                line: 0,
+                message: format!(
+                    "unknown detector.model '{}' (expected 'scintillation' or 'czt')",
+                    self.detector.model
+                ),
+            });
+        }
+
+        if !self.scoring.energy_window_low_kev.is_finite()
+            || !self.scoring.energy_window_high_kev.is_finite()
+            || (self.scoring.energy_window_low_kev >= 0.0
+                && self.scoring.energy_window_high_kev >= 0.0
+                && self.scoring.energy_window_low_kev > self.scoring.energy_window_high_kev)
+        {
+            return Err(IoError::Parse {
+                file: "sim.toml".to_owned(),
+                line: 0,
+                message: format!(
+                    "invalid energy window [{}, {}] keV (expected finite low <= high)",
+                    self.scoring.energy_window_low_kev, self.scoring.energy_window_high_kev
+                ),
+            });
+        }
+        for (w_idx, w) in self.scoring.extra_windows.iter().enumerate() {
+            if !w.lower_kev.is_finite()
+                || !w.upper_kev.is_finite()
+                || (w.lower_kev >= 0.0 && w.upper_kev >= 0.0 && w.lower_kev > w.upper_kev)
+            {
+                return Err(IoError::Parse {
+                    file: "sim.toml".to_owned(),
+                    line: 0,
+                    message: format!(
+                        "invalid scoring.extra_windows[{w_idx}] [{}, {}] keV",
+                        w.lower_kev, w.upper_kev
+                    ),
+                });
+            }
+        }
+        if let Some(radii) = &self.orbit.radii_cm
+            && !radii.is_empty()
+        {
+            let expected_n = if self.orbit.spect_mode {
+                self.orbit.num_projections.max(1)
+            } else {
+                1
+            };
+            if radii.len() != expected_n || radii.iter().any(|&r| !r.is_finite() || r <= 0.0) {
+                return Err(IoError::Parse {
+                    file: "sim.toml".to_owned(),
+                    line: 0,
+                    message: format!(
+                        "orbit.radii_cm (len={}) must contain {expected_n} finite positive radii matching num_projections",
+                        radii.len()
+                    ),
+                });
+            }
+        }
+
+        let phantom_kind_code = self.phantom.try_kind_code()?;
+        let source_kind_code = self.source.try_kind_code()?;
+
+        let (hvinit, resolved_photons_per_decay) = if let Some(iso_name) = &self.source.isotope {
+            let iso_tbl = db.isotope(iso_name)?;
+            let primary_kev = iso_tbl
+                .lines
+                .iter()
+                .find(|l| l.is_primary_peak && l.energy_kev > 0.0)
+                .or_else(|| {
+                    iso_tbl
+                        .lines
+                        .iter()
+                        .filter(|l| l.abundance > 0.0 && l.energy_kev > 0.0)
+                        .max_by(|a, b| a.abundance.total_cmp(&b.abundance))
+                })
+                .map_or_else(
+                    || {
+                        let e_ref = self.source.energy_kev.abs();
+                        if e_ref > 0.0 { e_ref } else { 140.0 }
+                    },
+                    |l| l.energy_kev,
+                );
+            let total_yield: f64 = iso_tbl
+                .lines
+                .iter()
+                .filter(|l| l.abundance > 0.0 && l.energy_kev > 0.0)
+                .map(|l| l.abundance)
+                .sum();
+            let ppd = if total_yield > 0.0 {
+                total_yield
+            } else {
+                self.source.photons_per_decay
+            };
+            (-primary_kev, ppd)
         } else {
-            self.source.energy_kev
+            (self.source.energy_kev, self.source.photons_per_decay)
         };
+
+        let p = &mut cfg.params;
         let _ = p.set(1, hvinit);
         let _ = p.set(2, self.source.half_dims_cm[0]);
         let _ = p.set(3, self.source.half_dims_cm[1]);
@@ -425,8 +523,8 @@ impl SimSpec {
         let _ = p.set(11, self.detector.backscatter_thickness_cm);
         let _ = p.set(12, self.detector.distance_cm);
         let _ = p.set(13, self.detector.cover_thickness_cm);
-        let _ = p.set(14, self.phantom.kind_code());
-        let _ = p.set(15, self.source.kind_code());
+        let _ = p.set(14, phantom_kind_code);
+        let _ = p.set(15, source_kind_code);
         let _ = p.set(16, self.source.position_cm[0]);
         let _ = p.set(17, self.source.position_cm[1]);
         let _ = p.set(18, self.source.position_cm[2]);
@@ -434,7 +532,7 @@ impl SimSpec {
         let _ = p.set(21, self.scoring.energy_window_low_kev);
         let _ = p.set(22, self.detector.energy_resolution_fwhm_pct);
         let _ = p.set(23, self.detector.intrinsic_spatial_fwhm_cm);
-        let _ = p.set(24, self.source.photons_per_decay);
+        let _ = p.set(24, resolved_photons_per_decay);
         let _ = p.set(25, self.source.activity_mbq);
         let _ = p.set(26, self.simulation.histories as f64 / 1.0e6);
         let _ = p.set(27, self.scoring.kev_per_channel);
@@ -448,8 +546,14 @@ impl SimSpec {
         let _ = p.set(80, self.scoring.num_energy_channels as f64);
         let _ = p.set(83, self.simulation.cutoff_kev);
 
-        // Collimator preset + optional overrides
-        if let Some(code) = &self.collimator.preset {
+        // Collimator preset + optional overrides (`preset = "none"` or `""` clears the default preset)
+        let active_preset = self
+            .collimator
+            .preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+        if let Some(code) = active_preset {
             let rec = db.collimator(code)?;
             cfg.text_vars[0].clone_from(&rec.code);
             let (hx, hy) = match rec.hole_shape_code {
@@ -463,12 +567,21 @@ impl SimSpec {
                 ),
                 _ => (rec.hole_diam_cm, rec.hole_diam_cm),
             };
+            // In Fortran SIMIND `reaini_` (0x4329be, 0x432ac8), `offset_x/y` in `collim.col`
+            // are staggered hole center-shifts ONLY for hexagonal lattices (`|shape| == 3`);
+            // for rectangular/circular presets (e.g. `*HH-MEGP`, `*GZ-LEHR`), they are CZT
+            // pixel-registration offsets and `center_shift_x = center_shift_y = 0.0`.
+            let (off_x, off_y) = if rec.hole_shape_code.abs() == 3 {
+                (rec.offset_x_cm, rec.offset_y_cm)
+            } else {
+                (0.0, 0.0)
+            };
             let _ = p.set(46, hx);
             let _ = p.set(47, hy);
             let _ = p.set(48, rec.septa_cm);
             let _ = p.set(49, rec.septa_cm);
-            let _ = p.set(50, rec.offset_x_cm);
-            let _ = p.set(51, rec.offset_y_cm);
+            let _ = p.set(50, off_x);
+            let _ = p.set(51, off_y);
             let _ = p.set(52, rec.length_cm);
             let _ = p.set(54, f64::from(rec.hole_shape_code));
             let _ = p.set(55, f64::from(rec.col_type_code));
@@ -478,6 +591,15 @@ impl SimSpec {
             if rec.cutoff_kev > 0.0 {
                 let _ = p.set(58, rec.cutoff_kev);
             }
+        }
+        let custom_geom_override = self.collimator.hole_x_cm.is_some()
+            || self.collimator.hole_y_cm.is_some()
+            || self.collimator.septa_x_cm.is_some()
+            || self.collimator.septa_y_cm.is_some()
+            || self.collimator.thickness_cm.is_some()
+            || self.collimator.hole_shape.is_some();
+        if custom_geom_override {
+            let _ = p.set(58, 0.0);
         }
         if let Some(v) = self.collimator.hole_x_cm {
             let _ = p.set(46, v);
@@ -501,17 +623,48 @@ impl SimSpec {
             let _ = p.set(52, v);
         }
         if let Some(shape) = &self.collimator.hole_shape {
-            let code = match shape.to_ascii_lowercase().as_str() {
+            let shape_norm = shape.trim().to_ascii_lowercase();
+            let code = match shape_norm.as_str() {
                 "circular" => 1.0,
-                "square" => 2.0,
+                "square" | "rectangular" => 2.0,
+                "hexagonal" => 3.0,
                 "hexagonal_rotated" => -3.0,
-                _ => 3.0,
+                _ => {
+                    return Err(IoError::Parse {
+                        file: "sim.toml".to_owned(),
+                        line: 0,
+                        message: format!(
+                            "unknown collimator.hole_shape '{shape}' (expected 'circular', 'square', 'hexagonal', or 'hexagonal_rotated')"
+                        ),
+                    });
+                }
             };
             let _ = p.set(54, code);
+            // Prevent default `"ge-legp"` hexagonal `hole_y`, `septa_y`, and `shift_x/y` from polluting
+            // non-hexagonal custom overrides when `preset` was omitted.
+            if matches!(shape_norm.as_str(), "circular" | "square" | "rectangular") {
+                if self.collimator.hole_y_cm.is_none()
+                    && let Some(hx) = self.collimator.hole_x_cm
+                {
+                    let _ = p.set(47, hx);
+                }
+                if self.collimator.septa_y_cm.is_none()
+                    && let Some(sx) = self.collimator.septa_x_cm
+                {
+                    let _ = p.set(49, sx);
+                }
+                if self.collimator.shift_x_cm.is_none() {
+                    let _ = p.set(50, 0.0);
+                }
+                if self.collimator.shift_y_cm.is_none() {
+                    let _ = p.set(51, 0.0);
+                }
+            }
         }
 
-        let mode_lower = self.collimator.mode.to_ascii_lowercase();
+        let mode_lower = self.collimator.mode.trim().to_ascii_lowercase();
         let routine_code = match mode_lower.as_str() {
+            "analytical" | "none" => 0.0,
             "monte_carlo" | "mc" => 1.0,
             "dual" => 2.0,
             "pinhole" => {
@@ -529,7 +682,26 @@ impl SimSpec {
                 let _ = p.set(57, self.collimator.focal_length_cm);
                 3.0
             }
-            _ => 0.0,
+            "converging" => {
+                let _ = p.set(55, 1.0);
+                let _ = p.set(57, self.collimator.focal_length_cm);
+                0.0
+            }
+            "diverging" => {
+                let _ = p.set(55, 2.0);
+                let _ = p.set(57, self.collimator.focal_length_cm);
+                0.0
+            }
+            _ => {
+                return Err(IoError::Parse {
+                    file: "sim.toml".to_owned(),
+                    line: 0,
+                    message: format!(
+                        "unknown collimator.mode '{}' (expected 'analytical', 'monte_carlo', 'dual', 'pinhole', 'fan_beam', 'slit_slat', 'converging', 'diverging', or 'none')",
+                        self.collimator.mode
+                    ),
+                });
+            }
         };
         let _ = p.set(53, routine_code);
 
@@ -580,28 +752,44 @@ impl SimSpec {
 }
 
 impl SourceSection {
-    fn kind_code(&self) -> f64 {
-        match self.kind.to_ascii_lowercase().as_str() {
-            "ellipsoid" => 1.0,
-            "box" | "rectangular_box" => 2.0,
-            "vertical_cylinder" => 3.0,
-            "horizontal_cylinder" => 4.0,
-            "voxel" => 6.0,
-            "jaszczak" => 9.0,
-            "myocardium" | "myocard" => 10.0,
-            _ => 5.0, // Point / Transmission
+    fn try_kind_code(&self) -> Result<f64> {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "ellipsoid" => Ok(1.0),
+            "box" | "rectangular_box" => Ok(2.0),
+            "vertical_cylinder" => Ok(3.0),
+            "horizontal_cylinder" => Ok(4.0),
+            "point" | "transmission" => Ok(5.0),
+            "voxel" => Ok(6.0),
+            "jaszczak" => Ok(9.0),
+            "myocardium" | "myocard" => Ok(10.0),
+            _ => Err(IoError::Parse {
+                file: "sim.toml".to_owned(),
+                line: 0,
+                message: format!(
+                    "unknown source.kind '{}' (expected 'point', 'ellipsoid', 'box', 'horizontal_cylinder', 'vertical_cylinder', 'voxel', 'jaszczak', 'myocardium', or 'transmission')",
+                    self.kind
+                ),
+            }),
         }
     }
 }
 
 impl PhantomSection {
-    fn kind_code(&self) -> f64 {
-        match self.kind.to_ascii_lowercase().as_str() {
-            "ellipsoid" => 1.0,
-            "box" | "rectangular_box" => 2.0,
-            "vertical_cylinder" => 3.0,
-            "voxel" => 5.0,
-            _ => 4.0, // HorizontalCylinder
+    fn try_kind_code(&self) -> Result<f64> {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "ellipsoid" => Ok(1.0),
+            "box" | "rectangular_box" => Ok(2.0),
+            "vertical_cylinder" => Ok(3.0),
+            "horizontal_cylinder" => Ok(4.0),
+            "voxel" => Ok(5.0),
+            _ => Err(IoError::Parse {
+                file: "sim.toml".to_owned(),
+                line: 0,
+                message: format!(
+                    "unknown phantom.kind '{}' (expected 'horizontal_cylinder', 'vertical_cylinder', 'ellipsoid', 'box', or 'voxel')",
+                    self.kind
+                ),
+            }),
         }
     }
 }

@@ -61,7 +61,13 @@ impl ScintillationDetector {
         let p = &cfg.params;
         let dety = p.detector_width_y_cm();
         let fwhm_energy_pct = p.energy_resolution_fwhm_pct();
-        let ref_energy_kev = p.photon_energy_kev().abs();
+        // In SIMIND (`reaini_` 0x433aa7), positive `Index 22` (%) in isotope mode (`Index 1 < 0`)
+        // is calibrated at Tc-99m (140.5 keV), while `|Index 1|` centers percentage energy windows.
+        let ref_energy_kev = if p.is_isotope_mode() {
+            140.5
+        } else {
+            p.photon_energy_kev().abs()
+        };
         let fwhm_spatial_cm = p.intrinsic_spatial_fwhm_cm();
         let energy_sigma_coeff = if ref_energy_kev > 0.0 {
             (fwhm_energy_pct / 100.0) * ref_energy_kev.sqrt() * FWHM_TO_SIGMA

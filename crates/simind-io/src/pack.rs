@@ -54,15 +54,20 @@ impl PhysicsDatabase {
                 message: "invalid physics.pack header (expected SPK2 v2 format)".to_owned(),
             });
         }
-        let toc_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
-        if 8 + toc_len > raw.len() {
+        let toc_len = usize::try_from(u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]))
+            .map_err(|_| IoError::Parse {
+                file: label.to_owned(),
+                line: 0,
+                message: "physics.pack ToC length exceeds platform address space".to_owned(),
+            })?;
+        let Some(toc_end) = 8_usize.checked_add(toc_len).filter(|&end| end <= raw.len()) else {
             return Err(IoError::Parse {
                 file: label.to_owned(),
                 line: 0,
                 message: "truncated physics.pack ToC".to_owned(),
             });
-        }
-        let toc_raw = gunzip_slice(&raw[8..8 + toc_len], label)?;
+        };
+        let toc_raw = gunzip_slice(&raw[8..toc_end], label)?;
         let toc: PhysicsPackToc = postcard::from_bytes(&toc_raw).map_err(|e| IoError::Parse {
             file: label.to_owned(),
             line: 0,
@@ -91,8 +96,16 @@ impl PhysicsDatabase {
         for m in &pack.materials {
             let encoded = postcard::to_stdvec(m)?;
             let gz = gzip_bytes(&encoded, path)?;
-            let offset = payload.len() as u32;
-            let len = gz.len() as u32;
+            let offset = u32::try_from(payload.len()).map_err(|_| IoError::Parse {
+                file: path.display().to_string(),
+                line: 0,
+                message: "physics.pack payload exceeds 4 GiB u32 offset limit".to_owned(),
+            })?;
+            let len = u32::try_from(gz.len()).map_err(|_| IoError::Parse {
+                file: path.display().to_string(),
+                line: 0,
+                message: "physics.pack material entry exceeds 4 GiB u32 length limit".to_owned(),
+            })?;
             payload.extend_from_slice(&gz);
             mat_entries.push(PackEntry {
                 name: m.material.clone(),
@@ -103,8 +116,16 @@ impl PhysicsDatabase {
         for iso in &pack.isotopes {
             let encoded = postcard::to_stdvec(iso)?;
             let gz = gzip_bytes(&encoded, path)?;
-            let offset = payload.len() as u32;
-            let len = gz.len() as u32;
+            let offset = u32::try_from(payload.len()).map_err(|_| IoError::Parse {
+                file: path.display().to_string(),
+                line: 0,
+                message: "physics.pack payload exceeds 4 GiB u32 offset limit".to_owned(),
+            })?;
+            let len = u32::try_from(gz.len()).map_err(|_| IoError::Parse {
+                file: path.display().to_string(),
+                line: 0,
+                message: "physics.pack isotope entry exceeds 4 GiB u32 length limit".to_owned(),
+            })?;
             payload.extend_from_slice(&gz);
             iso_entries.push(PackEntry {
                 name: iso.name.clone(),
@@ -122,10 +143,15 @@ impl PhysicsDatabase {
         };
         let toc_encoded = postcard::to_stdvec(&toc)?;
         let toc_gz = gzip_bytes(&toc_encoded, path)?;
+        let toc_gz_len = u32::try_from(toc_gz.len()).map_err(|_| IoError::Parse {
+            file: path.display().to_string(),
+            line: 0,
+            message: "physics.pack ToC exceeds 4 GiB u32 length limit".to_owned(),
+        })?;
 
-        let mut out = Vec::with_capacity(8 + toc_gz.len() + payload.len());
+        let mut out = Vec::with_capacity(8_usize.saturating_add(toc_gz.len()).saturating_add(payload.len()));
         out.extend_from_slice(PACK_V2_MAGIC);
-        let _ = out.write_u32::<LittleEndian>(toc_gz.len() as u32);
+        let _ = out.write_u32::<LittleEndian>(toc_gz_len);
         out.extend_from_slice(&toc_gz);
         out.extend_from_slice(&payload);
 
@@ -136,8 +162,23 @@ impl PhysicsDatabase {
     }
 
     #[inline]
-    fn payload_base(&self) -> usize {
-        8 + (u32::from_le_bytes([self.raw[4], self.raw[5], self.raw[6], self.raw[7]]) as usize)
+    fn entry_slice(&self, entry: &PackEntry, kind: &str, needle: &str) -> Result<&[u8]> {
+        let toc_u32 = u32::from_le_bytes([self.raw[4], self.raw[5], self.raw[6], self.raw[7]]);
+        let slice_opt = usize::try_from(toc_u32)
+            .ok()
+            .and_then(|t| 8_usize.checked_add(t))
+            .and_then(|base| usize::try_from(entry.offset).ok().and_then(|o| base.checked_add(o)))
+            .and_then(|start| {
+                usize::try_from(entry.len)
+                    .ok()
+                    .and_then(|l| start.checked_add(l))
+                    .and_then(|end| self.raw.get(start..end))
+            });
+        slice_opt.ok_or_else(|| IoError::Parse {
+            file: "physics.pack".to_owned(),
+            line: 0,
+            message: format!("corrupt {kind} entry '{needle}'"),
+        })
     }
 
     /// Look up a material by name (case-insensitive, e.g. `"h2o"`, `"nai"`, `"pb_sb2"`, `"pmt"`)
@@ -154,13 +195,7 @@ impl PhysicsDatabase {
                 line: 0,
                 message: format!("unknown material '{needle}'"),
             })?;
-        let start = self.payload_base() + (entry.offset as usize);
-        let end = start + (entry.len as usize);
-        let slice = self.raw.get(start..end).ok_or_else(|| IoError::Parse {
-            file: "physics.pack".to_owned(),
-            line: 0,
-            message: format!("corrupt material entry '{needle}'"),
-        })?;
+        let slice = self.entry_slice(entry, "material", needle)?;
         let raw = gunzip_slice(slice, needle)?;
         let rec: MaterialRecord = postcard::from_bytes(&raw).map_err(|e| IoError::Parse {
             file: "physics.pack".to_owned(),
@@ -200,13 +235,7 @@ impl PhysicsDatabase {
                 line: 0,
                 message: format!("unknown isotope '{needle}'"),
             })?;
-        let start = self.payload_base() + (entry.offset as usize);
-        let end = start + (entry.len as usize);
-        let slice = self.raw.get(start..end).ok_or_else(|| IoError::Parse {
-            file: "physics.pack".to_owned(),
-            line: 0,
-            message: format!("corrupt isotope entry '{needle}'"),
-        })?;
+        let slice = self.entry_slice(entry, "isotope", needle)?;
         let raw = gunzip_slice(slice, needle)?;
         postcard::from_bytes(&raw).map_err(|e| IoError::Parse {
             file: "physics.pack".to_owned(),
