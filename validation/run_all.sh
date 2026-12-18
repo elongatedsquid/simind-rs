@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-echo "[1/3] Running Rust clippy (--all-targets) + workspace unit/integration/GPU tests (76 tests)..."
+echo "[1/3] Running Rust clippy (--all-targets) + workspace unit/property/cross-path/GPU/Fortran-diff tests (105 tests)..."
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 

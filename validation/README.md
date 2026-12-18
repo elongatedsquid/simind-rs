@@ -7,7 +7,7 @@ Self-contained test environment verifying **CPU 1-thread**, **CPU multi-thread (
 ```text
 validation/
 ├── README.md                  # This guide
-├── run_all.sh                 # One-command runner (clippy --all-targets + 76 Rust tests + 77 parity checks)
+├── run_all.sh                 # One-command runner (clippy --all-targets + 105 Rust tests + 77 parity checks)
 ├── validate_parity.py         # Automated 77-check statistical, mathematical & code validation suite
 ├── configs/
 │   ├── tc99m_legp.toml        # Tc-99m 140 keV point source in water, GE-LEGP (matches Fortran simind.smc)
@@ -28,7 +28,7 @@ validation/
 
 ## Quickstart
 
-Run everything (Clippy `--all-targets -D warnings`, 76 Rust unit/integration/GPU/CLI tests at 100.00% `cargo-llvm-cov` line & function coverage across all 35 source files, release build, and all 77 scientific/statistical/code checks + 12-panel PNG):
+Run everything (Clippy `--all-targets -D warnings`, 105 Rust unit/property/cross-path/GPU/CLI/Fortran-differential tests, release build, and all 77 scientific/statistical/code checks + 12-panel PNG):
 
 ```bash
 ./validation/run_all.sh
@@ -42,9 +42,9 @@ python3 validation/validate_parity.py
 python3 validation/validate_parity.py --no-plots
 ```
 
-## What Is Verified (153 Total Automated Checks, 100.00% Line & Function Coverage)
+## What Is Verified (182 Total Automated Checks)
 
-- **76 Rust Workspace Tests (`cargo test --workspace`, `8,528 / 8,528` lines = 100.00%, `524 / 524` functions = 100.00%, `11,952 / 11,976` regions = 99.80%):** fast-math & `const fn` LUT accuracy, degree-7 Chebyshev `f32x8` SIMD kernels, $SO(3)$ rotation & polar-singularity invariants, unbiased cone importance-sampling weights, Klein-Nishina normalization & inverse-CDF moments, Rayleigh $q$-CDF & single/multi-element K-X-rays, exact ray-surface hit equations, 3D Amanatides-Woo DDA & macro-voxel Woodcock optical-depth inverse identities, MC collimator hexagonal/square/circular lattice hole IDs & septal-penetration partitioning, CZT Hecht/CIE, Jaszczak/Myocard/DynamicTAC, FFT PSF count conservation, NIfTI/MHD/TOML/`physics.pack` round-trips & NaN/corruption rejection, CLI library + binary end-to-end workflows, deterministic seed reproducibility, and CPU-vs-GPU parity across analytical, 3D voxel SPECT, Dual/None/MC collimators, native GPU `penetrate` & `std_error` scorers, and I-131 runs.
+- **105 Rust Workspace Tests (`cargo test --workspace` — unit tests, 24 `proptest` property suites across 5 crates, 4-way cross-path & variance-reduction equivalence suite, GPU parity suite, CLI E2E suite, and live 8-scenario × CPU/GPU Fortran SIMIND V8.0 differential suite):** fast-math & `const fn` LUT accuracy across full IEEE-754 bit ranges, Cody-Waite `f32x8` SIMD `fast_exp_f32x8` & Chebyshev GTF kernels, cancellation-free $SO(3)$ rotation & near-axial singularity invariants, unbiased cone importance-sampling weights, Klein-Nishina normalization & inverse-CDF moments, Rayleigh $q$-CDF & single/multi-element K-X-rays, exact ray-surface hit & semigroup equations (including Z-axis `VerticalCylinder`), 3D Amanatides-Woo DDA & macro-voxel Woodcock optical-depth inverse identities, lattice-dithered MC collimator hexagonal/square/circular hole IDs & septal-penetration partitioning, CZT Hecht/CIE & multi-anode charge conservation, Jaszczak/Myocard/DynamicTAC, FFT PSF count conservation, NIfTI/MHD/TOML/`physics.pack` fuzzing & NaN/corruption rejection, 4-way `f32x8` SIMD vs scalar `f64` vs general `f64` vs `wgpu` WGSL equivalence, forced crystal interaction & `linear_theta_sampling` unbiasedness, `cutoff_kev` phantom scoping, and live differential verification against Fortran SIMIND V8.0.
 - **77 Statistical, Mathematical, Physical & Code Checks (`validate_parity.py` + 12-Panel PNG):**
   1. **All 14 Fortran `simind.res` Metrics (CPU 1T, CPU MT, GPU):** `AcceptanceAngle`, `Sensitivity` (`cps/MBq` & `cpm/µCi`), `CountRate` (E-window & spectrum), `Efficiency` (spectrum & E-window), `MaxValue` (spectrum & projection), `Scatter/Primary`, `Scatter/Total`, and `Scatter orders 1/2/3 (%)`.
   2. **512-Channel Energy Spectrum & Klein-Nishina Landmarks:** Full-spectrum $L_2$, Pearson $R^2 > 0.9986$, photopeak FWHM, $180^\circ$ backscatter peak (`92.2 keV`), and Compton edge valley (`47.8 keV`).

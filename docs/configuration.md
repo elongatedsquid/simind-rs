@@ -41,10 +41,10 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `histories` | `u64` | `1_000_000` | Number of primary photon histories simulated **per projection**. |
 | `seed` | `u64` | `42` | Master seed for deterministic `xoshiro256++` chunk substreams. |
 | `max_scatter_orders` | `u32` | `3` | Maximum photon scatter orders tracked inside the phantom (`0` disables scatter). |
-| `cutoff_kev` | `f64` | `0.0` | Low-energy transport cutoff in keV (`0.0` tracks down to absorption). |
+| `cutoff_kev` | `f64` | `0.0` | Phantom scatter low-energy cutoff in keV (`0.0` tracks up to `max_scatter_orders`; non-zero switches default max scatter orders to `10`, filters out isotope decay lines `<= cutoff_kev` while preserving total decay yield normalization, and never force-absorbs crystal or collimator K-X-rays; negative values resolve as `lowest_window_kev - abs(cutoff_kev)`). |
 | `linear_theta_sampling` | `bool` | `true` | If `true`, samples forced-detection polar angle $\theta$ linearly in $[0, \theta_{\max}]$ with weight $\frac{1}{2}\theta_{\max}\sin\theta$; if `false`, samples $\cos\theta$ uniformly in solid angle. |
 | `simulate_phantom_scatter` | `bool` | `true` | Master toggle for phantom Compton/Rayleigh scattering. |
-| `fortran_v8_compat` | `bool` | `false` | Opt-in legacy Fortran SIMIND V8.0 binary compatibility mode (`false` uses physically exact phantom and PMT scatter functions $S(x,Z)$ and unit-normalized continuous Rayleigh phase functions; `true` reproduces upstream Fortran V8.0's 31-bin `w_scattering_` $\sin(0)=0$ Rayleigh table and un-restored `c_user_+0x364` `IMAT=3` crystal table lookup on multi-order analog continuation for exact V8.0 oracle benchmarking). |
+| `fortran_v8_compat` | `bool` | `false` | Opt-in legacy Fortran SIMIND V8.0 binary compatibility mode (`false` uses physically exact phantom and PMT scatter functions $S(x,Z)$, unit-normalized continuous Rayleigh phase functions, square-grid unshifted circular-hole area, and immediate post-Compton cutoff termination; `true` reproduces upstream Fortran V8.0's 31-bin `w_scattering_` $\sin(0)=0$ Rayleigh table, `IMAT=3` crystal table lookup on multi-order analog continuation, `hole_shape_` hexagonal close-packed unit-cell area on circular-hole presets, and `MAIN__` pre-Compton cutoff loop termination for exact V8.0 oracle benchmarking). |
 
 ---
 
@@ -52,7 +52,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `kind` | `string` | `"point"` | Source geometry (strictly validated): `"point"`, `"ellipsoid"`, `"box"`, `"horizontal_cylinder"`, `"vertical_cylinder"`, `"voxel"`, `"jaszczak"`, `"myocardium"`, or `"transmission"` (camera-mounted gantry-frame sheet/line source). |
+| `kind` | `string` | `"point"` | Source geometry (strictly validated): `"point"`, `"ellipsoid"`, `"box"`, `"horizontal_cylinder"` (axis along X), `"vertical_cylinder"` (axis along Z), `"voxel"`, `"jaszczak"`, `"myocardium"`, or `"transmission"` (camera-mounted gantry-frame sheet/line source). |
 | `energy_kev` | `f64` | `140.0` | Monoenergetic emission energy in keV (used when `isotope` is omitted, or to set the beam energy when `kind = "transmission"`). |
 | `isotope` | `string?` | *(none)* | Optional isotope name resolved from `physics.pack` (case-insensitive, e.g. `"tc99m"`, `"i131"`, `"i123"`, `"in111"`, `"lu177"`). When set, energies and total decay yield are sampled from the `.isd` table, negative percentage energy windows center on the primary emission peak, and `energy_resolution_fwhm_pct` remains calibrated at `140.5 keV` (`reaini_`). |
 | `activity_mbq` | `f64` | `1.0` | Total source activity in MBq (used to normalize count rates and sensitivity in `cps/MBq`). |
@@ -63,6 +63,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `spheres` | `Array<Table>` | `[]` | Jaszczak spheres (`{ center_cm, radii_cm, activity_rel }`) when `kind = "jaszczak"`. |
 | `myocard_wall_thickness_cm` | `f64` | `1.0` | Left-ventricle wall thickness (cm) when `kind = "myocardium"`. |
 | `myocard_defect_deg` | `[f64; 2]?` | *(none)* | Optional perfusion defect wedge `[phi_min_deg, phi_max_deg]` when `kind = "myocardium"`. |
+| `cone_angle_deg` | `f64?` | *(none)* | Optional explicit forced-detection emission half-cone angle in degrees (`(0.0, 90.0]`, mapping to SIMIND Index 19 `= -deg`) for wide-angle Monte Carlo septal-penetration runs. |
 
 ---
 
@@ -99,6 +100,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `half_cone_deg` | `f64` | `30.0` | Pinhole acceptance half-cone angle (degrees) when `mode = "pinhole"`. |
 | `pinhole_penetration` | `bool` | `false` | Enable exact 3D Metzler oblique double-cone knife-edge attenuation for `mode = "pinhole"` (and oblique double-wedge knife-edge attenuation for `mode = "slit_slat"`), flagging attenuated edge rays with `collimator_flag = 1`. |
 | `slit_width_cm`, `slat_height_cm`, `slat_gap_cm`, `slat_septa_cm` | `f64` | `0.3`, `3.0`, `0.2`, `0.05` | Slit-slat geometry (cm) when `mode = "slit_slat"`. |
+| `random_movement` | `bool` | `true` | Randomize parallel-hole Monte Carlo collimator lattice phase uniformly over one periodic unit cell per entering photon (`collim_1_` Index 59), eliminating fixed septal-crossing shadows and Moiré artifacts on CPU and GPU. |
 
 ---
 
