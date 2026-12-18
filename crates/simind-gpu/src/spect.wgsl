@@ -664,14 +664,14 @@ fn sample_source_pos(rng: ptr<function, vec4<u32>>) -> vec3<f32> {
         }
         return cfg.src_pos.xyz;
     }
-    // Cylinder (3=vert_cyl along Y, 4=horiz_cyl along X)
+    // Cylinder (3=vert_cyl along Z, 4=horiz_cyl along X)
     let r = sqrt(rng_f32(rng));
     let phi = TAU * rng_f32(rng);
     let u = r * cos(phi);
     let v = r * sin(phi);
     let a = 2.0 * rng_f32(rng) - 1.0;
     if cfg.source_kind == 3u {
-        return vec3<f32>(u * cfg.src_half.x, a * cfg.src_half.y, v * cfg.src_half.z) + cfg.src_pos.xyz;
+        return vec3<f32>(u * cfg.src_half.x, v * cfg.src_half.y, a * cfg.src_half.z) + cfg.src_pos.xyz;
     }
     return vec3<f32>(a * cfg.src_half.x, u * cfg.src_half.y, v * cfg.src_half.z) + cfg.src_pos.xyz;
 }
@@ -698,8 +698,8 @@ fn phantom_contains(pos: vec3<f32>) -> bool {
         return abs(pos.x) <= h.x && abs(pos.y) <= h.y && abs(pos.z) <= h.z;
     }
     let px = pos.x * cfg.phant_inv_half.x;
-    let pz = pos.z * cfg.phant_inv_half.z;
-    return abs(pos.y) <= h.y && (px * px + pz * pz) <= 1.0;
+    let py = pos.y * cfg.phant_inv_half.y;
+    return abs(pos.z) <= h.z && (px * px + py * py) <= 1.0;
 }
 
 // Entry distance and interior chord length `vec2(t_enter, chord)` for arbitrary (interior or exterior) rays.
@@ -742,11 +742,11 @@ fn ray_entry_and_chord_analytical(pos: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
         let t1 = (-b + s) / a;
         return select(vec2<f32>(0.0, 0.0), vec2<f32>(t_start, t1 - t_start), t1 > t_start);
     }
-    // Cylinders (4=horizontal along X, 3=vertical along Y)
+    // Cylinders (4=horizontal along X, 3=vertical along Z)
     let is_horiz = cfg.phantom_kind == 4u;
-    let p_ax = select(pos.y, pos.x, is_horiz);
-    let d_ax = select(dir.y, dir.x, is_horiz);
-    let h_ax = select(h.y, h.x, is_horiz);
+    let p_ax = select(pos.z, pos.x, is_horiz);
+    let d_ax = select(dir.z, dir.x, is_horiz);
+    let h_ax = select(h.z, h.x, is_horiz);
     var ta0 = -1.0e30;
     var ta1 = 1.0e30;
     if abs(d_ax) < 1.0e-7 {
@@ -760,8 +760,8 @@ fn ray_entry_and_chord_analytical(pos: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
     }
     let u0 = select(pos.x * cfg.phant_inv_half.x, pos.y * cfg.phant_inv_half.y, is_horiz);
     let du = select(dir.x * cfg.phant_inv_half.x, dir.y * cfg.phant_inv_half.y, is_horiz);
-    let v0 = pos.z * cfg.phant_inv_half.z;
-    let dv = dir.z * cfg.phant_inv_half.z;
+    let v0 = select(pos.y * cfg.phant_inv_half.y, pos.z * cfg.phant_inv_half.z, is_horiz);
+    let dv = select(dir.y * cfg.phant_inv_half.y, dir.z * cfg.phant_inv_half.z, is_horiz);
     let a = du * du + dv * dv;
     let b = u0 * du + v0 * dv;
     let c = u0 * u0 + v0 * v0 - 1.0;
@@ -835,23 +835,23 @@ fn path_to_exit_analytical(pos: vec3<f32>, dir: vec3<f32>) -> f32 {
         }
         return select(0.0, t_min, t_min < 1.0e29);
     }
-    // Vertical cylinder along Y
+    // Vertical cylinder along Z
     let px = pos.x * cfg.phant_inv_half.x;
-    let pz = pos.z * cfg.phant_inv_half.z;
+    let py = pos.y * cfg.phant_inv_half.y;
     let dx = dir.x * cfg.phant_inv_half.x;
-    let dz = dir.z * cfg.phant_inv_half.z;
-    let a = dx * dx + dz * dz;
+    let dy = dir.y * cfg.phant_inv_half.y;
+    let a = dx * dx + dy * dy;
     var t = 1.0e30;
     if a > 1.0e-12 {
-        let b = px * dx + pz * dz;
-        let c = px * px + pz * pz - 1.0;
+        let b = px * dx + py * dy;
+        let c = px * px + py * py - 1.0;
         t = max((-b + sqrt(max(b * b - a * c, 0.0))) / a, 0.0);
     }
-    if abs(dir.y) > 1.0e-7 {
-        let y_hit = pos.y + dir.y * t;
-        if t >= 1.0e29 || abs(y_hit) > cfg.phant_half.y {
-            let cap = select(-cfg.phant_half.y, cfg.phant_half.y, dir.y > 0.0);
-            t = max((cap - pos.y) / dir.y, 0.0);
+    if abs(dir.z) > 1.0e-7 {
+        let z_hit = pos.z + dir.z * t;
+        if t >= 1.0e29 || abs(z_hit) > cfg.phant_half.z {
+            let cap = select(-cfg.phant_half.z, cfg.phant_half.z, dir.z > 0.0);
+            t = max((cap - pos.z) / dir.z, 0.0);
         }
     }
     return select(0.0, t, t < 1.0e29);

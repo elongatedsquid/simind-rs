@@ -49,8 +49,8 @@ impl AnalyticalPhantom {
             }
             PhantomType::VerticalCylinder => {
                 let nx = pos.x * inv.x;
-                let nz = pos.z * inv.z;
-                pos.y.abs() <= h.y && nx * nx + nz * nz <= 1.0
+                let ny = pos.y * inv.y;
+                pos.z.abs() <= h.z && nx * nx + ny * ny <= 1.0
             }
             _ => pos.x.abs() <= h.x && pos.y.abs() <= h.y && pos.z.abs() <= h.z,
         }
@@ -99,11 +99,11 @@ impl AnalyticalPhantom {
             }
             PhantomType::HorizontalCylinder => Self::cyl_interval(pos, dir, h.x, inv.y, inv.z),
             PhantomType::VerticalCylinder => Self::cyl_interval(
-                DVec3::new(pos.y, pos.x, pos.z),
-                DVec3::new(dir.y, dir.x, dir.z),
-                h.y,
+                DVec3::new(pos.z, pos.x, pos.y),
+                DVec3::new(dir.z, dir.x, dir.y),
+                h.z,
                 inv.x,
-                inv.z,
+                inv.y,
             ),
             _ => ray_box_interval(pos, dir, h).map(|(t0, t1)| (t0, t1 - t0)),
         }

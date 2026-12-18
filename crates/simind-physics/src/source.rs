@@ -46,9 +46,9 @@ impl AnalyticalSource {
                 DVec3::new(x, y * h.y, z * h.z)
             }
             SourceType::VerticalCylinder => {
-                let y = (2.0 * rng.uniform() - 1.0) * h.y;
-                let (x, z) = sample_unit_disk(rng);
-                DVec3::new(x * h.x, y, z * h.z)
+                let z = (2.0 * rng.uniform() - 1.0) * h.z;
+                let (x, y) = sample_unit_disk(rng);
+                DVec3::new(x * h.x, y * h.y, z)
             }
             SourceType::Point
             | SourceType::VoxelMap

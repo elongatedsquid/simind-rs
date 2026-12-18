@@ -281,12 +281,12 @@ pub fn path_to_horiz_cylinder_f32(
 }
 
 /// Distance from an interior point `pos` along unit ray `dir` to a vertical elliptical cylinder
-/// (axis along Y: `|y| <= half_dims.y`, cross-section `(x/a)^2 + (z/c)^2 <= 1`).
+/// (axis along Z: `|z| <= half_dims.z`, cross-section `(x/a)^2 + (y/b)^2 <= 1`, matching `phpath_` `iphant == 3`).
 #[inline]
 pub fn path_to_vert_cylinder(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
-    let p_swapped = DVec3::new(pos.y, pos.x, pos.z);
-    let d_swapped = DVec3::new(dir.y, dir.x, dir.z);
-    let h_swapped = DVec3::new(half_dims.y, half_dims.x, half_dims.z);
+    let p_swapped = DVec3::new(pos.z, pos.x, pos.y);
+    let d_swapped = DVec3::new(dir.z, dir.x, dir.y);
+    let h_swapped = DVec3::new(half_dims.z, half_dims.x, half_dims.y);
     path_to_horiz_cylinder(p_swapped, d_swapped, h_swapped)
 }
 
@@ -412,8 +412,8 @@ mod tests {
 
             let tv = path_to_vert_cylinder(p0, dir, h);
             let pv = p0 + dir * tv;
-            let v_cap = (pv.y.abs() - h.y).abs() < 1e-11;
-            let v_wall = ((pv.x / h.x).powi(2) + (pv.z / h.z).powi(2) - 1.0).abs() < 1e-11;
+            let v_cap = (pv.z.abs() - h.z).abs() < 1e-11;
+            let v_wall = ((pv.x / h.x).powi(2) + (pv.y / h.y).powi(2) - 1.0).abs() < 1e-11;
             assert!(v_cap || v_wall);
         }
 

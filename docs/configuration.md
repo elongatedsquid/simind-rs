@@ -70,7 +70,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `kind` | `string` | `"horizontal_cylinder"` | Phantom geometry: `"horizontal_cylinder"` (axis along X), `"vertical_cylinder"` (axis along Y), `"ellipsoid"`, `"box"` (or `"rectangular_box"`), or `"voxel"`. |
+| `kind` | `string` | `"horizontal_cylinder"` | Phantom geometry: `"horizontal_cylinder"` (axis along X), `"vertical_cylinder"` (axis along Z), `"ellipsoid"`, `"box"` (or `"rectangular_box"`), or `"voxel"`. |
 | `material` | `string` | `"h2o"` | Primary phantom material from `physics.pack` (e.g. `"h2o"`, `"tissue"`, `"air"`). |
 | `secondary_material` | `string?` | *(none)* | Optional high-density material (e.g. `"bone"`) used in voxel phantoms wherever voxel density exceeds `1.17 g/cm^3`. |
 | `half_dims_cm` | `[f64; 3]` | `[8.32, 11.0, 11.0]` | Half-dimensions `[hx, hy, hz]` in cm for analytical phantoms. |

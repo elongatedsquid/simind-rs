@@ -639,15 +639,16 @@ fn gpu_analytical_shapes_collimators_and_pileup_invariants() -> TestResult {
         (PhantomType::HorizontalCylinder, SourceType::HorizontalCylinder),
     ] {
         let mut ctx = base_context(&db)?;
+        // Use strongly anisotropic half-dimensions so any X/Y/Z axis transposition fails immediately
         ctx.phantom = PhantomModel::Analytical(AnalyticalPhantom {
             kind: pk,
-            half_dims_cm: DVec3::splat(6.0),
-            inv_half_dims_cm: DVec3::splat(1.0 / 6.0),
+            half_dims_cm: DVec3::new(5.0, 9.0, 4.0),
+            inv_half_dims_cm: DVec3::new(1.0 / 5.0, 1.0 / 9.0, 1.0 / 4.0),
         });
         ctx.source = SourceModel::Analytical(AnalyticalSource {
             kind: sk,
-            half_dims_cm: DVec3::splat(2.0),
-            shift_cm: DVec3::ZERO,
+            half_dims_cm: DVec3::new(1.5, 3.5, 1.0),
+            shift_cm: DVec3::new(0.6, -1.2, 0.4),
         });
         let arc_ctx = Arc::new(ctx);
         let cpu = run_simulation(&arc_ctx, &opts);
