@@ -71,6 +71,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "24"
 wide = "0.7"
 
+[profile.test]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "fat"
