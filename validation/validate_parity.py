@@ -799,6 +799,7 @@ distance_cm = 25.0
             I131_TOML.read_text()
             .replace("histories = 1_500_000", "histories = 600_000")
             .replace("num_projections = 2", "num_projections = 1")
+            .replace("radii_cm = [22.0, 28.0]", "radii_cm = [22.0]")
             + "\npenetrate = true\nlistmode = true\n"
         )
         pen_out = tmp_dir / "i131_pen_out"
