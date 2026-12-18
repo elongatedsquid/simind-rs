@@ -1,10 +1,10 @@
-//! In-memory event-by-event listmode accumulator with buffered CSV output.
+//! Event-by-event listmode accumulator with bounded-memory streaming CSV output.
 
 use crate::Scorer;
 use simind_core::Photon;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Single listmode detection event.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,15 +19,107 @@ pub struct ListmodeEvent {
     pub is_xray: bool,
 }
 
-/// Thread-local listmode event buffer.
+/// Streaming disk-backed CSV writer for bounded-memory listmode acquisition across arbitrarily
+/// large history counts and multi-projection SPECT orbits.
+#[derive(Debug)]
+pub struct ListmodeCsvWriter {
+    path: PathBuf,
+    writer: BufWriter<File>,
+    events_written: u64,
+}
+
+impl ListmodeCsvWriter {
+    /// Open `path` and write the CSV header row.
+    pub fn create(path: impl AsRef<Path>) -> simind_io::Result<Self> {
+        let p = path.as_ref().to_path_buf();
+        let file = File::create(&p).map_err(|source| simind_io::IoError::WriteFile {
+            path: p.clone(),
+            source,
+        })?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        writer
+            .write_all(
+                b"x_cm,y_cm,energy_kev,weight,proj_index,scatter_order,collimator_flag,is_xray\n",
+            )
+            .map_err(|source| simind_io::IoError::WriteFile {
+                path: p.clone(),
+                source,
+            })?;
+        Ok(Self {
+            path: p,
+            writer,
+            events_written: 0,
+        })
+    }
+
+    /// Append a slice of listmode events directly to the buffered file stream.
+    pub fn append_events(&mut self, events: &[ListmodeEvent]) -> simind_io::Result<()> {
+        for ev in events {
+            writeln!(
+                self.writer,
+                "{:.5},{:.5},{:.3},{:.6e},{},{},{},{}",
+                ev.x_cm,
+                ev.y_cm,
+                ev.energy_kev,
+                ev.weight,
+                ev.proj_index,
+                ev.scatter_order,
+                ev.collimator_flag,
+                u8::from(ev.is_xray),
+            )
+            .map_err(|source| simind_io::IoError::WriteFile {
+                path: self.path.clone(),
+                source,
+            })?;
+        }
+        self.events_written += events.len() as u64;
+        Ok(())
+    }
+
+    /// Drain all buffered events from `scorer` to disk, freeing in-memory event storage.
+    pub fn drain_scorer(&mut self, scorer: &mut ListmodeScorer) -> simind_io::Result<()> {
+        if !scorer.events.is_empty() {
+            self.append_events(&scorer.events)?;
+            scorer.streamed_events += scorer.events.len() as u64;
+            scorer.events.clear();
+        }
+        Ok(())
+    }
+
+    /// Total number of events flushed to disk so far.
+    pub const fn events_written(&self) -> u64 {
+        self.events_written
+    }
+
+    /// Flush buffered bytes to disk and return total events written.
+    pub fn finish(mut self) -> simind_io::Result<u64> {
+        self.writer
+            .flush()
+            .map_err(|source| simind_io::IoError::WriteFile {
+                path: self.path,
+                source,
+            })?;
+        Ok(self.events_written)
+    }
+}
+
+/// Thread-local listmode event buffer (supports both in-memory accumulation and batch streaming
+/// via [`ListmodeCsvWriter::drain_scorer`]).
 #[derive(Debug, Clone, Default)]
 pub struct ListmodeScorer {
     pub events: Vec<ListmodeEvent>,
+    /// Count of events already flushed to a [`ListmodeCsvWriter`] stream.
+    pub streamed_events: u64,
 }
 
 impl ListmodeScorer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Total events recorded (in-memory + already streamed to disk).
+    pub fn total_recorded(&self) -> u64 {
+        self.streamed_events + (self.events.len() as u64)
     }
 
     #[expect(clippy::too_many_arguments, reason = "flat listmode event fields")]
@@ -63,39 +155,16 @@ impl ListmodeScorer {
     }
 
     pub fn merge(&mut self, mut other: Self) {
+        self.streamed_events += other.streamed_events;
         self.events.append(&mut other.events);
     }
 
-    /// Write events as standard self-describing CSV (`listmode.csv`).
+    /// Write currently buffered events as standard self-describing CSV (`listmode.csv`).
     pub fn write_csv(&self, path: impl AsRef<Path>) -> simind_io::Result<()> {
-        self.write_csv_path(path.as_ref())
-    }
-
-    fn write_csv_path(&self, path: &Path) -> simind_io::Result<()> {
-        let map_err = |source| simind_io::IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        };
-        let file = File::create(path).map_err(map_err)?;
-        let mut out = BufWriter::with_capacity(64 * 1024, file);
-        out.write_all(b"x_cm,y_cm,energy_kev,weight,proj_index,scatter_order,collimator_flag,is_xray\n")
-            .map_err(map_err)?;
-        for ev in &self.events {
-            writeln!(
-                out,
-                "{:.5},{:.5},{:.3},{:.6e},{},{},{},{}",
-                ev.x_cm,
-                ev.y_cm,
-                ev.energy_kev,
-                ev.weight,
-                ev.proj_index,
-                ev.scatter_order,
-                ev.collimator_flag,
-                u8::from(ev.is_xray),
-            )
-            .map_err(map_err)?;
-        }
-        out.flush().map_err(map_err)
+        let mut writer = ListmodeCsvWriter::create(path)?;
+        writer.append_events(&self.events)?;
+        let _ = writer.finish()?;
+        Ok(())
     }
 }
 
@@ -128,7 +197,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn listmode_record_clamping_merge_and_csv_roundtrip() {
+    fn listmode_record_clamping_merge_and_csv_roundtrip() -> simind_io::Result<()> {
         let mut a = ListmodeScorer::new();
         let mut b = ListmodeScorer::new();
         a.record(1.25, -2.5, 140.5, 0.75, 100_000, 999, 1, false);
@@ -148,5 +217,20 @@ mod tests {
         assert_eq!(txt.lines().count(), 3);
         assert!(txt.contains(",255,1,0") && txt.contains(",2,127,1"));
         assert!(a.write_csv(tmp_dir.join("no_dir/listmode.csv")).is_err());
+
+        // Streaming ListmodeCsvWriter drains in-memory Vec while preserving total_recorded & CSV rows
+        let stream_p = tmp_dir.join("listmode_stream.csv");
+        let mut writer = ListmodeCsvWriter::create(&stream_p)?;
+        writer.drain_scorer(&mut a)?;
+        assert_eq!(a.events.len(), 0);
+        assert_eq!(a.total_recorded(), 2);
+        a.record(-1.0, 2.0, 140.0, 0.5, 1, 0, 0, false);
+        writer.drain_scorer(&mut a)?;
+        assert_eq!(a.total_recorded(), 3);
+        assert_eq!(writer.events_written(), 3);
+        assert_eq!(writer.finish()?, 3);
+        let stream_txt = fs::read_to_string(&stream_p).unwrap_or_default();
+        assert_eq!(stream_txt.lines().count(), 4);
+        Ok(())
     }
 }

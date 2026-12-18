@@ -4,7 +4,7 @@
 
 use crate::Scorer;
 use ndarray::{Array2, Array3};
-use simind_core::Photon;
+use simind_core::{Photon, SimRng, XoshiroRng};
 
 /// Septal penetration & collimator scatter component separator (`penetrate_fsc_`, `iscore_routine == 4`).
 #[derive(Debug, Clone)]
@@ -58,10 +58,13 @@ impl Scorer for PenetrateScorer {
 /// Pixel-wise Monte Carlo standard error estimator (`std_score_` / `std_error_`, `iscore_routine == 5`).
 #[derive(Debug, Clone)]
 pub struct StdErrorScorer {
-    /// Sum of weights $\sum w$.
+    /// Sum of per-history pixel weights `sum_h W[h, j, i]`.
     pub sum_w: Array2<f64>,
-    /// Sum of squared weights $\sum w^2$.
+    /// Sum of squared per-history pixel weights `sum_h (W[h, j, i])^2` (including within-history
+    /// multi-branch covariance when [`Self::record_in_history`] + [`Self::end_history`] are used).
     pub sum_w2: Array2<f64>,
+    /// Sparse per-history staging list `(j, i, accumulated_weight)` avoiding any 2D grid clearing.
+    pending: Vec<(u32, u32, f64)>,
 }
 
 impl StdErrorScorer {
@@ -69,9 +72,11 @@ impl StdErrorScorer {
         Self {
             sum_w: Array2::zeros((nj, ni)),
             sum_w2: Array2::zeros((nj, ni)),
+            pending: Vec::with_capacity(8),
         }
     }
 
+    /// Record an independent event directly into `(sum_w, sum_w2)`.
     #[inline]
     pub fn record(&mut self, j: usize, i: usize, weight: f64) {
         let (nj, ni) = self.sum_w.dim();
@@ -82,24 +87,64 @@ impl StdErrorScorer {
         self.sum_w2[[j, i]] += weight * weight;
     }
 
+    /// Stage a branch hit belonging to the current primary history so multiple scatter orders
+    /// landing in the same pixel `(j, i)` accumulate `(w_0 + w_1 + ...)^2` with exact covariance.
+    #[inline]
+    pub fn record_in_history(&mut self, j: usize, i: usize, weight: f64) {
+        let (nj, ni) = self.sum_w.dim();
+        if j >= nj || i >= ni || !weight.is_finite() {
+            return;
+        }
+        let ju = j as u32;
+        let iu = i as u32;
+        if let Some(slot) = self.pending.iter_mut().find(|p| p.0 == ju && p.1 == iu) {
+            slot.2 += weight;
+        } else {
+            self.pending.push((ju, iu, weight));
+        }
+    }
+
+    /// Commit all staged hits from the current primary history into `(sum_w, sum_w2)`.
+    #[inline]
+    pub fn end_history(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        for (ju, iu, w_hist) in self.pending.drain(..) {
+            let j = ju as usize;
+            let i = iu as usize;
+            self.sum_w[[j, i]] += w_hist;
+            self.sum_w2[[j, i]] += w_hist * w_hist;
+        }
+    }
+
     pub fn merge(&mut self, other: &Self) {
+        self.end_history();
         if self.sum_w.dim() != other.sum_w.dim() {
             return;
         }
         self.sum_w += &other.sum_w;
         self.sum_w2 += &other.sum_w2;
+        for &(ju, iu, w_hist) in &other.pending {
+            let j = ju as usize;
+            let i = iu as usize;
+            self.sum_w[[j, i]] += w_hist;
+            self.sum_w2[[j, i]] += w_hist * w_hist;
+        }
     }
 
-    /// Compute pixel-wise Poisson Monte Carlo standard error $\sigma_{j,i} = \sqrt{\sum w^2}$
+    /// Compute pixel-wise Poisson Monte Carlo standard error `sqrt(sum_h W_h^2)`
     /// (matching Fortran SIMIND `std_error_` and native GPU `std_error`).
     pub fn std_error_map(&self) -> Array2<f64> {
-        self.sum_w2.mapv(|v| v.max(0.0).sqrt())
+        let mut s2 = self.sum_w2.clone();
+        for &(ju, iu, w_hist) in &self.pending {
+            s2[[ju as usize, iu as usize]] += w_hist * w_hist;
+        }
+        s2.mapv(|v| v.max(0.0).sqrt())
     }
 
-    /// Compute finite-sample standard error across `n_histories` assuming at most one scored
-    /// weight per history per pixel (use [`Self::std_error_map`] when multiple forced-detection
-    /// scatter branches from a single history can hit the same pixel):
-    /// $\sigma_{j,i} = \sqrt{\frac{N}{N - 1} \max\left(\sum w^2 - \frac{(\sum w)^2}{N},\, 0\right)}$.
+    /// Compute exact unbiased finite-sample standard error across `n_histories`:
+    /// `sqrt((N / (N - 1)) * max(sum_h W_h^2 - (sum_h W_h)^2 / N, 0))`.
     pub fn sample_std_error_map(&self, n_histories: u64) -> Array2<f64> {
         if n_histories <= 1 {
             return self.std_error_map();
@@ -107,11 +152,17 @@ impl StdErrorScorer {
         let n = n_histories as f64;
         let bessel = n / (n - 1.0);
         let (nj, ni) = self.sum_w2.dim();
+        let mut sw_all = self.sum_w.clone();
+        let mut sw2_all = self.sum_w2.clone();
+        for &(ju, iu, w_hist) in &self.pending {
+            sw_all[[ju as usize, iu as usize]] += w_hist;
+            sw2_all[[ju as usize, iu as usize]] += w_hist * w_hist;
+        }
         let mut out = Array2::<f64>::zeros((nj, ni));
         for j in 0..nj {
             for i in 0..ni {
-                let sw = self.sum_w[[j, i]];
-                let sw2 = self.sum_w2[[j, i]];
+                let sw = sw_all[[j, i]];
+                let sw2 = sw2_all[[j, i]];
                 let var = (sw2 - (sw * sw) / n).max(0.0) * bessel;
                 out[[j, i]] = var.sqrt();
             }
@@ -126,6 +177,17 @@ impl Scorer for StdErrorScorer {
     }
 }
 
+/// Single weighted crystal detection sample used for Poisson coincident pulse-summing (`pileup_fsc_`).
+#[derive(Debug, Clone, Copy)]
+pub struct PileupSample {
+    pub energy_kev: f32,
+    pub x_cm: f32,
+    pub y_cm: f32,
+    pub weight: f32,
+}
+
+const MAX_PILEUP_SAMPLES_PER_CHUNK: usize = 16_384;
+
 /// Pulse pileup & dead-time simulator (`pileup_fsc_`, `iscore_routine == 6`).
 #[derive(Debug, Clone)]
 pub struct PileupScorer {
@@ -134,6 +196,9 @@ pub struct PileupScorer {
     pub true_rate_cps: f64,
     pub total_events: u64,
     pub piled_events: u64,
+    pub samples: Vec<PileupSample>,
+    sample_weight_sum: f64,
+    reservoir_state: u64,
 }
 
 impl PileupScorer {
@@ -143,6 +208,44 @@ impl PileupScorer {
             true_rate_cps,
             total_events: 0,
             piled_events: 0,
+            samples: Vec::new(),
+            sample_weight_sum: 0.0,
+            reservoir_state: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    /// Record a crystal detection `(energy_kev, x_cm, y_cm, weight)` into a bounded-memory
+    /// reservoir for downstream Poisson multi-photon pulse-summing simulation.
+    #[inline]
+    pub fn record_sample(&mut self, energy_kev: f64, x_cm: f64, y_cm: f64, weight: f64) {
+        if !energy_kev.is_finite()
+            || energy_kev <= 0.0
+            || !x_cm.is_finite()
+            || !y_cm.is_finite()
+            || !weight.is_finite()
+            || weight <= 0.0
+        {
+            return;
+        }
+        self.total_events += 1;
+        self.sample_weight_sum += weight;
+        let sample = PileupSample {
+            energy_kev: energy_kev as f32,
+            x_cm: x_cm as f32,
+            y_cm: y_cm as f32,
+            weight: weight as f32,
+        };
+        if self.samples.len() < MAX_PILEUP_SAMPLES_PER_CHUNK {
+            self.samples.push(sample);
+        } else {
+            self.reservoir_state = self
+                .reservoir_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let idx = (self.reservoir_state as usize) % (self.total_events as usize);
+            if idx < MAX_PILEUP_SAMPLES_PER_CHUNK {
+                self.samples[idx] = sample;
+            }
         }
     }
 
@@ -179,9 +282,122 @@ impl PileupScorer {
         proj.mapv(|v| v * surv)
     }
 
+    /// Simulate Knoll/Muller paralyzable coincident pulse summing (`pileup_fsc_`) for a single projection:
+    /// partitions the paralyzable output trigger stream `R * exp(-R * tau)` into:
+    /// - isolated `m = 1` unpiled pulses at rate `R * exp(-2 * R * tau)` (exact zero-variance scaling of `raw_proj` & `raw_spec`), and
+    /// - coincident `m >= 2` piled-up bursts at rate `R * exp(-R * tau) * (1 - exp(-R * tau))`, drawing `m ~ 2 + Geometric(exp(-R * tau))`
+    ///   independent crystal hits from `self.samples` and summing `E_sum = sum(E_k)` and
+    ///   Anger centroid `r_sum = sum(E_k * r_k) / E_sum`.
+    #[expect(clippy::too_many_arguments, reason = "projection + spectrum pulse-summing kernel")]
+    pub fn simulate_pulse_summing_projection(
+        &self,
+        raw_proj: &Array2<f64>,
+        raw_spec: &[f64],
+        ewin_low_kev: f64,
+        ewin_high_kev: f64,
+        inv_pixsiz: f64,
+        inv_kev_per_ch: f64,
+        seed: u64,
+    ) -> (Array2<f32>, Vec<f64>) {
+        let p_surv = self.survival_fraction();
+        if self.samples.is_empty() || p_surv >= 1.0 - 1.0e-12 || p_surv <= 0.0 {
+            let s32 = p_surv as f32;
+            return (
+                raw_proj.mapv(|v| (v as f32) * s32),
+                raw_spec.iter().map(|&v| v * p_surv).collect(),
+            );
+        }
+
+        // Build empirical crystal-hit CDF over recorded samples
+        let mut cdf = Vec::with_capacity(self.samples.len());
+        let mut acc = 0.0_f64;
+        for s in &self.samples {
+            acc += f64::from(s.weight).max(0.0);
+            cdf.push(acc);
+        }
+        if acc <= 0.0 {
+            let s32 = p_surv as f32;
+            return (
+                raw_proj.mapv(|v| (v as f32) * s32),
+                raw_spec.iter().map(|&v| v * p_surv).collect(),
+            );
+        }
+        let inv_acc = acc.recip();
+        for c in &mut cdf {
+            *c *= inv_acc;
+        }
+
+        // 1. Exact zero-variance isolated m = 1 unpiled component: rate = R * exp(-2 * R * tau) = R * p_surv^2
+        let p_isolated = p_surv * p_surv;
+        let (nj, ni) = raw_proj.dim();
+        let mut out_proj = raw_proj.mapv(|v| v * p_isolated);
+        let mut out_spec: Vec<f64> = raw_spec.iter().map(|&v| v * p_isolated).collect();
+
+        // 2. Piled-up m >= 2 bursts: total output rate = R * p_surv * (1 - p_surv)
+        let r_true = self.true_rate_cps.max(0.0);
+        let r_piled = r_true * p_surv * (1.0 - p_surv);
+        if r_piled > 0.0 {
+            let n_bursts = self.samples.len().clamp(4_096, 65_536);
+            let w_burst = r_piled / (n_bursts as f64);
+            let mut rng = XoshiroRng::from_seed_u64(seed ^ 0x5049_4C45_5550_2026);
+            let last_idx = self.samples.len() - 1;
+            let nrchan = out_spec.len();
+
+            for _ in 0..n_bursts {
+                // Multiplicity m = 2 + Geometric(p_surv), capped at 8 coincident photons
+                let mut m = 2usize;
+                while m < 8 && rng.uniform() > p_surv {
+                    m += 1;
+                }
+                let mut e_sum = 0.0_f64;
+                let mut ex_sum = 0.0_f64;
+                let mut ey_sum = 0.0_f64;
+                for _ in 0..m {
+                    let u = rng.uniform();
+                    let idx = cdf.partition_point(|&c| c < u).min(last_idx);
+                    let hit = self.samples[idx];
+                    let eh = f64::from(hit.energy_kev);
+                    e_sum += eh;
+                    ex_sum += eh * f64::from(hit.x_cm);
+                    ey_sum += eh * f64::from(hit.y_cm);
+                }
+                if e_sum <= 0.0 {
+                    continue;
+                }
+                if inv_kev_per_ch > 0.0 && nrchan > 0 {
+                    let bin = (e_sum * inv_kev_per_ch).floor() as usize;
+                    if bin < nrchan {
+                        out_spec[bin] += w_burst;
+                    }
+                }
+                if e_sum >= ewin_low_kev && e_sum <= ewin_high_kev && nj > 0 && ni > 0 {
+                    let cx = ex_sum / e_sum;
+                    let cy = ey_sum / e_sum;
+                    let fx = cx * inv_pixsiz + (ni as f64) * 0.5;
+                    let fy = cy * inv_pixsiz + (nj as f64) * 0.5;
+                    if fx >= 0.0 && fy >= 0.0 {
+                        let i = fx as usize;
+                        let j = fy as usize;
+                        if j < nj && i < ni {
+                            out_proj[[j, i]] += w_burst;
+                        }
+                    }
+                }
+            }
+        }
+
+        (out_proj.mapv(|v| v as f32), out_spec)
+    }
+
     pub fn merge(&mut self, other: &Self) {
         self.total_events += other.total_events;
         self.piled_events += other.piled_events;
+        self.sample_weight_sum += other.sample_weight_sum;
+        let remaining = (MAX_PILEUP_SAMPLES_PER_CHUNK * 4).saturating_sub(self.samples.len());
+        if remaining > 0 {
+            let take_n = other.samples.len().min(remaining);
+            self.samples.extend_from_slice(&other.samples[..take_n]);
+        }
     }
 }
 
@@ -413,5 +629,45 @@ mod tests {
         assert_eq!(ps_a.spectra[[0, 0, 0]], 0.0);
         assert_eq!(lk_a.radial_bins[0], 0.0);
         assert_eq!(PileupScorer::new(-1.0, 1000.0).survival_fraction(), 1.0);
+
+        // 9. StdErrorScorer::record_in_history + end_history captures exact within-history covariance:
+        //    two branch hits (w=3.0 and w=2.0) in the same history at pixel (0, 0) yield (3+2)^2 = 25.0 (se = 5.0),
+        //    whereas independent histories would yield 3^2 + 2^2 = 13.0!
+        let mut se_cov = StdErrorScorer::new(2, 2);
+        se_cov.record_in_history(0, 0, 3.0);
+        se_cov.record_in_history(0, 0, 2.0);
+        se_cov.end_history();
+        assert!((se_cov.sum_w[[0, 0]] - 5.0).abs() < 1e-12);
+        assert!((se_cov.sum_w2[[0, 0]] - 25.0).abs() < 1e-12);
+        assert!((se_cov.std_error_map()[[0, 0]] - 5.0).abs() < 1e-12);
+
+        // 10. PileupScorer::simulate_pulse_summing_projection produces 2*E0 = 280 keV sum peak,
+        //     Anger midpoint bridge at (0, 0) between (-4 cm, 0) and (+4 cm, 0), and total spectrum rate == R * exp(-R * tau)!
+        let mut pu_sum = PileupScorer::new(2.0e-6, 200_000.0);
+        let mut raw_p = Array2::<f64>::zeros((1, 9)); // 9 pixels of 2.0 cm -> [-9..+9 cm]
+        raw_p[[0, 2]] = 100_000.0; // x = -4 cm
+        raw_p[[0, 6]] = 100_000.0; // x = +4 cm
+        let mut raw_s = vec![0.0_f64; 1200]; // 1.0 keV/ch spanning up to 8 * 140 = 1120 keV sum bursts
+        raw_s[140] = 200_000.0;
+        pu_sum.record_sample(140.0, -4.0, 0.0, 100_000.0);
+        pu_sum.record_sample(140.0, 4.0, 0.0, 100_000.0);
+        let (p_img, p_spec) = pu_sum.simulate_pulse_summing_projection(
+            &raw_p,
+            &raw_s,
+            126.0,
+            300.0, // wide window capturing both 140 keV and 280 keV sum peak
+            0.5,   // inv_pixsiz = 1 / 2.0 cm
+            1.0,   // inv_kev_per_ch = 1.0 ch/keV
+            42,
+        );
+        // Sum peak at 280 keV AND Anger bridge pixel at center i = 4 (x = 0.0 cm) must be populated!
+        assert!(p_spec[280] > 1_000.0, "expected 280 keV pileup sum peak, got {}", p_spec[280]);
+        assert!(p_img[[0, 4]] > 1_000.0, "expected Anger centroid bridge at x=0, got {}", p_img[[0, 4]]);
+        let tot_piled_spec: f64 = p_spec.iter().sum();
+        let expected_obs = pu_sum.observed_rate_cps();
+        assert!(
+            (tot_piled_spec - expected_obs).abs() / expected_obs < 1.0e-5,
+            "total pulse-summed spectrum rate ({tot_piled_spec}) != R * exp(-R*tau) ({expected_obs})"
+        );
     }
 }

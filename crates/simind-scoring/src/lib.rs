@@ -5,9 +5,11 @@ pub mod collim_forced;
 pub mod listmode;
 pub mod scattwin;
 
-pub use backends::{LukeScorer, PenetrateScorer, PileupScorer, PixSpectraScorer, StdErrorScorer};
+pub use backends::{
+    LukeScorer, PenetrateScorer, PileupSample, PileupScorer, PixSpectraScorer, StdErrorScorer,
+};
 pub use collim_forced::CollimForcedScorer;
-pub use listmode::{ListmodeEvent, ListmodeScorer};
+pub use listmode::{ListmodeCsvWriter, ListmodeEvent, ListmodeScorer};
 pub use scattwin::ScattWinScorer;
 
 use simind_core::Photon;

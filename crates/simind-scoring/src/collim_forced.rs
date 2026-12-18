@@ -34,30 +34,36 @@ impl CollimForcedScorer {
     }
 
     /// Convolve `self.image` with a normalized 2D Gaussian PSF of standard deviation `sigma_pix`
-    /// using separable 2D FFTs via `rustfft`.
+    /// using zero-padded linear 2D FFTs via `rustfft` (eliminating periodic opposite-edge wrap-around).
     pub fn convolve_gaussian_2d(&self, sigma_pix: f64) -> Array2<f64> {
         let (nj, ni) = self.image.dim();
         if !sigma_pix.is_finite() || sigma_pix <= 0.0 || nj == 0 || ni == 0 {
             return self.image.clone();
         }
 
-        // Build centered wrap-around Gaussian kernel
-        let mut kernel = vec![Complex::new(0.0_f64, 0.0); nj * ni];
+        // Pad by >= 6 * sigma_pix on each side (rounded to next power of two for fast radix-2 FFT)
+        // so opposite-edge wrap-around is < exp(-72) < 1e-31.
+        let pad = ((6.0 * sigma_pix).ceil() as usize).clamp(1, 2048);
+        let pj = (nj + 2 * pad).next_power_of_two();
+        let pi = (ni + 2 * pad).next_power_of_two();
+
+        let mut kernel = vec![Complex::new(0.0_f64, 0.0); pj * pi];
         let mut ksum = 0.0_f64;
-        for j in 0..nj {
-            let dy = if j <= nj / 2 {
+        let inv_2sig2 = 1.0 / (2.0 * sigma_pix * sigma_pix);
+        for j in 0..pj {
+            let dy = if j <= pj / 2 {
                 j as f64
             } else {
-                (j as f64) - (nj as f64)
+                (j as f64) - (pj as f64)
             };
-            for i in 0..ni {
-                let dx = if i <= ni / 2 {
+            for i in 0..pi {
+                let dx = if i <= pi / 2 {
                     i as f64
                 } else {
-                    (i as f64) - (ni as f64)
+                    (i as f64) - (pi as f64)
                 };
-                let g = (-(dx * dx + dy * dy) / (2.0 * sigma_pix * sigma_pix)).exp();
-                kernel[j * ni + i] = Complex::new(g, 0.0);
+                let g = (-(dx * dx + dy * dy) * inv_2sig2).exp();
+                kernel[j * pi + i] = Complex::new(g, 0.0);
                 ksum += g;
             }
         }
@@ -66,24 +72,31 @@ impl CollimForcedScorer {
             v.re *= inv_ksum;
         }
 
-        let mut data: Vec<Complex<f64>> = self
-            .image
-            .iter()
-            .map(|&v| Complex::new(v, 0.0))
-            .collect();
+        let mut all_nonneg = true;
+        let mut data = vec![Complex::new(0.0_f64, 0.0); pj * pi];
+        for j in 0..nj {
+            for i in 0..ni {
+                let v = self.image[[j, i]];
+                if v < 0.0 {
+                    all_nonneg = false;
+                }
+                data[j * pi + i] = Complex::new(v, 0.0);
+            }
+        }
 
-        fft_2d_in_place(&mut data, nj, ni, false);
-        fft_2d_in_place(&mut kernel, nj, ni, false);
+        fft_2d_in_place(&mut data, pj, pi, false);
+        fft_2d_in_place(&mut kernel, pj, pi, false);
         for (d, k) in data.iter_mut().zip(&kernel) {
             *d *= *k;
         }
-        fft_2d_in_place(&mut data, nj, ni, true);
+        fft_2d_in_place(&mut data, pj, pi, true);
 
-        let scale = 1.0 / ((nj * ni) as f64);
+        let scale = 1.0 / ((pj * pi) as f64);
         let mut out = Array2::<f64>::zeros((nj, ni));
         for j in 0..nj {
             for i in 0..ni {
-                out[[j, i]] = data[j * ni + i].re * scale;
+                let val = data[j * pi + i].re * scale;
+                out[[j, i]] = if all_nonneg { val.max(0.0) } else { val };
             }
         }
         out
@@ -149,5 +162,17 @@ mod tests {
         // Isotropy invariant: 4 axial neighbors at distance 1 pixel must be identical
         assert!((blurred[[16, 17]] - blurred[[17, 16]]).abs() < 1e-12);
         assert!((blurred[[16, 15]] - blurred[[15, 16]]).abs() < 1e-12);
+
+        // Zero-padded linear convolution invariant: an impulse on top border (0, 16) MUST NOT
+        // wrap around onto opposite bottom border (31, 16)!
+        let mut edge_sc = CollimForcedScorer::new(32, 32);
+        edge_sc.image[[0, 16]] = 100.0;
+        let edge_blur = edge_sc.convolve_gaussian_2d(2.5);
+        assert!(edge_blur[[0, 16]] > 2.0);
+        assert!(
+            edge_blur[[31, 16]] < 1e-12,
+            "periodic FFT wrap-around leaked onto opposite edge: {}",
+            edge_blur[[31, 16]]
+        );
     }
 }
