@@ -89,6 +89,8 @@ pub struct SourceSection {
     pub myocard_wall_thickness_cm: f64,
     /// Optional perfusion defect angular wedge `[phi_min_deg, phi_max_deg]` when `kind = "myocardium"`.
     pub myocard_defect_deg: Option<[f64; 2]>,
+    /// Optional explicit half-cone emission angle in degrees (`(0, 90]`, mapping to `.smc` Index 19 = `-deg`).
+    pub cone_angle_deg: Option<f64>,
 }
 
 impl Default for SourceSection {
@@ -105,6 +107,7 @@ impl Default for SourceSection {
             spheres: Vec::new(),
             myocard_wall_thickness_cm: 1.0,
             myocard_defect_deg: None,
+            cone_angle_deg: None,
         }
     }
 }
@@ -164,6 +167,8 @@ pub struct CollimatorSection {
     pub slat_height_cm: f64,
     pub slat_gap_cm: f64,
     pub slat_septa_cm: f64,
+    /// Randomize parallel-hole Monte Carlo collimator lattice phase per photon (`collim_1_`, default `true`).
+    pub random_movement: bool,
 }
 
 impl Default for CollimatorSection {
@@ -189,6 +194,7 @@ impl Default for CollimatorSection {
             slat_height_cm: 3.0,
             slat_gap_cm: 0.2,
             slat_septa_cm: 0.05,
+            random_movement: true,
         }
     }
 }
@@ -441,6 +447,17 @@ impl SimSpec {
             });
         }
 
+        if let Some(cone_deg) = self.source.cone_angle_deg
+            && (!cone_deg.is_finite() || cone_deg <= 0.0 || cone_deg > 90.0)
+        {
+            return Err(IoError::Parse {
+                file: "sim.toml".to_owned(),
+                line: 0,
+                message: format!(
+                    "invalid source.cone_angle_deg {cone_deg} (expected finite in (0.0, 90.0])"
+                ),
+            });
+        }
         if !self.scoring.energy_window_low_kev.is_finite()
             || !self.scoring.energy_window_high_kev.is_finite()
             || (self.scoring.energy_window_low_kev >= 0.0
@@ -549,6 +566,9 @@ impl SimSpec {
         let _ = p.set(16, self.source.position_cm[0]);
         let _ = p.set(17, self.source.position_cm[1]);
         let _ = p.set(18, self.source.position_cm[2]);
+        if let Some(cone_deg) = self.source.cone_angle_deg {
+            let _ = p.set(19, -cone_deg);
+        }
         let _ = p.set(20, self.scoring.energy_window_high_kev);
         let _ = p.set(21, self.scoring.energy_window_low_kev);
         let _ = p.set(22, self.detector.energy_resolution_fwhm_pct);
@@ -726,6 +746,9 @@ impl SimSpec {
             }
         };
         let _ = p.set(53, routine_code);
+        if matches!(mode_lower.as_str(), "monte_carlo" | "mc" | "dual") {
+            let _ = p.set(59, if self.collimator.random_movement { 1.0 } else { -1.0 });
+        }
 
         let (scorer_code, scorer_name) = if !self.scoring.extra_windows.is_empty() {
             (1.0, "scattwin")

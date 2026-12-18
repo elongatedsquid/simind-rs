@@ -37,6 +37,9 @@ pub struct MonteCarloCollimator {
     pub exclude_mask: u8,
     pub cutoff_kev: f64,
     pub explicit_cone_rad: Option<f64>,
+    /// Randomize collimator lattice phase uniformly over `[0, pitch_x) x [0, pitch_y)` per
+    /// entering photon (`collim_1_`), preventing artificial septal-crossing shadows or Moiré bias.
+    pub dither_lattice: bool,
 }
 
 impl MonteCarloCollimator {
@@ -117,6 +120,7 @@ impl MonteCarloCollimator {
             // Index 83 (`cutoff_energy_kev`) only terminates phantom scatter (`MAIN__`), never Pb/W X-rays in `collim_1_`.
             cutoff_kev: 0.0,
             explicit_cone_rad,
+            dither_lattice: p.get(59).unwrap_or(0.0) >= 0.0,
         }
     }
 
@@ -232,7 +236,15 @@ impl MonteCarloCollimator {
             photon.advance(dz_in / photon.dir.z);
         }
 
-        let entry_hole = self.hole_id(photon.pos.x, photon.pos.y);
+        let (dx_phase, dy_phase) = if self.dither_lattice {
+            (
+                rng.uniform() * self.pitch_x_cm,
+                rng.uniform() * self.pitch_y_cm,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let entry_hole = self.hole_id(photon.pos.x + dx_phase, photon.pos.y + dy_phase);
         let mut scattered = false;
         let mut real_interactions = 0_u32;
         let kn_cdf = kn_inv_cdf_lut();
@@ -251,7 +263,7 @@ impl MonteCarloCollimator {
                     let t_back = (self.z_back_cm - photon.pos.z) / photon.dir.z;
                     let x_back = photon.pos.x + photon.dir.x * t_back;
                     let y_back = photon.pos.y + photon.dir.y * t_back;
-                    let exit_hole = self.hole_id(x_back, y_back);
+                    let exit_hole = self.hole_id(x_back + dx_phase, y_back + dy_phase);
                     let dz_out = self.z_detector_cm - photon.pos.z;
                     photon.advance(dz_out / photon.dir.z);
                     photon.collimator_flag = if scattered {
@@ -271,7 +283,7 @@ impl MonteCarloCollimator {
                 let t_back = (self.z_back_cm - photon.pos.z) / photon.dir.z;
                 let x_back = photon.pos.x + photon.dir.x * t_back;
                 let y_back = photon.pos.y + photon.dir.y * t_back;
-                let exit_hole = self.hole_id(x_back, y_back);
+                let exit_hole = self.hole_id(x_back + dx_phase, y_back + dy_phase);
                 let dz_out = self.z_detector_cm - photon.pos.z;
                 photon.advance(dz_out / photon.dir.z);
                 // By hole convexity, an uncollided straight ray stayed purely geometric iff
@@ -289,7 +301,7 @@ impl MonteCarloCollimator {
             }
 
             photon.advance(step);
-            if !self.in_septa(photon.pos.x, photon.pos.y) {
+            if !self.in_septa(photon.pos.x + dx_phase, photon.pos.y + dy_phase) {
                 // Fictitious (null) collision in air hole
                 continue;
             }
@@ -789,7 +801,9 @@ mod tests {
         let heavy_pb = make_pb_table(200.0, 0.0, 0.0, 0.0); // mu = 200 cm^-1, L = 3 cm => mu*L = 600!
         let mut hcfg = cfg.clone();
         let _ = hcfg.params.set(52, 3.0);
-        let hmc = MonteCarloCollimator::from_config(&hcfg, &ini);
+        let mut hmc = MonteCarloCollimator::from_config(&hcfg, &ini);
+        assert!(hmc.dither_lattice);
+        hmc.dither_lattice = false;
         let hole_center = DVec3::new(0.5 * hmc.pitch_x_cm, 0.5 * hmc.pitch_y_cm, hmc.z_front_cm);
         let mut survived = 0usize;
         for _ in 0..50 {
@@ -799,6 +813,26 @@ mod tests {
             }
         }
         assert_eq!(survived, 50, "Woodcock step cap killed {}/50 open-hole geometric photons!", 50 - survived);
+
+        // 1b. With default lattice dithering enabled (`collim_1_`), a normal-incidence beam at (0, 0)
+        //     transmits with the exact geometric open-area fraction instead of hitting a fixed septum bar.
+        hmc.dither_lattice = true;
+        let n_dither = 4_000usize;
+        let mut passed_origin = 0usize;
+        for _ in 0..n_dither {
+            let mut ph = Photon::new(DVec3::new(0.0, 0.0, hmc.z_front_cm), DVec3::Z, 90.0, 1.0);
+            if hmc.transmit(&mut ph, &heavy_pb, &mut rng) {
+                assert_eq!(ph.pos.x, 0.0);
+                assert_eq!(ph.pos.y, 0.0);
+                passed_origin += 1;
+            }
+        }
+        let open_frac = (PI * hmc.half_hole_x * hmc.half_hole_y) / (hmc.pitch_x_cm * hmc.pitch_y_cm);
+        let meas_frac = (passed_origin as f64) / (n_dither as f64);
+        assert!(
+            (meas_frac - open_frac).abs() < 0.03,
+            "lattice dithering open fraction {meas_frac:.4} != expected {open_frac:.4}"
+        );
 
         // 2. Transparent collimator (cs.total == 0, e.g. exclude_mask == 4 with zero photo) transmits straight rays
         let mut p_tr = Photon::new(hole_center, DVec3::Z, 140.0, 1.0);

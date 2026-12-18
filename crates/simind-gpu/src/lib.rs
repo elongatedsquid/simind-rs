@@ -726,6 +726,7 @@ impl GpuEngine {
             collim_hole_shape,
             collim_dual_cutoff,
             xrays_collim,
+            dither_collim,
         ) = match &ctx.collimator {
             Collimator::Analytical(a) => (
                 0_u32,
@@ -740,6 +741,7 @@ impl GpuEngine {
                 0.5_f32,
                 0_u32,
                 0.0_f32,
+                false,
                 false,
             ),
             Collimator::MonteCarlo { analytical: a, mc } => (
@@ -756,6 +758,7 @@ impl GpuEngine {
                 hole_shape_code(mc.hole_shape, mc.is_staggered()),
                 0.0_f32,
                 mc.simulate_xrays,
+                mc.dither_lattice,
             ),
             Collimator::Dual {
                 analytical: a,
@@ -775,6 +778,7 @@ impl GpuEngine {
                 hole_shape_code(mc.hole_shape, mc.is_staggered()),
                 *cutoff_kev as f32,
                 mc.simulate_xrays,
+                mc.dither_lattice,
             ),
             Collimator::Pinhole(_) | Collimator::FanBeam(_) | Collimator::ConeBeam(_) | Collimator::SlitSlat(_) => {
                 return Err(GpuError::Unsupported(
@@ -795,6 +799,7 @@ impl GpuEngine {
                 0.5_f32,
                 0_u32,
                 0.0_f32,
+                false,
                 false,
             ),
         };
@@ -988,6 +993,9 @@ impl GpuEngine {
         }
         if ini.fortran_v8_compat {
             flags |= 2048;
+        }
+        if dither_collim {
+            flags |= 4096;
         }
 
         let uniforms = SimUniforms {

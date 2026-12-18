@@ -1272,7 +1272,10 @@ fn transport_mc_collimator(
     if dz_in > 0.0 {
         p = p + d * (dz_in / d.z);
     }
-    let entry_h = hole_id(p.x, p.y);
+    let dither = (cfg.flags & 4096u) != 0u;
+    let dx_phase = select(0.0, rng_f32(rng) * cfg.collim_pitch_x, dither);
+    let dy_phase = select(0.0, rng_f32(rng) * cfg.collim_pitch_y, dither);
+    let entry_h = hole_id(p.x + dx_phase, p.y + dy_phase);
     var scattered = false;
     let use_xrays = (cfg.flags & 64u) != 0u;
 
@@ -1290,7 +1293,7 @@ fn transport_mc_collimator(
             if scattered {
                 *col_flag = 2u;
             } else {
-                let exit_h = hole_id(p_back.x, p_back.y);
+                let exit_h = hole_id(p_back.x + dx_phase, p_back.y + dy_phase);
                 let same_hole = entry_h.z == 1 && exit_h.z == 1 && entry_h.x == exit_h.x && entry_h.y == exit_h.y;
                 *col_flag = select(1u, 0u, same_hole);
             }
@@ -1307,7 +1310,7 @@ fn transport_mc_collimator(
             if scattered {
                 *col_flag = 2u;
             } else {
-                let exit_h = hole_id(p_back.x, p_back.y);
+                let exit_h = hole_id(p_back.x + dx_phase, p_back.y + dy_phase);
                 let same_hole = entry_h.z == 1 && exit_h.z == 1 && entry_h.x == exit_h.x && entry_h.y == exit_h.y;
                 *col_flag = select(1u, 0u, same_hole);
             }
@@ -1321,7 +1324,7 @@ fn transport_mc_collimator(
             return false;
         }
         p = p + d * step;
-        if !in_septa(p.x, p.y) {
+        if !in_septa(p.x + dx_phase, p.y + dy_phase) {
             continue;
         }
         real_hits += 1u;
@@ -1919,6 +1922,7 @@ fn main(
     var ls = LocalStats(0u, 0.0, 0.0, 0.0, 0.0, array<f32, 16>(), 0.0, 0u);
 
     let linear_theta = (cfg.flags & 1u) != 0u;
+    let v8_compat = (cfg.flags & 2048u) != 0u;
     let small_theta = linear_theta && (cfg.theta_max <= 0.25);
     let is_voxel_phant = cfg.phantom_kind == 5u;
     let is_zero_angle = abs(sin_angle) < 1.0e-7 && cos_angle > 0.0;
@@ -2038,7 +2042,7 @@ fn main(
         var cs = cs0;
 
         for (var order = 1u; order <= cfg.max_scatter; order = order + 1u) {
-            if a_e <= cfg.cutoff_kev || a_w <= 0.0 {
+            if a_e <= 0.0 || (!v8_compat && a_e <= cfg.cutoff_kev) || a_w <= 0.0 {
                 break;
             }
 
@@ -2197,8 +2201,11 @@ fn main(
             }
 
             // 2b. Continue analog photon
+            if v8_compat && a_e <= cfg.cutoff_kev {
+                break;
+            }
             if order < cfg.max_scatter {
-                let mat_sf = select(select(0u, 1u, is_bone), 2u, (cfg.flags & 2048u) != 0u);
+                let mat_sf = select(select(0u, 1u, is_bone), 2u, v8_compat);
                 if is_compton {
                     let ce = compton_scatter(a_e, mat_sf, &rng);
                     a_e = ce.y;

@@ -839,7 +839,10 @@ fn simulate_chunk<R: SimRng>(
 
         let mut analog = Photon::new(origin_phant, sample_isotropic(rng), hv0, initial_weight);
         for order in 1..=max_scatter {
-            if analog.energy_kev <= cutoff_kev || analog.weight <= 0.0 {
+            if analog.energy_kev <= 0.0
+                || (!ini.fortran_v8_compat && analog.energy_kev <= cutoff_kev)
+                || analog.weight <= 0.0
+            {
                 break;
             }
             let tau_exit = ctx.phantom.optical_depth_to_exit(
@@ -978,6 +981,9 @@ fn simulate_chunk<R: SimRng>(
             }
 
             // 2b. Continue analog photon to next scatter order
+            if ini.fortran_v8_compat && analog.energy_kev <= cutoff_kev {
+                break;
+            }
             if order < max_scatter {
                 let analog_scat_tbl = if ini.fortran_v8_compat {
                     &ctx.crystal_table
@@ -1223,7 +1229,10 @@ fn simulate_chunk_analytical<R: SimRng>(
                     let mut cs = cs_hv0_f32;
 
                     for order in 1..=max_scatter {
-                        if analog_e <= cutoff_f32 || analog_w <= 0.0_f32 {
+                        if analog_e <= 0.0_f32
+                            || (!v8_compat && analog_e <= cutoff_f32)
+                            || analog_w <= 0.0_f32
+                        {
                             break;
                         }
                         if order > 1 {
@@ -1331,6 +1340,9 @@ fn simulate_chunk_analytical<R: SimRng>(
                             }
                         }
 
+                        if v8_compat && analog_e <= cutoff_f32 {
+                            break;
+                        }
                         if order < max_scatter {
                             if is_compton {
                                 let (cos_t, new_e, c_phi, s_phi) =
@@ -1434,7 +1446,10 @@ fn simulate_chunk_analytical<R: SimRng>(
         let mut cs = cs_hv0;
 
         for order in 1..=max_scatter {
-            if analog_e <= cutoff_kev || analog_w <= 0.0 {
+            if analog_e <= 0.0
+                || (!ctx.ini.fortran_v8_compat && analog_e <= cutoff_kev)
+                || analog_w <= 0.0
+            {
                 break;
             }
             if order > 1 {
@@ -1530,6 +1545,9 @@ fn simulate_chunk_analytical<R: SimRng>(
             }
 
             // 2b. Continue analog photon to next scatter order
+            if ctx.ini.fortran_v8_compat && analog_e <= cutoff_kev {
+                break;
+            }
             if order < max_scatter {
                 if is_compton {
                     let (cos_t, new_e, c_phi, s_phi) =
