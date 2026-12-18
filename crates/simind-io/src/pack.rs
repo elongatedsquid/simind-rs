@@ -68,6 +68,16 @@ impl PhysicsDatabase {
             line: 0,
             message: format!("failed to decode physics.pack ToC: {e}"),
         })?;
+        if toc.format_version != 2 {
+            return Err(IoError::Parse {
+                file: label.to_owned(),
+                line: 0,
+                message: format!(
+                    "unsupported physics.pack format_version={} (expected 2)",
+                    toc.format_version
+                ),
+            });
+        }
         Ok(Self { raw, toc })
     }
 
@@ -79,8 +89,8 @@ impl PhysicsDatabase {
         let mut iso_entries = Vec::with_capacity(pack.isotopes.len());
 
         for m in &pack.materials {
-            let encoded = postcard::to_stdvec(m).unwrap_or_default();
-            let gz = gzip_bytes(&encoded);
+            let encoded = postcard::to_stdvec(m)?;
+            let gz = gzip_bytes(&encoded, path)?;
             let offset = payload.len() as u32;
             let len = gz.len() as u32;
             payload.extend_from_slice(&gz);
@@ -91,8 +101,8 @@ impl PhysicsDatabase {
             });
         }
         for iso in &pack.isotopes {
-            let encoded = postcard::to_stdvec(iso).unwrap_or_default();
-            let gz = gzip_bytes(&encoded);
+            let encoded = postcard::to_stdvec(iso)?;
+            let gz = gzip_bytes(&encoded, path)?;
             let offset = payload.len() as u32;
             let len = gz.len() as u32;
             payload.extend_from_slice(&gz);
@@ -110,7 +120,8 @@ impl PhysicsDatabase {
             collimators: pack.collimators.clone(),
             ct_units: pack.ct_units.clone(),
         };
-        let toc_gz = gzip_bytes(&postcard::to_stdvec(&toc).unwrap_or_default());
+        let toc_encoded = postcard::to_stdvec(&toc)?;
+        let toc_gz = gzip_bytes(&toc_encoded, path)?;
 
         let mut out = Vec::with_capacity(8 + toc_gz.len() + payload.len());
         out.extend_from_slice(PACK_V2_MAGIC);
@@ -156,7 +167,23 @@ impl PhysicsDatabase {
             line: 0,
             message: format!("failed to decode material '{needle}': {e}"),
         })?;
-        Ok(rec.to_table())
+        let n_e = rec.photo.len();
+        if n_e == 0
+            || rec.compton.len() != n_e
+            || rec.coherent.len() != n_e
+            || rec.pair.len() != n_e
+            || rec.scatter_functions.len() != rec.x_momentum.len()
+            || rec.form_factors.len() != rec.x_momentum.len()
+        {
+            return Err(IoError::Parse {
+                file: "physics.pack".to_owned(),
+                line: 0,
+                message: format!("inconsistent table vector lengths for material '{needle}'"),
+            });
+        }
+        let table = rec.to_table();
+        table.validate()?;
+        Ok(table)
     }
 
     /// Look up an isotope decay table by name (case-insensitive, e.g. `"tc99m"`, `"i131"`)
@@ -224,8 +251,14 @@ fn gunzip_slice(bytes: &[u8], label: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
+fn gzip_bytes(bytes: &[u8], path: &Path) -> Result<Vec<u8>> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::best());
-    let _ = enc.write_all(bytes);
-    enc.finish().unwrap_or_default()
+    enc.write_all(bytes).map_err(|source| IoError::WriteFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    enc.finish().map_err(|source| IoError::WriteFile {
+        path: path.to_path_buf(),
+        source,
+    })
 }

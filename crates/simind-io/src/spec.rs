@@ -360,11 +360,43 @@ impl SimSpec {
             max_scatter_phantom: self.simulation.max_scatter_orders,
             linear_theta_sampling: self.simulation.linear_theta_sampling,
             xrays_crystal: self.detector.simulate_xrays,
+            default_collimator_material: self.collimator.material.clone(),
             ..IniConfig::default()
         };
 
+        if let Some(code) = &self.collimator.preset {
+            cfg.text_vars[0].clone_from(code);
+        }
+        cfg.text_vars[1].clone_from(&self.source.kind);
+        if let Some(iso) = &self.source.isotope {
+            cfg.text_vars[3].clone_from(iso);
+        }
+        cfg.data_files[0].clone_from(&self.phantom.material);
+        if let Some(sec) = &self.phantom.secondary_material {
+            cfg.data_files[1].clone_from(sec);
+        }
+        if let Some(cov) = &self.detector.cover_material {
+            cfg.data_files[2].clone_from(cov);
+        }
+        cfg.data_files[3].clone_from(&self.detector.crystal);
+        if let Some(pf) = &self.phantom.file {
+            cfg.data_files[4].clone_from(pf);
+        }
+        if let Some(sf) = &self.source.file {
+            cfg.data_files[5].clone_from(sf);
+        }
+        if let Some(bs) = &self.detector.backscatter_material {
+            cfg.data_files[6].clone_from(bs);
+        }
+
         let p = &mut cfg.params;
-        let _ = p.set(1, self.source.energy_kev);
+        let hvinit = if self.source.isotope.is_some() {
+            let e_ref = self.source.energy_kev.abs();
+            -if e_ref > 0.0 { e_ref } else { 140.0 }
+        } else {
+            self.source.energy_kev
+        };
+        let _ = p.set(1, hvinit);
         let _ = p.set(2, self.source.half_dims_cm[0]);
         let _ = p.set(3, self.source.half_dims_cm[1]);
         let _ = p.set(4, self.source.half_dims_cm[2]);
@@ -403,8 +435,20 @@ impl SimSpec {
         // Collimator preset + optional overrides
         if let Some(code) = &self.collimator.preset {
             let rec = db.collimator(code)?;
-            let _ = p.set(46, rec.hole_diam_cm);
-            let _ = p.set(47, rec.hole_diam_cm / (std::f64::consts::PI / 6.0).cos());
+            cfg.text_vars[0].clone_from(&rec.code);
+            let (hx, hy) = match rec.hole_shape_code {
+                3 => (
+                    rec.hole_diam_cm,
+                    rec.hole_diam_cm / (std::f64::consts::PI / 6.0).cos(),
+                ),
+                -3 => (
+                    rec.hole_diam_cm / (std::f64::consts::PI / 6.0).cos(),
+                    rec.hole_diam_cm,
+                ),
+                _ => (rec.hole_diam_cm, rec.hole_diam_cm),
+            };
+            let _ = p.set(46, hx);
+            let _ = p.set(47, hy);
             let _ = p.set(48, rec.septa_cm);
             let _ = p.set(49, rec.septa_cm);
             let _ = p.set(50, rec.offset_x_cm);
@@ -412,6 +456,12 @@ impl SimSpec {
             let _ = p.set(52, rec.length_cm);
             let _ = p.set(54, f64::from(rec.hole_shape_code));
             let _ = p.set(55, f64::from(rec.col_type_code));
+            if rec.focal_length_cm > 0.0 {
+                let _ = p.set(57, rec.focal_length_cm);
+            }
+            if rec.cutoff_kev > 0.0 {
+                let _ = p.set(58, rec.cutoff_kev);
+            }
         }
         if let Some(v) = self.collimator.hole_x_cm {
             let _ = p.set(46, v);
@@ -444,12 +494,44 @@ impl SimSpec {
             let _ = p.set(54, code);
         }
 
-        let routine_code = match self.collimator.mode.to_ascii_lowercase().as_str() {
+        let mode_lower = self.collimator.mode.to_ascii_lowercase();
+        let routine_code = match mode_lower.as_str() {
             "monte_carlo" | "mc" => 1.0,
             "dual" => 2.0,
+            "pinhole" => {
+                let _ = p.set(55, 4.0);
+                let _ = p.set(57, self.collimator.focal_length_cm);
+                3.0
+            }
+            "fan_beam" | "fanbeam" => {
+                let _ = p.set(55, 3.0);
+                let _ = p.set(57, self.collimator.focal_length_cm);
+                0.0
+            }
+            "slit_slat" | "slitslat" => {
+                let _ = p.set(55, 5.0);
+                let _ = p.set(57, self.collimator.focal_length_cm);
+                3.0
+            }
             _ => 0.0,
         };
         let _ = p.set(53, routine_code);
+
+        let (scorer_code, scorer_name) = if !self.scoring.extra_windows.is_empty() {
+            (1.0, "scattwin")
+        } else if self.scoring.listmode {
+            (2.0, "listmode")
+        } else if self.scoring.penetrate {
+            (4.0, "penetrate")
+        } else if self.scoring.std_error {
+            (5.0, "std_error")
+        } else if self.scoring.pileup_dead_time_us > 0.0 {
+            (6.0, "pileup")
+        } else {
+            (0.0, "none")
+        };
+        let _ = p.set(84, scorer_code);
+        scorer_name.clone_into(&mut cfg.text_vars[2]);
 
         // Flags (1-based)
         let f = &mut cfg.flags;
@@ -457,6 +539,7 @@ impl SimSpec {
         let _ = f.set(5, self.orbit.spect_mode);
         let _ = f.set(6, self.detector.simulate_xrays);
         let _ = f.set(7, self.detector.simulate_backscatter);
+        let _ = f.set(9, self.source.kind.eq_ignore_ascii_case("transmission"));
         let _ = f.set(
             10,
             self.detector.cover_material.is_some() && self.detector.cover_thickness_cm > 0.0,
@@ -482,7 +565,9 @@ impl SourceSection {
             "vertical_cylinder" => 3.0,
             "horizontal_cylinder" => 4.0,
             "voxel" => 6.0,
-            _ => 5.0, // Point
+            "jaszczak" => 9.0,
+            "myocardium" | "myocard" => 10.0,
+            _ => 5.0, // Point / Transmission
         }
     }
 }

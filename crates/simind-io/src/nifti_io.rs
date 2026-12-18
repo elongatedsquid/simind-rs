@@ -81,30 +81,56 @@ pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])>
     cur.set_position(70);
     let datatype = cur.read_i16::<LittleEndian>().unwrap_or(NIFTI_DT_FLOAT32);
 
-    // pixdim[0..8] at offset 76 (in mm -> convert to cm)
+    // pixdim[0..8] at offset 76, xyzt_units at offset 123
     cur.set_position(76);
     let mut pixdim = [0.0_f32; 8];
     for p in &mut pixdim {
         *p = cur.read_f32::<LittleEndian>().unwrap_or(0.0);
     }
+    let unit_to_cm = match raw.get(123).copied().unwrap_or(2) & 0x07 {
+        1 => 100.0,   // NIFTI_UNITS_METER
+        3 => 1.0e-4,  // NIFTI_UNITS_MICRON
+        _ => 0.1,     // NIFTI_UNITS_MM (2) or unspecified (0)
+    };
     let spacing_cm = [
-        f64::from(pixdim[1].abs()) * 0.1,
-        f64::from(pixdim[2].abs()) * 0.1,
-        f64::from(pixdim[3].abs()) * 0.1,
+        f64::from(pixdim[1].abs()) * unit_to_cm,
+        f64::from(pixdim[2].abs()) * unit_to_cm,
+        f64::from(pixdim[3].abs()) * unit_to_cm,
     ];
 
     // vox_offset at offset 108, scl_slope at 112, scl_inter at 116
     cur.set_position(108);
     let vox_offset = cur.read_f32::<LittleEndian>().unwrap_or(352.0).max(348.0) as usize;
     let scl_slope_raw = cur.read_f32::<LittleEndian>().unwrap_or(0.0);
-    let scl_inter = cur.read_f32::<LittleEndian>().unwrap_or(0.0);
-    let scl_slope = if scl_slope_raw == 0.0 { 1.0 } else { scl_slope_raw };
+    let scl_inter_raw = cur.read_f32::<LittleEndian>().unwrap_or(0.0);
+    // Per NIfTI-1 spec: if scl_slope == 0.0 (or non-finite), neither slope nor intercept is applied.
+    let apply_scaling =
+        scl_slope_raw != 0.0 && scl_slope_raw.is_finite() && scl_inter_raw.is_finite();
 
-    if vox_offset > raw.len() {
+    let bytes_per_voxel = match datatype {
+        NIFTI_DT_FLOAT32 => 4_usize,
+        NIFTI_DT_FLOAT64 => 8_usize,
+        NIFTI_DT_INT16 => 2_usize,
+        NIFTI_DT_UINT8 => 1_usize,
+        other => {
+            return Err(IoError::Parse {
+                file: path.display().to_string(),
+                line: 0,
+                message: format!("unsupported NIfTI datatype code {other}"),
+            });
+        }
+    };
+
+    let num_voxels = nx.saturating_mul(ny).saturating_mul(nz);
+    let required_end = vox_offset.saturating_add(num_voxels.saturating_mul(bytes_per_voxel));
+    if required_end > raw.len() {
         return Err(IoError::Parse {
             file: path.display().to_string(),
             line: 0,
-            message: format!("NIfTI vox_offset {vox_offset} exceeds file length {}", raw.len()),
+            message: format!(
+                "truncated NIfTI payload: need {required_end} bytes (vox_offset={vox_offset}, {nx}x{ny}x{nz}), file has {}",
+                raw.len()
+            ),
         });
     }
 
@@ -116,16 +142,13 @@ pub fn read_nifti_f32(path: impl AsRef<Path>) -> Result<(Array3<f32>, [f64; 3])>
             NIFTI_DT_FLOAT32 => cur.read_f32::<LittleEndian>().unwrap_or(0.0),
             NIFTI_DT_FLOAT64 => cur.read_f64::<LittleEndian>().unwrap_or(0.0) as f32,
             NIFTI_DT_INT16 => f32::from(cur.read_i16::<LittleEndian>().unwrap_or(0)),
-            NIFTI_DT_UINT8 => f32::from(cur.read_u8().unwrap_or(0)),
-            other => {
-                return Err(IoError::Parse {
-                    file: path.display().to_string(),
-                    line: 0,
-                    message: format!("unsupported NIfTI datatype code {other}"),
-                });
-            }
+            _ => f32::from(cur.read_u8().unwrap_or(0)),
         };
-        *dst = v * scl_slope + scl_inter;
+        *dst = if apply_scaling {
+            v * scl_slope_raw + scl_inter_raw
+        } else {
+            v
+        };
     }
 
     Ok((arr, spacing_cm))
@@ -140,13 +163,22 @@ pub fn write_nifti_f32(
 ) -> Result<()> {
     let path = path.as_ref();
     let (nz, ny, nx) = volume.dim();
+    let (Ok(nx_i16), Ok(ny_i16), Ok(nz_i16)) =
+        (i16::try_from(nx), i16::try_from(ny), i16::try_from(nz))
+    else {
+        return Err(IoError::Parse {
+            file: path.display().to_string(),
+            line: 0,
+            message: format!("NIfTI-1 dimensions ({nx}, {ny}, {nz}) exceed i16::MAX"),
+        });
+    };
 
     let mut hdr = vec![0_u8; 352];
     {
         let mut cur = Cursor::new(&mut hdr[..]);
         let _ = cur.write_i32::<LittleEndian>(348);
         cur.set_position(40);
-        for d in [3_i16, nx as i16, ny as i16, nz as i16, 1, 1, 1, 1] {
+        for d in [3_i16, nx_i16, ny_i16, nz_i16, 1, 1, 1, 1] {
             let _ = cur.write_i16::<LittleEndian>(d);
         }
         cur.set_position(70);
@@ -184,8 +216,15 @@ pub fn write_nifti_f32(
 
     if is_gz_path(path) {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-        let _ = enc.write_all(&raw_payload);
-        let compressed = enc.finish().unwrap_or_default();
+        enc.write_all(&raw_payload)
+            .map_err(|source| IoError::WriteFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let compressed = enc.finish().map_err(|source| IoError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
         write_bytes_to_file(path, &compressed)
     } else {
         write_bytes_to_file(path, &raw_payload)
