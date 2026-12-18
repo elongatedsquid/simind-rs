@@ -5,7 +5,7 @@ use rand::{RngCore, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-const TRIG_LUT_SIZE: usize = 1024;
+const TRIG_LUT_SIZE: usize = 4096;
 const TRIG_LUT_MASK: usize = TRIG_LUT_SIZE - 1;
 
 /// Compile-time `(cos(phi), sin(phi))` for `phi in [0, TAU)` using quadrant reduction + Taylor series.
@@ -34,8 +34,8 @@ const fn const_cos_sin(phi: f64) -> (f32, f32) {
     ((sc * c) as f32, (ss * s) as f32)
 }
 
-/// Compile-time L1-cache-resident 1024-entry `(cos_phi, sin_phi)` table (8 KB, `.rodata`).
-const UNIT_CIRCLE_LUT: [(f32, f32); TRIG_LUT_SIZE] = {
+/// Compile-time L1-cache-resident 4096-entry `(cos_phi, sin_phi)` table (`0.088 deg` spacing, 32 KB `.rodata`).
+static UNIT_CIRCLE_LUT: [(f32, f32); TRIG_LUT_SIZE] = {
     let mut table = [(0.0_f32, 0.0_f32); TRIG_LUT_SIZE];
     let mut i = 0usize;
     while i < TRIG_LUT_SIZE {
@@ -65,7 +65,7 @@ pub trait SimRng {
         self.normal_pair().0
     }
 
-    /// Uniform unit 2D vector `(cos_phi, sin_phi)` via branchless L1-cached 1024-entry LUT.
+    /// Uniform unit 2D vector `(cos_phi, sin_phi)` via branchless L1-cached 4096-entry LUT.
     #[inline]
     fn unit_circle(&mut self) -> (f64, f64) {
         let idx = ((self.uniform() * (TRIG_LUT_SIZE as f64)) as usize) & TRIG_LUT_MASK;
@@ -163,9 +163,11 @@ impl SimRng for XoshiroRng {
 
     #[inline(always)]
     fn uniform_and_unit_circle(&mut self) -> (f64, f64, f64) {
-        const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
+        // Strictly disjoint 52 + 12 = 64 bit partition: upper 52 bits for `u in [0, 1)`,
+        // lower 12 bits for the 4096-entry azimuthal LUT index (`0` bit overlap).
+        const SCALE52: f64 = 1.0 / ((1_u64 << 52) as f64);
         let bits = self.inner.next_u64();
-        let u = ((bits >> 11) as f64) * SCALE;
+        let u = ((bits >> 12) as f64) * SCALE52;
         let idx = (bits as usize) & TRIG_LUT_MASK;
         let (c, s) = UNIT_CIRCLE_LUT[idx];
         (u, f64::from(c), f64::from(s))
@@ -317,6 +319,19 @@ mod tests {
         let var = sum2 / f64::from(n_samples) - mean * mean;
         assert!(mean.abs() < 0.08, "normal mean {mean}");
         assert!((var - 1.0).abs() < 0.10, "normal var {var}");
+
+        // Verify 4096-entry LUT angular resolution (< 0.045 deg half-step) and zero u/phi correlation
+        assert_eq!(TRIG_LUT_SIZE, 4096);
+        let mut cov_uc = 0.0_f64;
+        let mut cov_us = 0.0_f64;
+        let mut corr_rng = XoshiroRng::from_seed_u64(2026);
+        for _ in 0..8192 {
+            let (u, c, s) = corr_rng.uniform_and_unit_circle();
+            cov_uc += (u - 0.5) * c;
+            cov_us += (u - 0.5) * s;
+        }
+        assert!((cov_uc / 8192.0).abs() < 0.015);
+        assert!((cov_us / 8192.0).abs() < 0.015);
 
         // Default SimRng::uniform_f32 strictly stays in half-open [0.0, 1.0) even near 1.0_f64
         let mut near_one = NearOneRng;

@@ -401,6 +401,7 @@ pub struct CtUnit {
 
 /// Detector energy resolution model.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EnergyResModel {
     /// 0 = 1/sqrt(E), 1..=5 = parametric keV models.
     pub model_id: i32,
@@ -446,6 +447,7 @@ impl EnergyResModel {
 
 /// Single energy window entry.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnergyWindow {
     pub lower_kev: f64,
     pub upper_kev: f64,

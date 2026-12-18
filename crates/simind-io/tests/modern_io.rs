@@ -579,5 +579,24 @@ fn summary_json_and_spectrum_csv_output_and_nan_rejection() -> Result<()> {
     // JSON specification invariant: NaN float must be rejected by write_summary_json
     summary.sensitivity_cps_mbq = f64::NAN;
     assert!(write_summary_json(&json_path, &summary).is_err());
+
+    // Strict unknown-key rejection across top-level sections, nested tables, and extra_windows
+    for bad_toml in [
+        "[unknown_section]\nfoo = 1\n",
+        "[simulation]\nhistorys = 1000\n",
+        "[source]\nisotop = \"tc99m\"\n",
+        "[phantom]\nhalf_dim_cm = [1.0, 2.0, 3.0]\n",
+        "[collimator]\nhole_diam_cm = 0.2\n",
+        "[detector]\ncrystal_material = \"nai\"\n",
+        "[detector.energy_res_model]\nunknown_coeff = 1.0\n",
+        "[orbit]\nn_projections = 60\n",
+        "[scoring]\nlow_kev = 126.0\n",
+        "[scoring]\nextra_windows = [{ lower_kev = 126.0, upper_kev = 154.0, scatter_flag = 0, typo = 1 }]\n",
+    ] {
+        assert!(
+            SimSpec::from_toml_str(bad_toml, "bad.toml").is_err(),
+            "expected unknown key in `{bad_toml}` to be rejected"
+        );
+    }
     Ok(())
 }

@@ -10,7 +10,7 @@ use std::path::Path;
 
 /// Complete human-readable TOML simulation specification (`sim.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[derive(Default)]
 pub struct SimSpec {
     pub simulation: SimulationSection,
@@ -23,7 +23,7 @@ pub struct SimSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SimulationSection {
     pub histories: u64,
     pub seed: u64,
@@ -50,7 +50,7 @@ impl Default for SimulationSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct JaszczakSphereSpec {
     pub center_cm: [f64; 3],
     pub radii_cm: [f64; 3],
@@ -68,7 +68,7 @@ impl Default for JaszczakSphereSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SourceSection {
     /// `"point"`, `"ellipsoid"`, `"box"`, `"horizontal_cylinder"`, `"vertical_cylinder"`,
     /// `"voxel"`, `"jaszczak"`, `"myocardium"`, or `"transmission"`.
@@ -110,7 +110,7 @@ impl Default for SourceSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PhantomSection {
     /// `"horizontal_cylinder"`, `"vertical_cylinder"`, `"ellipsoid"`, `"box"`, or `"voxel"`.
     pub kind: String,
@@ -134,11 +134,11 @@ impl Default for PhantomSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CollimatorSection {
-    /// Preset code from `physics.pack` (e.g. `"ge-legp"`, `"ge-lehr"`).
+    /// Preset code from `physics.pack` (e.g. `"ge-legp"`, `"ge-lehr"`, or `"none"`).
     pub preset: Option<String>,
-    /// `"analytical"`, `"monte_carlo"`, `"dual"`, `"pinhole"`, `"fan_beam"`, `"slit_slat"`.
+    /// `"analytical"`, `"monte_carlo"`, `"dual"`, `"pinhole"`, `"fan_beam"`, `"converging"`, `"diverging"`, `"slit_slat"`, or `"none"`.
     pub mode: String,
     pub material: String,
     pub gap_cm: f64,
@@ -151,12 +151,14 @@ pub struct CollimatorSection {
     pub shift_y_cm: Option<f64>,
     /// `"circular"`, `"square"`, `"hexagonal"`, `"hexagonal_rotated"`.
     pub hole_shape: Option<String>,
-    /// Focal length (cm) for `pinhole` (aperture-to-detector) or `fan_beam` collimators.
+    /// Focal length (cm) for `pinhole` (aperture-to-detector) or `fan_beam`/`converging`/`diverging` collimators.
     pub focal_length_cm: f64,
     /// Pinhole aperture radius (cm) when `mode = "pinhole"`.
     pub aperture_radius_cm: f64,
     /// Pinhole acceptance half-cone angle (degrees) when `mode = "pinhole"`.
     pub half_cone_deg: f64,
+    /// Enable Metzler 3D oblique double-cone knife-edge penetration on `pinhole` / `slit_slat` using `collimator.material`.
+    pub pinhole_penetration: bool,
     /// Slit-slat parameters when `mode = "slit_slat"`.
     pub slit_width_cm: f64,
     pub slat_height_cm: f64,
@@ -182,6 +184,7 @@ impl Default for CollimatorSection {
             focal_length_cm: 20.0,
             aperture_radius_cm: 0.25,
             half_cone_deg: 30.0,
+            pinhole_penetration: false,
             slit_width_cm: 0.3,
             slat_height_cm: 3.0,
             slat_gap_cm: 0.2,
@@ -191,7 +194,7 @@ impl Default for CollimatorSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DetectorSection {
     /// `"scintillation"` (default) or `"czt"` (solid-state CZT with Hecht trapping).
     pub model: String,
@@ -212,11 +215,14 @@ pub struct DetectorSection {
     pub energy_resolution_fwhm_pct: f64,
     pub intrinsic_spatial_fwhm_cm: f64,
     pub energy_res_model: EnergyResModel,
-    /// CZT anode pixel pitch (cm), electron/hole mean drift paths (cm), and electronic noise FWHM (keV).
+    /// CZT anode pixel pitch (cm), electron/hole mean drift paths (cm), electronic noise FWHM (keV),
+    /// lateral Gaussian electron-cloud sigma (cm), and independent multi-anode pixel readout toggle.
     pub czt_pixel_pitch_cm: f64,
     pub czt_electron_mpath_cm: f64,
     pub czt_hole_mpath_cm: f64,
     pub czt_fwhm_electronic_kev: f64,
+    pub czt_cloud_sigma_cm: f64,
+    pub czt_multi_pixel: bool,
 }
 
 impl Default for DetectorSection {
@@ -243,12 +249,14 @@ impl Default for DetectorSection {
             czt_electron_mpath_cm: 10.0,
             czt_hole_mpath_cm: 0.5,
             czt_fwhm_electronic_kev: 3.0,
+            czt_cloud_sigma_cm: 0.0,
+            czt_multi_pixel: false,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OrbitSection {
     pub spect_mode: bool,
     pub num_projections: usize,
@@ -271,7 +279,7 @@ impl Default for OrbitSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ScoringSection {
     pub matrix_i: usize,
     pub matrix_j: usize,
@@ -291,6 +299,8 @@ pub struct ScoringSection {
     pub penetrate: bool,
     /// Optional paralyzable dead-time in microseconds (`> 0.0` records pileup loss metrics).
     pub pileup_dead_time_us: f64,
+    /// Simulate two-photon Poisson coincident sum pulses (`E1 + E2` and energy-weighted Anger centroid) when `pileup_dead_time_us > 0.0`.
+    pub pileup_pulse_summing: bool,
     /// Optional 2D FFT Gaussian collimator PSF blur sigma in pixels (`iscore_routine == 3`, `> 0.0` writes `collim_forced.nii.gz`).
     pub collim_forced_sigma_pix: f64,
     /// Record per-pixel pulse-height spectra (`iscore_routine == 7`, writes `pix_spectra.nii.gz`).
@@ -315,6 +325,7 @@ impl Default for ScoringSection {
             std_error: false,
             penetrate: false,
             pileup_dead_time_us: 0.0,
+            pileup_pulse_summing: false,
             collim_forced_sigma_pix: 0.0,
             pix_spectra: false,
             luke_num_bins: 0,
@@ -416,6 +427,16 @@ impl SimSpec {
                 message: format!(
                     "unknown detector.model '{}' (expected 'scintillation' or 'czt')",
                     self.detector.model
+                ),
+            });
+        }
+        if !self.detector.czt_cloud_sigma_cm.is_finite() || self.detector.czt_cloud_sigma_cm < 0.0 {
+            return Err(IoError::Parse {
+                file: "sim.toml".to_owned(),
+                line: 0,
+                message: format!(
+                    "invalid detector.czt_cloud_sigma_cm {} (expected finite >= 0.0)",
+                    self.detector.czt_cloud_sigma_cm
                 ),
             });
         }
