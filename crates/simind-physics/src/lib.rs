@@ -18,13 +18,13 @@ pub use geometry::{
 pub use interactions::{
     coherent_angular_norm, compton_scatter, compton_scatter_trig, compton_scatter_trig_f32,
     compton_scatter_trig_lut, forced_compton_weight, forced_compton_weight_f32,
-    forced_compton_weight_lut, forced_rayleigh_weight, kn_inv_4pi_lut, kn_inv_cdf_lut,
-    pair_production_photon, rayleigh_scatter, sample_interaction, sample_k_xray,
-    ELECTRON_REST_MASS_KEV,
+    forced_compton_weight_lut, forced_rayleigh_weight, forced_rayleigh_weight_physical,
+    kn_inv_4pi_lut, kn_inv_cdf_lut, pair_production_photon, rayleigh_scatter, sample_interaction,
+    sample_k_xray, ELECTRON_REST_MASS_KEV,
 };
 pub use isotope::IsotopeSampler;
 pub use phantom::AnalyticalPhantom;
 pub use source::AnalyticalSource;
 pub use special_sources::{DynamicTac, JaszczakSource, MyocardSource, TransmissionSource};
 pub use spect::SpectOrbit;
-pub use voxel::{hu_to_density_g_cm3, VoxelPhantom, VoxelSource};
+pub use voxel::{hu_to_density_g_cm3, nifti_spacing_to_simind_cm, VoxelPhantom, VoxelSource};

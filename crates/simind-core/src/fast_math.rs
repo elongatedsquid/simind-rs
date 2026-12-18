@@ -1,7 +1,8 @@
 //! Fast, `#![forbid(unsafe_code)]` IEEE-754 `fast_exp` and `fast_ln` for Monte Carlo transport.
 //!
-//! Accurate to `< 1e-8` relative error across all physical optical depths and `(0, 1]` uniforms,
-//! with zero `libm` calls, zero divisions, and zero branches in `fast_ln`.
+//! `fast_exp` is accurate to `< 2e-7` (`f64`) and `< 2e-6` (`f32`) relative error across physical
+//! optical depths; `fast_ln` is accurate to `< 1e-10` (`f64`) and `< 1e-6` (`f32`) on `(0, 1]` uniforms
+//! with zero `libm` calls, zero divisions, and a single off-hot-path IEEE-754 domain guard.
 
 use std::f64::consts::LN_2;
 
@@ -66,6 +67,9 @@ pub fn fast_exp(x: f64) -> f64 {
 #[inline(always)]
 pub fn fast_ln(x: f64) -> f64 {
     let mut bits = x.to_bits();
+    if bits == 0x3FF0_0000_0000_0000 {
+        return 0.0;
+    }
     let mut exp_bias = 1023_i64;
     // Single unsigned check catches negative, zero, subnormal, Inf, and NaN off the hot path.
     if bits.wrapping_sub(0x0010_0000_0000_0000) >= 0x7FE0_0000_0000_0000 {
@@ -91,7 +95,12 @@ pub fn fast_ln(x: f64) -> f64 {
     let d = m * inv_c - 1.0;
     let poly = d * (1.0 + d * (-0.5 + d * (1.0 / 3.0)));
 
-    (exp_raw as f64) * LN_2 + (ln_c + poly)
+    let res = (exp_raw as f64) * LN_2 + (ln_c + poly);
+    if bits <= 0x3FF0_0000_0000_0000 {
+        res.min(0.0)
+    } else {
+        res
+    }
 }
 
 /// Precomputed `(1.0 / c_i, ln(c_i))` in `f32` (1 KB, L1d-resident) for `fast_ln_f32`.
@@ -127,6 +136,9 @@ pub fn fast_exp_f32(x: f32) -> f32 {
 #[inline(always)]
 pub fn fast_ln_f32(x: f32) -> f32 {
     let mut bits = x.to_bits();
+    if bits == 0x3F80_0000 {
+        return 0.0;
+    }
     let mut exp_bias = 127_i32;
     if bits.wrapping_sub(0x0080_0000) >= 0x7F00_0000 {
         if x.is_nan() || x < 0.0 {
@@ -148,7 +160,12 @@ pub fn fast_ln_f32(x: f32) -> f32 {
     let (inv_c, ln_c) = LN_LUT_F32[idx];
     let d = m * inv_c - 1.0;
     let poly = d * (1.0 + d * (-0.5 + d * (1.0 / 3.0)));
-    (exp_raw as f32) * std::f32::consts::LN_2 + (ln_c + poly)
+    let res = (exp_raw as f32) * std::f32::consts::LN_2 + (ln_c + poly);
+    if bits <= 0x3F80_0000 {
+        res.min(0.0)
+    } else {
+        res
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +246,8 @@ mod tests {
         }
 
         // Domain & IEEE-754 edge cases for fast_ln / fast_ln_f32
+        assert_eq!(fast_ln(1.0), 0.0);
+        assert!(fast_ln(1.0 - f64::EPSILON) <= 0.0);
         assert_eq!(fast_ln(0.0), f64::NEG_INFINITY);
         assert!(fast_ln(-1.0).is_nan());
         assert!(fast_ln(f64::NAN).is_nan());
@@ -236,6 +255,8 @@ mod tests {
         let sub64 = 1.0e-315_f64;
         assert!((fast_ln(sub64) - sub64.ln()).abs() < 1e-6);
 
+        assert_eq!(fast_ln_f32(1.0), 0.0);
+        assert!(fast_ln_f32(1.0 - f32::EPSILON) <= 0.0);
         assert_eq!(fast_ln_f32(0.0), f32::NEG_INFINITY);
         assert!(fast_ln_f32(-1.0).is_nan());
         assert!(fast_ln_f32(f32::NAN).is_nan());

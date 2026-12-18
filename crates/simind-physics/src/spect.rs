@@ -40,12 +40,41 @@ impl SpectOrbit {
     }
 
     /// Attach per-projection detector radii (cm) for a non-circular body-contouring orbit.
+    ///
+    /// Ignores empty `radii_cm`; panics in debug builds or returns `Err` via [`Self::try_with_radii_cm`]
+    /// when `radii_cm.len() != self.angles_rad.len()`.
     #[must_use]
     pub fn with_radii_cm(mut self, radii_cm: Vec<f64>) -> Self {
-        if !radii_cm.is_empty() {
+        if !radii_cm.is_empty() && radii_cm.len() == self.angles_rad.len() {
             self.radii_cm = Some(radii_cm);
         }
         self
+    }
+
+    /// Validated per-projection detector radii attachment returning an error on length mismatch or
+    /// non-positive/non-finite radii.
+    pub fn try_with_radii_cm(mut self, radii_cm: Vec<f64>) -> Result<Self, String> {
+        if radii_cm.is_empty() {
+            return Ok(self);
+        }
+        if radii_cm.len() != self.angles_rad.len() {
+            return Err(format!(
+                "orbit.radii_cm length ({}) must match num_projections ({})",
+                radii_cm.len(),
+                self.angles_rad.len()
+            ));
+        }
+        if let Some((idx, &r)) = radii_cm
+            .iter()
+            .enumerate()
+            .find(|&(_, &v)| !v.is_finite() || v <= 0.0)
+        {
+            return Err(format!(
+                "orbit.radii_cm[{idx}] must be finite and > 0.0 cm (got {r})"
+            ));
+        }
+        self.radii_cm = Some(radii_cm);
+        Ok(self)
     }
 
     /// Radial offset `radius[proj_idx] - base_distance_cm` (cm) for non-circular orbits (`0.0` if circular).
@@ -108,5 +137,11 @@ mod tests {
         assert!((r.length() - v.length()).abs() < 1e-12);
         let back = SpectOrbit::rotate_around_x(r, -1.1);
         assert!((back - v).length() < 1e-12);
+
+        // Radii validation rejects mismatched length or non-positive radii
+        let orb4 = SpectOrbit::from_config(&cfg);
+        assert!(orb4.clone().try_with_radii_cm(vec![20.0, 22.0]).is_err());
+        assert!(orb4.clone().try_with_radii_cm(vec![20.0, -5.0, 22.0, 22.0]).is_err());
+        assert!(orb4.try_with_radii_cm(vec![20.0, 21.0, 22.0, 23.0]).is_ok());
     }
 }

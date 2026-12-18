@@ -155,19 +155,25 @@ pub fn compton_scatter<R: SimRng>(
     table: &CrossSectionTable,
     rng: &mut R,
 ) -> (f64, f64) {
+    if !energy_kev.is_finite() || energy_kev <= 0.0 {
+        return (1.0, 0.0);
+    }
     let alpha = energy_kev * (1.0 / ELECTRON_REST_MASS_KEV);
 
     if energy_kev <= KN_CDF_EMAX_KEV {
-        loop {
+        let mut last = (1.0, energy_kev);
+        for _ in 0..256 {
             let cos_t = sample_kn_cos_lut(energy_kev, rng.uniform());
             let one_minus_c = (1.0 - cos_t).max(0.0);
+            let eps = 1.0 / (1.0 + alpha * one_minus_c);
+            last = (cos_t, energy_kev * eps);
             let x_mom = energy_kev * (0.5 * one_minus_c).sqrt() * (1.0 / HC_KEV_ANGSTROM);
             let sf_ratio = table.scatter_ratio(x_mom);
             if sf_ratio >= 1.0 || rng.uniform() <= sf_ratio {
-                let eps = 1.0 / (1.0 + alpha * one_minus_c);
-                return (cos_t, energy_kev * eps);
+                return last;
             }
         }
+        return last;
     }
 
     compton_scatter_kahn_fallback(energy_kev, alpha, table, rng)
@@ -181,15 +187,19 @@ pub fn compton_scatter_trig_f32<R: SimRng>(
     kn_cdf_lut: &[f32],
     rng: &mut R,
 ) -> (f32, f32, f32, f32) {
+    if !energy_kev.is_finite() || energy_kev <= 0.0_f32 {
+        return (1.0_f32, 0.0_f32, 1.0_f32, 0.0_f32);
+    }
     let alpha = energy_kev * (1.0_f32 / (ELECTRON_REST_MASS_KEV as f32));
     if energy_kev <= (KN_CDF_EMAX_KEV as f32) {
         let (mut u, cos_phi, sin_phi) = rng.uniform_and_unit_circle_f32();
-        loop {
-            let se = (energy_kev.max(0.0).sqrt() * (KN_CDF_INV_SQRT_EMAX_SCALE as f32))
-                .min(KN_CDF_NE as f32);
-            let ie = (se as usize).min(KN_CDF_NE - 1);
-            let fe = se - (ie as f32);
-
+        let se = (energy_kev.max(0.0).sqrt() * (KN_CDF_INV_SQRT_EMAX_SCALE as f32))
+            .min(KN_CDF_NE as f32);
+        let ie = (se as usize).min(KN_CDF_NE - 1);
+        let fe = se - (ie as f32);
+        let mut last_cos = 1.0_f32;
+        let mut last_e = energy_kev;
+        for _ in 0..256 {
             let su = u.clamp(0.0, 1.0) * (KN_CDF_NU as f32);
             let iu = (su as usize).min(KN_CDF_NU - 1);
             let fu = su - (iu as f32);
@@ -205,14 +215,17 @@ pub fn compton_scatter_trig_f32<R: SimRng>(
             let cos_t = (c0 + fe * (c1 - c0)).clamp(-1.0, 1.0);
 
             let one_minus_c = (1.0_f32 - cos_t).max(0.0);
+            let eps = 1.0_f32 / (1.0_f32 + alpha * one_minus_c);
+            last_cos = cos_t;
+            last_e = energy_kev * eps;
             let x_mom = f64::from(energy_kev * (0.5_f32 * one_minus_c).sqrt()) * (1.0 / HC_KEV_ANGSTROM);
             let sf_ratio = table.scatter_ratio(x_mom) as f32;
             if sf_ratio >= 1.0_f32 || rng.uniform_f32() <= sf_ratio {
-                let eps = 1.0_f32 / (1.0_f32 + alpha * one_minus_c);
-                return (cos_t, energy_kev * eps, cos_phi, sin_phi);
+                return (last_cos, last_e, cos_phi, sin_phi);
             }
             u = rng.uniform_f32();
         }
+        return (last_cos, last_e, cos_phi, sin_phi);
     }
     let (cos_t, new_e, cp, sp) =
         compton_scatter_trig_lut(f64::from(energy_kev), table, kn_cdf_lut, rng);
@@ -227,20 +240,28 @@ pub fn compton_scatter_trig_lut<R: SimRng>(
     kn_cdf_lut: &[f32],
     rng: &mut R,
 ) -> (f64, f64, f64, f64) {
+    if !energy_kev.is_finite() || energy_kev <= 0.0 {
+        return (1.0, 0.0, 1.0, 0.0);
+    }
     let alpha = energy_kev * (1.0 / ELECTRON_REST_MASS_KEV);
     if energy_kev <= KN_CDF_EMAX_KEV {
         let (mut u, cos_phi, sin_phi) = rng.uniform_and_unit_circle();
-        loop {
+        let mut last_cos = 1.0;
+        let mut last_e = energy_kev;
+        for _ in 0..256 {
             let cos_t = sample_kn_cos_from_slice(kn_cdf_lut, energy_kev, u);
             let one_minus_c = (1.0 - cos_t).max(0.0);
+            let eps = 1.0 / (1.0 + alpha * one_minus_c);
+            last_cos = cos_t;
+            last_e = energy_kev * eps;
             let x_mom = energy_kev * (0.5 * one_minus_c).sqrt() * (1.0 / HC_KEV_ANGSTROM);
             let sf_ratio = table.scatter_ratio(x_mom);
             if sf_ratio >= 1.0 || rng.uniform() <= sf_ratio {
-                let eps = 1.0 / (1.0 + alpha * one_minus_c);
-                return (cos_t, energy_kev * eps, cos_phi, sin_phi);
+                return (last_cos, last_e, cos_phi, sin_phi);
             }
             u = rng.uniform();
         }
+        return (last_cos, last_e, cos_phi, sin_phi);
     }
     let (cos_t, new_e) = compton_scatter_kahn_fallback(energy_kev, alpha, table, rng);
     let (cos_phi, sin_phi) = rng.unit_circle();
@@ -265,10 +286,15 @@ fn compton_scatter_kahn_fallback<R: SimRng>(
     table: &CrossSectionTable,
     rng: &mut R,
 ) -> (f64, f64) {
+    if !energy_kev.is_finite() || !alpha.is_finite() || energy_kev <= 0.0 || alpha <= 0.0 {
+        return (1.0, 0.0);
+    }
     let a1 = 1.0 + 2.0 * alpha;
     let p1 = a1 / (a1 + 8.0);
-    loop {
-        let (eps, cos_theta) = loop {
+    let mut last = (1.0, energy_kev);
+    for _ in 0..256 {
+        let mut kahn_sample = (1.0, 1.0);
+        for _ in 0..256 {
             let r1 = rng.uniform();
             let r2 = rng.uniform();
             let r3 = rng.uniform();
@@ -276,26 +302,30 @@ fn compton_scatter_kahn_fallback<R: SimRng>(
                 let x = 1.0 + 2.0 * alpha * r2;
                 let t = (x - 1.0) / alpha;
                 if r3 <= 4.0 * (1.0 / x - 1.0 / (x * x)) {
-                    break (1.0 / x, 1.0 - t);
+                    kahn_sample = (1.0 / x, 1.0 - t);
+                    break;
                 }
             } else {
                 let x = a1 / (1.0 + 2.0 * alpha * r2);
                 let t = (x - 1.0) / alpha;
                 let cos_t = 1.0 - t;
                 if r3 <= f64::midpoint(cos_t * cos_t, 1.0 / x) {
-                    break (1.0 / x, cos_t);
+                    kahn_sample = (1.0 / x, cos_t);
+                    break;
                 }
             }
-        };
-
+        }
+        let (eps, cos_theta) = kahn_sample;
         let cos_t = cos_theta.clamp(-1.0, 1.0);
         let one_minus_c = (1.0 - cos_t).max(0.0);
+        last = (cos_t, energy_kev * eps);
         let x_mom = energy_kev * (0.5 * one_minus_c).sqrt() * (1.0 / HC_KEV_ANGSTROM);
         let sf_ratio = table.scatter_ratio(x_mom);
         if sf_ratio >= 1.0 || rng.uniform() <= sf_ratio {
-            return (cos_t, energy_kev * eps);
+            return last;
         }
     }
+    last
 }
 
 /// Sample coherent (Rayleigh) scattering angle `cos_theta` using exact CDF inversion of
@@ -549,6 +579,31 @@ pub fn forced_rayleigh_weight(
     }
 }
 
+/// Unit-normalized continuous coherent (Rayleigh) scattering angular weight `4 * pi * p(Omega)`:
+/// `(1 + cos^2(theta)) * [F(x(theta), Z) / F(0)]^2 / coherent_angular_norm(E, table)`,
+/// conserving probability (`(1 / 2) \int_{-1}^1 forced_rayleigh_weight_physical(E, mu, table) dmu == 1.0`)
+/// and eliminating Fortran V8.0's `[0 deg, 6 deg]` forward dead zone when `fortran_v8_compat == false`.
+#[inline]
+pub fn forced_rayleigh_weight_physical(
+    energy_kev: f64,
+    cos_theta: f64,
+    table: &CrossSectionTable,
+) -> f64 {
+    let cos_t = cos_theta.clamp(-1.0, 1.0);
+    if table.form_factors.is_empty() || table.form_factors.iter().all(|&v| v <= 0.0) {
+        return 0.0;
+    }
+    if !energy_kev.is_finite() || energy_kev <= 0.0 || table.x_momentum.is_empty() {
+        return 0.75 * (1.0 + cos_t * cos_t);
+    }
+    let z_eff = table.effective_z.max(1.0);
+    let f0 = table.form_factors.first().copied().unwrap_or(z_eff).max(1.0);
+    let norm = coherent_angular_norm(energy_kev, table);
+    let x_mom = (energy_kev / HC_KEV_ANGSTROM) * (0.5 * (1.0 - cos_t)).max(0.0).sqrt();
+    let f_ratio = (table.form_factor(x_mom) / f0).clamp(0.0, 1.0);
+    (1.0 + cos_t * cos_t) * (f_ratio * f_ratio) / norm
+}
+
 /// Total Klein-Nishina cross-section per electron (cm^2).
 #[inline]
 fn total_klein_nishina_cm2(alpha: f64) -> f64 {
@@ -574,21 +629,27 @@ pub fn sample_k_xray<R: SimRng>(
     table: &CrossSectionTable,
     rng: &mut R,
 ) -> Option<f64> {
-    // Fast single-element path (e.g., NaI, BGO, LaBr3 where only element 0 has a K-edge):
-    // 1 comparison when below K-edge, 1 RNG draw when above K-edge, zero loops.
+    // Fast single-fluorescent-element path (e.g., Pb, W, NaI, LaBr3 where only element 0 has yield > 0):
+    // incorporates element 0's compound mass fraction `m0` directly into `eff_yield0 = yield0 * m0`
+    // (1 comparison when below K-edge, 1 RNG draw when above K-edge, zero loops).
     if table.fluorescence_yield[1] <= 0.0 && table.fluorescence_yield[2] <= 0.0 {
         let yield0 = table.fluorescence_yield[0];
         let k_edge0 = table.k_binding_energy_kev[0];
         if yield0 <= 0.0 || k_edge0 <= 0.0 || photon_energy_kev < k_edge0 {
             return None;
         }
+        let m0 = table.element_mass_fractions()[0];
+        let eff_yield0 = yield0 * m0;
+        if eff_yield0 <= 0.0 {
+            return None;
+        }
         let r = rng.uniform();
-        if r > yield0 {
+        if r > eff_yield0 {
             return None;
         }
         let e_ka = table.k_xray_energy_kev[0];
         let e_kb = table.k_xray_energy_kev[1];
-        let xray_e = if r <= yield0 * table.k_xray_rel_prob[0] || e_kb <= 0.0 {
+        let xray_e = if r <= eff_yield0 * table.k_xray_rel_prob[0] || e_kb <= 0.0 {
             e_ka
         } else {
             e_kb
@@ -609,61 +670,26 @@ fn sample_k_xray_multi<R: SimRng>(
     table: &CrossSectionTable,
     rng: &mut R,
 ) -> Option<f64> {
-    // Unpack `.cr4` cumulative `rel_mass` CDF (e.g. [0.542, 0.972, 1.000] in CZT) into
-    // differential element mass fractions, while preserving differential synthetic fixtures.
-    let rm = table.rel_mass;
-    let is_cumulative_cdf = rm[0] > 0.0
-        && rm[1] >= rm[0]
-        && rm[1] <= 1.0001
-        && (rm[2] == 0.0 || (rm[2] >= rm[1] && rm[2] <= 1.0001));
-    let diff_mass = if is_cumulative_cdf {
-        [
-            rm[0],
-            (rm[1] - rm[0]).max(0.0),
-            if rm[2] > 0.0 {
-                (rm[2] - rm[1]).max(0.0)
-            } else {
-                0.0
-            },
-        ]
+    // Sample absorbing constituent element across ALL constituent mass fractions first
+    // (never renormalizing away sub-K-edge or non-fluorescent elements!).
+    let masses = table.element_mass_fractions();
+    let r = rng.uniform();
+    let elem = if r < masses[0] {
+        0
+    } else if r < masses[0] + masses[1] {
+        1
+    } else if r < masses[0] + masses[1] + masses[2] {
+        2
     } else {
-        [
-            if rm[0] > 0.0 { rm[0] } else { 1.0 },
-            if rm[1] > 0.0 { rm[1] } else { 1.0 },
-            if rm[2] > 0.0 { rm[2] } else { 1.0 },
-        ]
+        return None;
     };
 
-    // Pick active element (up to 3 elements in .cr4) whose K-edge <= photon_energy_kev
-    let mut total_mass = 0.0;
-    let mut eligible = [0.0; 3];
-    for i in 0..3 {
-        if table.fluorescence_yield[i] > 0.0
-            && table.k_binding_energy_kev[i] > 0.0
-            && photon_energy_kev >= table.k_binding_energy_kev[i]
-        {
-            let m = diff_mass[i];
-            eligible[i] = m;
-            total_mass += m;
-        }
-    }
-    if total_mass <= 0.0 {
+    let yld = table.fluorescence_yield[elem];
+    let k_edge = table.k_binding_energy_kev[elem];
+    if yld <= 0.0 || k_edge <= 0.0 || photon_energy_kev < k_edge {
         return None;
     }
-
-    let mut r = rng.uniform() * total_mass;
-    let mut elem = 0usize;
-    for (i, &w) in eligible.iter().enumerate() {
-        if w > 0.0 {
-            if r <= w {
-                elem = i;
-                break;
-            }
-            r -= w;
-        }
-    }
-
-    if rng.uniform() > table.fluorescence_yield[elem] {
+    if rng.uniform() > yld {
         return None;
     }
 
@@ -1036,5 +1062,44 @@ mod tests {
             (zn_frac - 0.028).abs() < 0.015,
             "Zn K-X-ray fraction was {zn_frac:.4}, expected ~0.028"
         );
+
+        // 4b. Below Te/Cd K-edges (e.g. 20 keV in CZT), Zn (2.8% mass) MUST still produce ~2.8% X-rays, NOT 100%!
+        let mut zn_sub_hits = 0usize;
+        for _ in 0..n_trials {
+            if sample_k_xray(20.0, &czt_like, &mut xrng).is_some() {
+                zn_sub_hits += 1;
+            }
+        }
+        let zn_sub_frac = (zn_sub_hits as f64) / (n_trials as f64);
+        assert!(
+            (zn_sub_frac - 0.028).abs() < 0.015,
+            "Sub-Cd-edge Zn K-X-ray fraction was {zn_sub_frac:.4}, expected ~0.028 (not 1.0!)"
+        );
+
+        // 5. Continuous physical Rayleigh weight integrates to 1.0 over (1/2) \int_{-1}^1 dmu AND peaks >= 1.5 at 0 deg!
+        assert!((forced_rayleigh_weight_physical(0.0, 1.0, &czt_like) - 1.5).abs() < 1e-12);
+        for &e_kev in &[30.0_f64, 140.0, 364.5] {
+            let w0 = forced_rayleigh_weight_physical(e_kev, 1.0, &czt_like);
+            assert!(w0 >= 1.5 - 1e-9, "0-deg physical Rayleigh weight at {e_kev} keV was {w0}");
+            let x_max = e_kev / HC_KEV_ANGSTROM;
+            let n = 4000;
+            let dx = x_max / f64::from(n);
+            let mut quad = 0.0;
+            for k in 0..n {
+                let x = (f64::from(k) + 0.5) * dx;
+                let mu = 1.0 - 2.0 * (x / x_max).powi(2);
+                let dmu_half = (2.0 * x / (x_max * x_max)) * dx;
+                quad += forced_rayleigh_weight_physical(e_kev, mu, &czt_like) * dmu_half;
+            }
+            assert!((quad - 1.0).abs() < 1e-3, "physical Rayleigh integral at {e_kev} keV = {quad}");
+        }
+
+        // 6. Compton scatter termination guards at E <= 0, NaN, and sub-threshold zero-S(x,Z) energy
+        assert_eq!(compton_scatter(0.0, &czt_like, &mut xrng), (1.0, 0.0));
+        assert_eq!(compton_scatter(-5.0, &czt_like, &mut xrng), (1.0, 0.0));
+        assert_eq!(compton_scatter(f64::NAN, &czt_like, &mut xrng), (1.0, 0.0));
+        assert_eq!(compton_scatter_trig_f32(0.0, &czt_like, kn_inv_cdf_lut(), &mut xrng).1, 0.0);
+        let (c_low, e_low) = compton_scatter(0.5, &pb_like, &mut xrng);
+        assert!(c_low.is_finite() && e_low.is_finite() && e_low > 0.0);
     }
 }

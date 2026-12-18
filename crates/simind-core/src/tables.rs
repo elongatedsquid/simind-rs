@@ -134,13 +134,22 @@ impl CrossSectionTable {
         self.rayleigh_q_grid.clear();
         self.rayleigh_cdf.clear();
         if n_ff >= 2 {
-            self.rayleigh_q_grid.reserve(n_ff);
-            self.rayleigh_cdf.reserve(n_ff);
-            let mut prev_q = self.x_momentum[0] * self.x_momentum[0];
+            let x0_sq = self.x_momentum[0] * self.x_momentum[0];
             let mut prev_f2 = (self.form_factors[0] / f0).clamp(0.0, 1.0).powi(2);
-            self.rayleigh_q_grid.push(prev_q);
-            self.rayleigh_cdf.push(0.0);
             let mut acc = 0.0;
+            if x0_sq > 0.0 {
+                self.rayleigh_q_grid.reserve(n_ff + 1);
+                self.rayleigh_cdf.reserve(n_ff + 1);
+                self.rayleigh_q_grid.push(0.0);
+                self.rayleigh_cdf.push(0.0);
+                acc += prev_f2 * x0_sq;
+            } else {
+                self.rayleigh_q_grid.reserve(n_ff);
+                self.rayleigh_cdf.reserve(n_ff);
+            }
+            let mut prev_q = x0_sq;
+            self.rayleigh_q_grid.push(prev_q);
+            self.rayleigh_cdf.push(acc);
             for i in 1..n_ff {
                 let q = self.x_momentum[i] * self.x_momentum[i];
                 let f2 = (self.form_factors[i] / f0).clamp(0.0, 1.0).powi(2);
@@ -151,6 +160,65 @@ impl CrossSectionTable {
                 prev_q = q;
                 prev_f2 = f2;
             }
+        }
+    }
+
+    /// Unpack `.cr4` cumulative `rel_mass` CDF (or legacy all-zero / synthetic differential weights)
+    /// into differential per-element mass fractions `[m0, m1, m2]` (`m0 + m1 + m2 <= 1.0`) across
+    /// all constituent elements, including non-fluorescent elements and elements above `E_photon`.
+    pub fn element_mass_fractions(&self) -> [f64; 3] {
+        let rm = self.rel_mass;
+        if rm[0] <= 0.0 && rm[1] <= 0.0 && rm[2] <= 0.0 {
+            let mut raw = [0.0_f64; 3];
+            let mut sum = 0.0_f64;
+            for (i, slot) in raw.iter_mut().enumerate() {
+                if self.fluorescence_yield[i] > 0.0 || self.k_binding_energy_kev[i] > 0.0 {
+                    *slot = 1.0;
+                    sum += 1.0;
+                }
+            }
+            return if sum > 0.0 {
+                [raw[0] / sum, raw[1] / sum, raw[2] / sum]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+        }
+        let is_cumulative_cdf = rm[0] > 0.0
+            && rm[0] <= 1.0001
+            && (rm[1] == 0.0 || (rm[1] >= rm[0] && rm[1] <= 1.0001))
+            && (rm[2] == 0.0 || (rm[1] > 0.0 && rm[2] >= rm[1] && rm[2] <= 1.0001));
+        if is_cumulative_cdf {
+            let m0 = rm[0].clamp(0.0, 1.0);
+            let m1 = if rm[1] > 0.0 {
+                (rm[1] - rm[0]).max(0.0)
+            } else {
+                0.0
+            };
+            let m2 = if rm[2] > 0.0 {
+                (rm[2] - rm[1]).max(0.0)
+            } else {
+                0.0
+            };
+            let tot = (m0 + m1 + m2).max(1.0);
+            return [m0 / tot, m1 / tot, m2 / tot];
+        }
+        let mut raw = [0.0_f64; 3];
+        let mut sum = 0.0_f64;
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let w = if rm[i] > 0.0 {
+                rm[i]
+            } else if self.fluorescence_yield[i] > 0.0 {
+                1.0
+            } else {
+                0.0
+            };
+            *slot = w;
+            sum += w;
+        }
+        if sum > 0.0 {
+            [raw[0] / sum, raw[1] / sum, raw[2] / sum]
+        } else {
+            [0.0, 0.0, 0.0]
         }
     }
 
@@ -665,5 +733,29 @@ mod tests {
         assert_eq!(empty.lookup_unmasked(140.0).total, 0.0);
         assert_eq!(empty.lookup_unmasked_f32(140.0).total, 0.0);
         assert_eq!(empty.scatter_ratio(1.0), 1.0);
+
+        // Positive x_momentum[0] > 0 must prepend (0.0, 0.0) to rayleigh_q_grid / rayleigh_cdf
+        let mut pos_x0 = sample_material_record();
+        pos_x0.x_momentum = vec![0.1, 0.5, 2.0];
+        pos_x0.scatter_functions = vec![0.0, 3.0, 8.0];
+        pos_x0.form_factors = vec![10.0, 6.0, 1.0];
+        let pos_tbl = pos_x0.to_table();
+        assert_eq!(pos_tbl.rayleigh_q_grid[0], 0.0);
+        assert_eq!(pos_tbl.rayleigh_cdf[0], 0.0);
+        assert!((pos_tbl.rayleigh_q_grid[1] - 0.01).abs() < 1e-7);
+        assert!((pos_tbl.rayleigh_cdf[1] - 0.01).abs() < 1e-7);
+
+        // Element mass fraction unpacking across cumulative CDF, compound w/ inert tail, and legacy all-zero
+        let mut nai_like = pos_tbl.clone();
+        nai_like.rel_mass = [0.846_627, 1.0, 0.0];
+        nai_like.fluorescence_yield = [0.883, 0.0, 0.0];
+        let m_nai = nai_like.element_mass_fractions();
+        assert!((m_nai[0] - 0.846_627).abs() < 1e-9 && (m_nai[1] - 0.153_373).abs() < 1e-9 && m_nai[2] == 0.0);
+
+        let mut legacy_au = pos_tbl;
+        legacy_au.rel_mass = [0.0, 0.0, 0.0];
+        legacy_au.fluorescence_yield = [0.955, 0.0, 0.0];
+        legacy_au.k_binding_energy_kev = [80.5, 0.0, 0.0];
+        assert_eq!(legacy_au.element_mass_fractions(), [1.0, 0.0, 0.0]);
     }
 }

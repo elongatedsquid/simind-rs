@@ -8,6 +8,14 @@ use simind_core::{fast_ln, CrossSectionTable, SimRng};
 const MACRO_SHIFT: usize = 3; // 8×8×8 macro-voxels
 const MACRO_SIZE: usize = 1 << MACRO_SHIFT;
 
+/// Map NIfTI-1 `spacing_cm = [dx_cm, dy_cm, dz_cm]` (`[pixdim[1], pixdim[2], pixdim[3]]` for an
+/// `Array3<f32>` of shape `(nz, ny, nx) = (nk, nj, ni)`) to SIMIND's `(dx_slice, dy_pix, dz_pix)`
+/// along `(X=k/nz, Y=i/nx, Z=j/ny)`.
+#[inline]
+pub const fn nifti_spacing_to_simind_cm(nifti_spacing_cm: [f64; 3]) -> DVec3 {
+    DVec3::new(nifti_spacing_cm[2], nifti_spacing_cm[0], nifti_spacing_cm[1])
+}
+
 /// 3D voxelized density phantom (density in g/cm^3, shape `[nk, nj, ni]`).
 #[derive(Debug, Clone)]
 pub struct VoxelPhantom {
@@ -39,22 +47,38 @@ impl VoxelPhantom {
         step_size_cm: f64,
     ) -> Self {
         let (nk, nj, ni) = density.dim();
+        let vx = if voxel_size_cm.x.is_finite() && voxel_size_cm.x > 0.0 {
+            voxel_size_cm.x
+        } else {
+            1.0e-12
+        };
+        let vy = if voxel_size_cm.y.is_finite() && voxel_size_cm.y > 0.0 {
+            voxel_size_cm.y
+        } else {
+            1.0e-12
+        };
+        let vz = if voxel_size_cm.z.is_finite() && voxel_size_cm.z > 0.0 {
+            voxel_size_cm.z
+        } else {
+            1.0e-12
+        };
+        let voxel_size_cm = DVec3::new(vx, vy, vz);
         let half_dims_cm = DVec3::new(
             0.5 * (nk as f64) * voxel_size_cm.x,
             0.5 * (ni as f64) * voxel_size_cm.y,
             0.5 * (nj as f64) * voxel_size_cm.z,
         );
-        let inv_voxel_size_cm = DVec3::new(
-            voxel_size_cm.x.max(1.0e-12).recip(),
-            voxel_size_cm.y.max(1.0e-12).recip(),
-            voxel_size_cm.z.max(1.0e-12).recip(),
-        );
+        let inv_voxel_size_cm = DVec3::new(vx.recip(), vy.recip(), vz.recip());
 
+        let mut density = density;
         let mut density_flat = Vec::with_capacity(nk * nj * ni);
         for k in 0..nk {
             for j in 0..nj {
                 for i in 0..ni {
-                    density_flat.push(density[[k, j, i]]);
+                    let raw = density[[k, j, i]];
+                    let clean = if raw.is_finite() && raw > 0.0 { raw } else { 0.0 };
+                    density[[k, j, i]] = clean;
+                    density_flat.push(clean);
                 }
             }
         }
@@ -91,6 +115,22 @@ impl VoxelPhantom {
             bone_threshold_g_cm3,
             step_size_cm: step_size_cm.max(0.05),
         }
+    }
+
+    /// Construct a `VoxelPhantom` directly from a `(nz, ny, nx)` `NIfTI` volume and its
+    /// `[dx_cm, dy_cm, dz_cm]` (`pixdim[1..=3]`) spacing returned by `simind_io::read_nifti_f32`.
+    pub fn from_nifti(
+        density: Array3<f32>,
+        nifti_spacing_cm: [f64; 3],
+        bone_threshold_g_cm3: f64,
+        step_size_cm: f64,
+    ) -> Self {
+        Self::new(
+            density,
+            nifti_spacing_to_simind_cm(nifti_spacing_cm),
+            bone_threshold_g_cm3,
+            step_size_cm,
+        )
     }
 
     /// Map a 3D point `pos` (cm) to voxel indices `(k, j, i)` if inside the volume.
@@ -454,6 +494,15 @@ impl VoxelPhantom {
         if self.density_flat.is_empty() {
             return None;
         }
+        let (t_enter, t_exit) = crate::geometry::ray_box_interval(pos, dir, self.half_dims_cm)?;
+        if t_exit <= t_enter {
+            return None;
+        }
+        if t_enter > 0.0 {
+            let nudge = 1.0e-9_f64.min(0.5 * (t_exit - t_enter));
+            pos += dir * (t_enter + nudge);
+        }
+
         let (mu_mass_1, mu_mass_2) = Self::mass_atten_pair(
             energy_kev,
             primary_table,
@@ -466,10 +515,11 @@ impl VoxelPhantom {
             return None;
         }
 
-        let [_, nj, ni] = self.dims;
+        let [nk, nj, ni] = self.dims;
         let [_, mj, mi] = self.macro_dims;
+        let max_steps = (nk + nj + ni).saturating_mul(64).max(16_384);
 
-        for _ in 0..4096 {
+        for _ in 0..max_steps {
             let (ku, ju, iu) = self.pos_to_voxel(pos)?;
             let bk = ku >> MACRO_SHIFT;
             let bj = ju >> MACRO_SHIFT;
@@ -500,7 +550,34 @@ impl VoxelPhantom {
                 }
             }
         }
-        None
+
+        // Exact deterministic 3D DDA fallback if extreme density contrast exhausted Woodcock steps
+        let tau_rem = self.optical_depth_to_exit(
+            pos,
+            dir,
+            energy_kev,
+            primary_table,
+            secondary_table,
+            excl_primary,
+            excl_secondary,
+        );
+        if tau_rem <= 0.0 {
+            return None;
+        }
+        let target_tau = -fast_ln(rng.uniform().max(1.0e-30));
+        if target_tau >= tau_rem {
+            return None;
+        }
+        self.step_by_optical_depth(
+            pos,
+            dir,
+            target_tau,
+            energy_kev,
+            primary_table,
+            secondary_table,
+            excl_primary,
+            excl_secondary,
+        )
     }
 }
 
@@ -517,9 +594,25 @@ pub struct VoxelSource {
 }
 
 impl VoxelSource {
-    /// Build a CDF sampler over all positive-activity voxels in `activity` (`[nk, nj, ni]`).
+    /// Build a CDF sampler over all finite positive-activity voxels in `activity` (`[nk, nj, ni]`).
     pub fn from_volume(activity: &Array3<f32>, voxel_size_cm: DVec3, shift_cm: DVec3) -> Self {
         let (nk, nj, ni) = activity.dim();
+        let vx = if voxel_size_cm.x.is_finite() && voxel_size_cm.x > 0.0 {
+            voxel_size_cm.x
+        } else {
+            1.0e-12
+        };
+        let vy = if voxel_size_cm.y.is_finite() && voxel_size_cm.y > 0.0 {
+            voxel_size_cm.y
+        } else {
+            1.0e-12
+        };
+        let vz = if voxel_size_cm.z.is_finite() && voxel_size_cm.z > 0.0 {
+            voxel_size_cm.z
+        } else {
+            1.0e-12
+        };
+        let voxel_size_cm = DVec3::new(vx, vy, vz);
         let half_dims_cm = DVec3::new(
             0.5 * (nk as f64) * voxel_size_cm.x,
             0.5 * (ni as f64) * voxel_size_cm.y,
@@ -529,7 +622,7 @@ impl VoxelSource {
         let mut coords = Vec::new();
         let mut sum = 0.0_f64;
         for ((k, j, i), &val) in activity.indexed_iter() {
-            if val > 0.0 {
+            if val.is_finite() && val > 0.0 {
                 sum += f64::from(val);
                 cdf.push(sum);
                 coords.push([k, j, i]);
@@ -547,6 +640,16 @@ impl VoxelSource {
             half_dims_cm,
             shift_cm,
         }
+    }
+
+    /// Construct a `VoxelSource` directly from a `(nz, ny, nx)` `NIfTI` volume and its
+    /// `[dx_cm, dy_cm, dz_cm]` (`pixdim[1..=3]`) spacing returned by `simind_io::read_nifti_f32`.
+    pub fn from_nifti(
+        activity: &Array3<f32>,
+        nifti_spacing_cm: [f64; 3],
+        shift_cm: DVec3,
+    ) -> Self {
+        Self::from_volume(activity, nifti_spacing_to_simind_cm(nifti_spacing_cm), shift_cm)
     }
 
     /// Normalized cumulative activity weights `[0, 1]` for GPU upload.
@@ -681,12 +784,14 @@ mod tests {
     enum VoxelTestRng {
         Xoshiro(XoshiroRng),
         ConstHigh,
+        ConstMid,
     }
     impl SimRng for VoxelTestRng {
         fn uniform(&mut self) -> f64 {
             match self {
                 Self::Xoshiro(r) => r.uniform(),
                 Self::ConstHigh => 0.999_999,
+                Self::ConstMid => 0.5,
             }
         }
     }
@@ -846,6 +951,23 @@ mod tests {
             0,
             &mut rng,
         );
+        // High-contrast fallback: after Woodcock step cap, exact 3D DDA fallback interacts when
+        // -ln(u) < tau_rem (ConstHigh: 1e-6 < 5.25e-5 -> x = -1.5 + 1e-6 / 1.5e-5 = -1.433333)
+        // and escapes cleanly when -ln(u) >= tau_rem (ConstMid: 0.693 > 5.25e-5 -> None).
+        let hit_high = vp_c.sample_interaction_woodcock(
+            DVec3::new(-1.5, -1.5, -1.5),
+            DVec3::X,
+            140.0,
+            &h2o_tbl,
+            None,
+            0,
+            0,
+            &mut VoxelTestRng::ConstHigh,
+        );
+        assert!(hit_high.is_some());
+        if let Some((hp, is_b)) = hit_high {
+            assert!((hp.x - (-1.433_333_3)).abs() < 1e-4 && !is_b);
+        }
         assert_eq!(
             vp_c.sample_interaction_woodcock(
                 DVec3::new(-1.5, -1.5, -1.5),
@@ -855,7 +977,7 @@ mod tests {
                 None,
                 0,
                 0,
-                &mut VoxelTestRng::ConstHigh,
+                &mut VoxelTestRng::ConstMid,
             ),
             None
         );
@@ -890,5 +1012,34 @@ mod tests {
         assert!((hu_to_density_g_cm3(1000.0) - 1.565).abs() < 1e-6);
         assert!(hu_to_density_g_cm3(-900.0) < hu_to_density_g_cm3(-100.0));
         assert!(hu_to_density_g_cm3(-100.0) < hu_to_density_g_cm3(200.0));
+
+        // Anisotropic NIfTI spacing mapping: (nz=100, ny=512, nx=256) @ [dx=0.1, dy=0.2, dz=0.5] cm
+        // -> full extent X = 100 * 0.5 = 50 cm (half = 25), Y = 256 * 0.1 = 25.6 cm (half = 12.8), Z = 512 * 0.2 = 102.4 cm (half = 51.2)
+        let aniso_vol = Array3::<f32>::from_elem((10, 30, 20), 1.0);
+        let vp_aniso = VoxelPhantom::from_nifti(aniso_vol.clone(), [0.1, 0.2, 0.5], 1.17, 0.05);
+        assert!((vp_aniso.half_dims_cm.x - 2.5).abs() < 1e-12);
+        assert!((vp_aniso.half_dims_cm.y - 1.0).abs() < 1e-12);
+        assert!((vp_aniso.half_dims_cm.z - 3.0).abs() < 1e-12);
+        let vs_aniso = VoxelSource::from_nifti(&aniso_vol, [0.1, 0.2, 0.5], DVec3::ZERO);
+        assert_eq!(vs_aniso.half_dims_cm, vp_aniso.half_dims_cm);
+
+        // Exterior incoming ray into sample_interaction_woodcock & NaN/+Inf voxel sanitization
+        let mut noisy = Array3::<f32>::from_elem((4, 4, 4), 50.0);
+        noisy[[0, 0, 0]] = f32::INFINITY;
+        noisy[[0, 0, 1]] = f32::NAN;
+        let vp_ext = VoxelPhantom::new(noisy.clone(), DVec3::ONE, 1.17, 0.05);
+        let hit_ext = vp_ext.sample_interaction_woodcock(
+            DVec3::new(0.2, 0.2, -10.0),
+            DVec3::Z,
+            140.0,
+            &h2o_tbl,
+            None,
+            0,
+            0,
+            &mut rng,
+        );
+        assert!(hit_ext.is_some(), "exterior incoming ray must enter and interact in Woodcock tracker");
+        let vs_clean = VoxelSource::from_volume(&noisy, DVec3::ONE, DVec3::ZERO);
+        assert!(vs_clean.cdf().iter().all(|v| v.is_finite()));
     }
 }

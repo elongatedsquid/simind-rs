@@ -38,7 +38,7 @@ pub fn sample_cone_direction<R: SimRng>(
     if linear_theta {
         let theta = theta_max_rad * u;
         let (sin_t, cos_t) = if theta <= 0.25 {
-            // Exact to <1e-11 for small collimator acceptance cones (avoids libm sincos)
+            // Degree-5/6 Taylor approximation: remainder < 1.2e-8 for theta <= 0.25 (avoids libm sincos)
             let t2 = theta * theta;
             let s = theta * (1.0 - t2 * (1.0 / 6.0 - t2 * (1.0 / 120.0)));
             let c = 1.0 - t2 * (0.5 - t2 * (1.0 / 24.0 - t2 * (1.0 / 720.0)));
@@ -122,12 +122,11 @@ pub fn path_to_ellipsoid(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
     let a = d.length_squared();
     let b = p.dot(d);
     let c = p.length_squared() - 1.0;
-    let disc = (b * b - a * c).max(0.0);
-    if a <= 0.0 {
-        0.0
-    } else {
-        ((-b + disc.sqrt()) / a).max(0.0)
+    if c > 1.0e-12 || a <= 0.0 {
+        return 0.0;
     }
+    let disc = (b * b - a * c).max(0.0);
+    ((-b + disc.sqrt()) / a).max(0.0)
 }
 
 /// Ray-box intersection interval `(t_enter, t_exit)` (`t_exit > t_enter >= 0.0`) for an axis-aligned
@@ -210,13 +209,16 @@ pub fn path_to_horiz_cylinder(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
     }
     let py = pos.y / half_dims.y;
     let pz = pos.z / half_dims.z;
+    let c = py * py + pz * pz - 1.0;
+    if pos.x.abs() > half_dims.x + 1.0e-12 || c > 1.0e-12 {
+        return 0.0;
+    }
     let dy = dir.y / half_dims.y;
     let dz = dir.z / half_dims.z;
 
     let a = dy * dy + dz * dz;
     let mut t = if a > 1.0e-24 {
         let b = py * dy + pz * dz;
-        let c = py * py + pz * pz - 1.0;
         let disc = (b * b - a * c).max(0.0);
         ((-b + disc.sqrt()) / a).max(0.0)
     } else {
@@ -250,13 +252,16 @@ pub fn path_to_horiz_cylinder_f32(
 ) -> f32 {
     let py = pos.y * inv_half_y;
     let pz = pos.z * inv_half_z;
+    let c = py * py + pz * pz - 1.0_f32;
+    if half_x <= 0.0_f32 || pos.x.abs() > half_x + 1.0e-5_f32 || c > 1.0e-5_f32 {
+        return 0.0_f32;
+    }
     let dy = dir.y * inv_half_y;
     let dz = dir.z * inv_half_z;
 
     let a = dy * dy + dz * dz;
     let mut t = if a > 1.0e-12_f32 {
         let b = py * dy + pz * dz;
-        let c = py * py + pz * pz - 1.0_f32;
         let disc = (b * b - a * c).max(0.0_f32);
         ((-b + disc.sqrt()) / a).max(0.0_f32)
     } else {
@@ -407,9 +412,13 @@ mod tests {
             assert!(v_cap || v_wall);
         }
 
-        // Exterior rays & zero-dimension guards on path_to_box / path_to_vert_cylinder
+        // Exterior rays & zero-dimension guards across all 4 path solvers
         assert_eq!(path_to_box(DVec3::new(0.0, 10.0, 0.0), DVec3::Z, h), 0.0);
         assert_eq!(path_to_box(DVec3::new(4.01, 0.0, 0.0), DVec3::X, h), 0.0);
+        assert_eq!(path_to_ellipsoid(DVec3::new(0.0, 10.0, -20.0), DVec3::Z, h), 0.0);
+        assert_eq!(path_to_horiz_cylinder(DVec3::new(0.0, 10.0, -20.0), DVec3::Z, h), 0.0);
+        assert_eq!(path_to_horiz_cylinder(DVec3::new(5.0, 0.0, 0.0), DVec3::NEG_X, h), 0.0);
+        assert_eq!(path_to_vert_cylinder(DVec3::new(10.0, 0.0, -20.0), DVec3::Z, h), 0.0);
         assert_eq!(path_to_vert_cylinder(DVec3::ZERO, DVec3::Z, DVec3::ZERO), 0.0);
     }
 }
