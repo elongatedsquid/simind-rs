@@ -42,16 +42,21 @@ impl IsotopeSampler {
         }
     }
 
-    /// Hardcoded I-123 emission spectrum (`isotope_i123_`).
+    /// Hardcoded I-123 emission spectrum (`isotope_i123_`, including DDEP high-energy lines).
     pub fn i123() -> Self {
         Self::from_pairs(
             "i123",
             &[
-                (27.202, 0.247),
-                (27.472, 0.460),
-                (31.0, 0.160),
-                (158.97, 0.833),
-                (528.96, 0.0139),
+                (27.202, 0.2469),
+                (27.4726, 0.4598),
+                (31.1044, 0.1316),
+                (31.7623, 0.0286),
+                (158.970, 0.8325),
+                (346.35, 0.001_257),
+                (440.02, 0.004_229),
+                (505.33, 0.002_660),
+                (528.96, 0.0128),
+                (538.54, 0.003_788),
             ],
         )
     }
@@ -186,6 +191,16 @@ mod tests {
             assert!(preset.photons_per_decay().unwrap_or(0.0) > 0.9);
             let e = preset.sample_energy_kev(&mut rng);
             assert!(e > 20.0 && e < 800.0);
+        }
+
+        // I-123 hardcoded spectrum must include high-energy septal-penetration lines (440, 505, 529, 538 keV)
+        if let IsotopeSampler::Table { energies_kev, .. } = IsotopeSampler::i123() {
+            assert!(
+                energies_kev.iter().any(|&e| (e - 440.02).abs() < 0.5)
+                    && energies_kev.iter().any(|&e| (e - 505.33).abs() < 0.5)
+                    && energies_kev.iter().any(|&e| (e - 538.54).abs() < 0.5),
+                "missing I-123 high-energy septal-penetration lines: {energies_kev:?}"
+            );
         }
     }
 }

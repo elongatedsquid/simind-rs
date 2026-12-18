@@ -114,6 +114,9 @@ pub fn rotate_direction(dir: DVec3, cos_theta: f64, phi: f64) -> DVec3 {
 /// centered at the origin with half-axes `half_dims` (`sppath_`).
 #[inline]
 pub fn path_to_ellipsoid(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
+    if half_dims.x <= 0.0 || half_dims.y <= 0.0 || half_dims.z <= 0.0 {
+        return 0.0;
+    }
     let p = pos / half_dims;
     let d = dir / half_dims;
     let a = d.length_squared();
@@ -127,10 +130,55 @@ pub fn path_to_ellipsoid(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
     }
 }
 
+/// Ray-box intersection interval `(t_enter, t_exit)` (`t_exit > t_enter >= 0.0`) for an axis-aligned
+/// rectangular box `[-half_dims, +half_dims]`, handling both interior (`t_enter == 0.0`) and exterior rays.
+#[inline]
+pub fn ray_box_interval(pos: DVec3, dir: DVec3, half_dims: DVec3) -> Option<(f64, f64)> {
+    if half_dims.x <= 0.0 || half_dims.y <= 0.0 || half_dims.z <= 0.0 {
+        return None;
+    }
+    let mut t_enter = 0.0_f64;
+    let mut t_exit = f64::INFINITY;
+    for axis in 0..3 {
+        let p = pos[axis];
+        let d = dir[axis];
+        let h = half_dims[axis];
+        if d.abs() <= 1.0e-15 {
+            if p.abs() > h {
+                return None;
+            }
+        } else {
+            let inv_d = d.recip();
+            let t1 = (-h - p) * inv_d;
+            let t2 = (h - p) * inv_d;
+            let (ta, tb) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
+            t_enter = t_enter.max(ta);
+            t_exit = t_exit.min(tb);
+            if t_exit <= t_enter {
+                return None;
+            }
+        }
+    }
+    if t_exit.is_finite() && t_exit > t_enter {
+        Some((t_enter, t_exit))
+    } else {
+        None
+    }
+}
+
 /// Distance from an interior point `pos` along unit ray `dir` to the surface of an axis-aligned
-/// rectangular box `[-half_dims, +half_dims]` (`rcpath_`).
+/// rectangular box `[-half_dims, +half_dims]` (`rcpath_`). Returns `0.0` if `pos` is outside.
 #[inline]
 pub fn path_to_box(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
+    if half_dims.x <= 0.0
+        || half_dims.y <= 0.0
+        || half_dims.z <= 0.0
+        || pos.x.abs() > half_dims.x
+        || pos.y.abs() > half_dims.y
+        || pos.z.abs() > half_dims.z
+    {
+        return 0.0;
+    }
     let mut t_min = f64::INFINITY;
     for axis in 0..3 {
         let d = dir[axis];
@@ -141,7 +189,10 @@ pub fn path_to_box(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
                 -half_dims[axis]
             };
             let t = (bound - pos[axis]) / d;
-            if t >= 0.0 && t < t_min {
+            if t <= 0.0 {
+                return 0.0;
+            }
+            if t < t_min {
                 t_min = t;
             }
         }
@@ -154,6 +205,9 @@ pub fn path_to_box(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
 /// matching `cypath_`).
 #[inline]
 pub fn path_to_horiz_cylinder(pos: DVec3, dir: DVec3, half_dims: DVec3) -> f64 {
+    if half_dims.x <= 0.0 || half_dims.y <= 0.0 || half_dims.z <= 0.0 {
+        return 0.0;
+    }
     let py = pos.y / half_dims.y;
     let pz = pos.z / half_dims.z;
     let dy = dir.y / half_dims.y;
@@ -352,5 +406,10 @@ mod tests {
             let v_wall = ((pv.x / h.x).powi(2) + (pv.z / h.z).powi(2) - 1.0).abs() < 1e-11;
             assert!(v_cap || v_wall);
         }
+
+        // Exterior rays & zero-dimension guards on path_to_box / path_to_vert_cylinder
+        assert_eq!(path_to_box(DVec3::new(0.0, 10.0, 0.0), DVec3::Z, h), 0.0);
+        assert_eq!(path_to_box(DVec3::new(4.01, 0.0, 0.0), DVec3::X, h), 0.0);
+        assert_eq!(path_to_vert_cylinder(DVec3::ZERO, DVec3::Z, DVec3::ZERO), 0.0);
     }
 }

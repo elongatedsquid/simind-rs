@@ -1,6 +1,6 @@
 //! Analytical phantom geometry (`phpath_` analytical branch).
 
-use crate::geometry::{path_to_box, path_to_vert_cylinder};
+use crate::geometry::{path_to_box, path_to_vert_cylinder, ray_box_interval};
 use glam::DVec3;
 use simind_core::{PhantomType, SimConfig};
 
@@ -65,10 +65,101 @@ impl AnalyticalPhantom {
         self.path_to_exit_interior(pos, dir)
     }
 
+    /// Ray-phantom intersection `(t_enter, chord_length)` for interior (`t_enter == 0.0`) or
+    /// exterior (`t_enter > 0.0`, e.g. transmission / external sources) rays (`phpath_`).
+    #[inline]
+    pub fn ray_entry_and_chord(&self, pos: DVec3, dir: DVec3) -> Option<(f64, f64)> {
+        let h = self.half_dims_cm;
+        if h.x <= 0.0 || h.y <= 0.0 || h.z <= 0.0 {
+            return None;
+        }
+        if self.contains(pos) {
+            let chord = self.path_to_exit_interior(pos, dir);
+            return (chord > 0.0).then_some((0.0, chord));
+        }
+        let inv = self.inv_half_dims_cm;
+        match self.kind {
+            PhantomType::Ellipsoid => {
+                let p = pos * inv;
+                let d = dir * inv;
+                let a = d.length_squared();
+                if a <= 1.0e-24 {
+                    return None;
+                }
+                let b = p.dot(d);
+                let c = p.length_squared() - 1.0;
+                let disc = b * b - a * c;
+                if disc <= 0.0 {
+                    return None;
+                }
+                let s = disc.sqrt();
+                let t0 = ((-b - s) / a).max(0.0);
+                let t1 = (-b + s) / a;
+                (t1 > t0).then_some((t0, t1 - t0))
+            }
+            PhantomType::HorizontalCylinder => Self::cyl_interval(pos, dir, h.x, inv.y, inv.z),
+            PhantomType::VerticalCylinder => Self::cyl_interval(
+                DVec3::new(pos.y, pos.x, pos.z),
+                DVec3::new(dir.y, dir.x, dir.z),
+                h.y,
+                inv.x,
+                inv.z,
+            ),
+            _ => ray_box_interval(pos, dir, h).map(|(t0, t1)| (t0, t1 - t0)),
+        }
+    }
+
+    #[inline]
+    fn cyl_interval(
+        pos: DVec3,
+        dir: DVec3,
+        half_ax: f64,
+        inv_b: f64,
+        inv_c: f64,
+    ) -> Option<(f64, f64)> {
+        let mut t0 = 0.0_f64;
+        let mut t1 = f64::INFINITY;
+        if dir.x.abs() <= 1.0e-15 {
+            if pos.x.abs() > half_ax {
+                return None;
+            }
+        } else {
+            let ta = (-half_ax - pos.x) / dir.x;
+            let tb = (half_ax - pos.x) / dir.x;
+            t0 = t0.max(ta.min(tb));
+            t1 = t1.min(ta.max(tb));
+        }
+        let py = pos.y * inv_b;
+        let pz = pos.z * inv_c;
+        let dy = dir.y * inv_b;
+        let dz = dir.z * inv_c;
+        let a = dy * dy + dz * dz;
+        if a <= 1.0e-24 {
+            if py * py + pz * pz > 1.0 {
+                return None;
+            }
+        } else {
+            let b = py * dy + pz * dz;
+            let c = py * py + pz * pz - 1.0;
+            let disc = b * b - a * c;
+            if disc <= 0.0 {
+                return None;
+            }
+            let s = disc.sqrt();
+            t0 = t0.max((-b - s) / a);
+            t1 = t1.min((-b + s) / a);
+        }
+        (t1.is_finite() && t1 > t0).then_some((t0, t1 - t0))
+    }
+
     /// Distance from a point `pos` already known to be inside the phantom along unit direction `dir`
     /// to the phantom boundary (skips the redundant `contains` check).
     #[inline(always)]
     pub fn path_to_exit_interior(&self, pos: DVec3, dir: DVec3) -> f64 {
+        let h = self.half_dims_cm;
+        if h.x <= 0.0 || h.y <= 0.0 || h.z <= 0.0 {
+            return 0.0;
+        }
         match self.kind {
             PhantomType::Ellipsoid => {
                 let p = pos * self.inv_half_dims_cm;
@@ -131,6 +222,12 @@ mod tests {
         let deg = AnalyticalPhantom::from_config(&SimConfig::default());
         assert!(!deg.contains(DVec3::ZERO));
         assert_eq!(deg.path_to_exit(DVec3::ZERO, DVec3::Z), 0.0);
+        for code in [1_i32, 2, 3, 4] {
+            let mut zcfg = SimConfig::default();
+            let _ = zcfg.params.set(14, f64::from(code));
+            let zph = AnalyticalPhantom::from_config(&zcfg);
+            assert_eq!(zph.path_to_exit_interior(DVec3::ZERO, DVec3::Z), 0.0);
+        }
 
         for code in [1_i32, 2, 3, 4, 99] {
             let mut cfg = SimConfig::default();
@@ -159,6 +256,12 @@ mod tests {
                 assert!(ph.contains(p0 + dir * (t - 1e-7)));
                 assert!(!ph.contains(p0 + dir * (t + 1e-7)));
             }
+
+            // Exterior transmission ray along +Z from (0, 0, -20) enters at z = -6 and traverses 12 cm chord!
+            let hit = ph.ray_entry_and_chord(DVec3::new(0.0, 0.0, -20.0), DVec3::Z);
+            assert_eq!(hit.map(|(t0, ch)| ((t0 - 14.0).abs() < 1e-9, (ch - 12.0).abs() < 1e-9)), Some((true, true)));
+            // Exterior missing ray returns None
+            assert_eq!(ph.ray_entry_and_chord(DVec3::new(50.0, 50.0, -20.0), DVec3::Z), None);
         }
     }
 }

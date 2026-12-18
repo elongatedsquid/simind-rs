@@ -161,10 +161,6 @@ pub fn compton_scatter<R: SimRng>(
         loop {
             let cos_t = sample_kn_cos_lut(energy_kev, rng.uniform());
             let one_minus_c = (1.0 - cos_t).max(0.0);
-            if energy_kev * energy_kev * one_minus_c >= 1230.0 {
-                let eps = 1.0 / (1.0 + alpha * one_minus_c);
-                return (cos_t, energy_kev * eps);
-            }
             let x_mom = energy_kev * (0.5 * one_minus_c).sqrt() * (1.0 / HC_KEV_ANGSTROM);
             let sf_ratio = table.scatter_ratio(x_mom);
             if sf_ratio >= 1.0 || rng.uniform() <= sf_ratio {
@@ -209,10 +205,6 @@ pub fn compton_scatter_trig_f32<R: SimRng>(
             let cos_t = (c0 + fe * (c1 - c0)).clamp(-1.0, 1.0);
 
             let one_minus_c = (1.0_f32 - cos_t).max(0.0);
-            if energy_kev * energy_kev * one_minus_c >= 1230.0_f32 {
-                let eps = 1.0_f32 / (1.0_f32 + alpha * one_minus_c);
-                return (cos_t, energy_kev * eps, cos_phi, sin_phi);
-            }
             let x_mom = f64::from(energy_kev * (0.5_f32 * one_minus_c).sqrt()) * (1.0 / HC_KEV_ANGSTROM);
             let sf_ratio = table.scatter_ratio(x_mom) as f32;
             if sf_ratio >= 1.0_f32 || rng.uniform_f32() <= sf_ratio {
@@ -241,10 +233,6 @@ pub fn compton_scatter_trig_lut<R: SimRng>(
         loop {
             let cos_t = sample_kn_cos_from_slice(kn_cdf_lut, energy_kev, u);
             let one_minus_c = (1.0 - cos_t).max(0.0);
-            if energy_kev * energy_kev * one_minus_c >= 1230.0 {
-                let eps = 1.0 / (1.0 + alpha * one_minus_c);
-                return (cos_t, energy_kev * eps, cos_phi, sin_phi);
-            }
             let x_mom = energy_kev * (0.5 * one_minus_c).sqrt() * (1.0 / HC_KEV_ANGSTROM);
             let sf_ratio = table.scatter_ratio(x_mom);
             if sf_ratio >= 1.0 || rng.uniform() <= sf_ratio {
@@ -302,9 +290,6 @@ fn compton_scatter_kahn_fallback<R: SimRng>(
 
         let cos_t = cos_theta.clamp(-1.0, 1.0);
         let one_minus_c = (1.0 - cos_t).max(0.0);
-        if energy_kev * energy_kev * one_minus_c >= 1230.0 {
-            return (cos_t, energy_kev * eps);
-        }
         let x_mom = energy_kev * (0.5 * one_minus_c).sqrt() * (1.0 / HC_KEV_ANGSTROM);
         let sf_ratio = table.scatter_ratio(x_mom);
         if sf_ratio >= 1.0 || rng.uniform() <= sf_ratio {
@@ -395,13 +380,18 @@ pub fn forced_compton_weight_lut(energy_kev: f64, cos_theta: f64, lut: &[f64]) -
     let sin2 = (1.0 - cos_t * cos_t).max(0.0);
     let dsig_factor = eps * eps * (eps + inv_eps - sin2);
 
-    // Fast LUT lookup on 0.5 keV grid (eliminates libm ln() and second division)
+    // Fast LUT lookup on 0.5 keV grid, falling back to exact total_klein_nishina_cm2 above 3023.5 keV
     let max_i = lut.len() - 1;
-    let pos = (energy_kev * 2.0).clamp(0.0, max_i as f64);
-    let i0 = pos as usize;
-    let i1 = (i0 + 1).min(max_i);
-    let frac = pos - (i0 as f64);
-    let inv_4pi_scaled = lut[i0] + frac * (lut[i1] - lut[i0]);
+    let raw_pos = energy_kev * 2.0;
+    let inv_4pi_scaled = if raw_pos <= max_i as f64 {
+        let pos = raw_pos.max(0.0);
+        let i0 = pos as usize;
+        let i1 = (i0 + 1).min(max_i);
+        let frac = pos - (i0 as f64);
+        lut[i0] + frac * (lut[i1] - lut[i0])
+    } else {
+        (2.0 * PI * R_E_SQ_CM2) / total_klein_nishina_cm2(alpha)
+    };
 
     (new_energy, dsig_factor * inv_4pi_scaled)
 }
@@ -420,13 +410,18 @@ pub fn forced_compton_weight_f32(energy_kev: f32, cos_theta: f32, lut: &[f64]) -
     let dsig_factor = eps * eps * (eps + inv_eps - sin2);
 
     let max_i = lut.len() - 1;
-    let pos = (energy_kev * 2.0_f32).clamp(0.0_f32, max_i as f32);
-    let i0 = pos as usize;
-    let i1 = (i0 + 1).min(max_i);
-    let frac = pos - (i0 as f32);
-    let l0 = lut[i0] as f32;
-    let l1 = lut[i1] as f32;
-    let inv_4pi_scaled = l0 + frac * (l1 - l0);
+    let raw_pos = energy_kev * 2.0_f32;
+    let inv_4pi_scaled = if raw_pos <= max_i as f32 {
+        let pos = raw_pos.max(0.0_f32);
+        let i0 = pos as usize;
+        let i1 = (i0 + 1).min(max_i);
+        let frac = pos - (i0 as f32);
+        let l0 = lut[i0] as f32;
+        let l1 = lut[i1] as f32;
+        l0 + frac * (l1 - l0)
+    } else {
+        ((2.0 * PI * R_E_SQ_CM2) / total_klein_nishina_cm2(f64::from(alpha))) as f32
+    };
 
     (new_energy, dsig_factor * inv_4pi_scaled)
 }
@@ -440,21 +435,118 @@ pub fn forced_compton_weight(energy_kev: f64, cos_theta: f64) -> (f64, f64) {
     forced_compton_weight_lut(energy_kev, cos_theta, &KN_INV_4PI_LUT)
 }
 
-/// Forced coherent (Rayleigh) scattering weight factor (`w_scattering_` coherent branch).
+/// Exact coherent angular normalization integral $I(E) = \frac{1}{2}\int_{-1}^{1} (1 + \mu^2)[F(x(\mu), Z)/F(0)]^2\,d\mu$
+/// using 3-point Gauss-Legendre quadrature over the piecewise-linear `x_momentum` intervals.
+#[inline]
+pub fn coherent_angular_norm(energy_kev: f64, table: &CrossSectionTable) -> f64 {
+    // 3-point Gauss-Legendre on [-1, 1]: exact up to degree 5 (integrand is degree <= 7 on tiny sub-intervals)
+    const GL_X: [f64; 3] = [-0.774_596_669_241_483_4, 0.0, 0.774_596_669_241_483_4];
+    const GL_W: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+
+    let n = table.x_momentum.len().min(table.form_factors.len());
+    let x_max = energy_kev * (1.0 / HC_KEV_ANGSTROM);
+    if n == 0 || x_max <= 1.0e-9 {
+        return 4.0 / 3.0;
+    }
+    let z_eff = table.effective_z.max(1.0);
+    let f0 = table.form_factors[0].max(0.0);
+    if f0 <= 0.0 {
+        return 4.0 / 3.0;
+    }
+    let inv_f0 = (if f0 > 0.0 { f0 } else { z_eff }).recip();
+    let inv_xmax2 = (x_max * x_max).recip();
+
+    let integrate_seg = |xa: f64, xb: f64, fa: f64, fb: f64| -> f64 {
+        let half = 0.5 * (xb - xa);
+        if half <= 0.0 {
+            return 0.0;
+        }
+        let mid = f64::midpoint(xa, xb);
+        let f_mid = f64::midpoint(fa, fb);
+        let f_half = 0.5 * (fb - fa);
+        let mut acc = 0.0;
+        for k in 0..3 {
+            let x = mid + half * GL_X[k];
+            let f = (f_mid + f_half * GL_X[k]).clamp(0.0, 1.0);
+            let mu = 1.0 - 2.0 * x * x * inv_xmax2;
+            acc += GL_W[k] * x * (1.0 + mu * mu) * f * f;
+        }
+        half * acc
+    };
+
+    let xs = &table.x_momentum[..n];
+    let fs = &table.form_factors[..n];
+    let mut sum = 0.0;
+
+    let x0 = xs[0].max(0.0);
+    let r0 = (fs[0] * inv_f0).clamp(0.0, 1.0);
+    if x0 > 0.0 {
+        sum += integrate_seg(0.0, x0.min(x_max), r0, r0);
+    }
+    for i in 1..n {
+        let xa = xs[i - 1].max(0.0);
+        if xa >= x_max {
+            break;
+        }
+        let xb = xs[i].min(x_max);
+        if xb > xa {
+            let dx_full = xs[i] - xs[i - 1];
+            let ra = (fs[i - 1] * inv_f0).clamp(0.0, 1.0);
+            let r_full = (fs[i] * inv_f0).clamp(0.0, 1.0);
+            let rb = if xb < xs[i] && dx_full > 0.0 {
+                ra + ((xb - xs[i - 1]) / dx_full) * (r_full - ra)
+            } else {
+                r_full
+            };
+            sum += integrate_seg(xa, xb, ra, rb);
+        }
+    }
+    let x_last = xs[n - 1].max(0.0);
+    if x_max > x_last {
+        let r_last = (fs[n - 1] * inv_f0).clamp(0.0, 1.0);
+        sum += integrate_seg(x_last, x_max, r_last, r_last);
+    }
+
+    let norm = 2.0 * inv_xmax2 * sum;
+    if norm > 1.0e-18 { norm } else { 4.0 / 3.0 }
+}
+
+/// Forced coherent (Rayleigh) scattering weight factor matching Fortran SIMIND V8.0 `w_scattering_`
+/// (`0x45873c..0x458939`): 31-point (`0..=30`, `dtheta = pi / 30 = 6 deg`) `CWEIGHT` table
+/// `C_i = (1 + cos^2(theta_i)) * sin(theta_i) * F(x(theta_i), Z)^2`, returning `31 * C_bin / sum(C_i)`.
 #[inline]
 pub fn forced_rayleigh_weight(
     energy_kev: f64,
     cos_theta: f64,
     table: &CrossSectionTable,
 ) -> f64 {
+    const DTHETA: f64 = PI / 30.0;
     let cos_t = cos_theta.clamp(-1.0, 1.0);
-    let z_eff = table.effective_z.max(1.0);
-    let f0 = table.form_factors.first().copied().unwrap_or(z_eff).max(1.0);
-    let sin_half = (0.5 * (1.0 - cos_t)).max(0.0).sqrt();
-    let x_mom = energy_kev * sin_half / HC_KEV_ANGSTROM;
-    let f_ratio = (table.form_factor(x_mom) / f0).clamp(0.0, 1.0);
-    // Approximate normalized Thomson * F^2 factor
-    0.75 * (1.0 + cos_t * cos_t) * f_ratio * f_ratio
+    if table.form_factors.is_empty() || table.form_factors.iter().all(|&v| v <= 0.0) {
+        return 0.0;
+    }
+    if energy_kev <= 0.0 {
+        return 0.75 * (1.0 + cos_t * cos_t);
+    }
+    let e_over_hc = energy_kev * (1.0 / HC_KEV_ANGSTROM);
+    let mut sum_cw = 0.0_f64;
+    let mut bin_cw = 0.0_f64;
+    for i in 0..=30_u32 {
+        let theta = f64::from(i) * DTHETA;
+        let (sin_th, cos_th) = theta.sin_cos();
+        let x_mom = e_over_hc * (0.5 * theta).sin();
+        let f = table.form_factor(x_mom);
+        let cw = (1.0 + cos_th * cos_th) * sin_th * f * f;
+        if cos_th > cos_t {
+            bin_cw = cw;
+        }
+        sum_cw += cw;
+    }
+    if sum_cw > 0.0 {
+        31.0 * bin_cw / sum_cw
+    } else {
+        0.0
+    }
 }
 
 /// Total Klein-Nishina cross-section per electron (cm^2).
@@ -517,6 +609,31 @@ fn sample_k_xray_multi<R: SimRng>(
     table: &CrossSectionTable,
     rng: &mut R,
 ) -> Option<f64> {
+    // Unpack `.cr4` cumulative `rel_mass` CDF (e.g. [0.542, 0.972, 1.000] in CZT) into
+    // differential element mass fractions, while preserving differential synthetic fixtures.
+    let rm = table.rel_mass;
+    let is_cumulative_cdf = rm[0] > 0.0
+        && rm[1] >= rm[0]
+        && rm[1] <= 1.0001
+        && (rm[2] == 0.0 || (rm[2] >= rm[1] && rm[2] <= 1.0001));
+    let diff_mass = if is_cumulative_cdf {
+        [
+            rm[0],
+            (rm[1] - rm[0]).max(0.0),
+            if rm[2] > 0.0 {
+                (rm[2] - rm[1]).max(0.0)
+            } else {
+                0.0
+            },
+        ]
+    } else {
+        [
+            if rm[0] > 0.0 { rm[0] } else { 1.0 },
+            if rm[1] > 0.0 { rm[1] } else { 1.0 },
+            if rm[2] > 0.0 { rm[2] } else { 1.0 },
+        ]
+    };
+
     // Pick active element (up to 3 elements in .cr4) whose K-edge <= photon_energy_kev
     let mut total_mass = 0.0;
     let mut eligible = [0.0; 3];
@@ -525,11 +642,7 @@ fn sample_k_xray_multi<R: SimRng>(
             && table.k_binding_energy_kev[i] > 0.0
             && photon_energy_kev >= table.k_binding_energy_kev[i]
         {
-            let m = if table.rel_mass[i] > 0.0 {
-                table.rel_mass[i]
-            } else {
-                1.0
-            };
+            let m = diff_mass[i];
             eligible[i] = m;
             total_mass += m;
         }
@@ -829,5 +942,99 @@ mod tests {
         assert!((dep - (1522.0 - 2.0 * ELECTRON_REST_MASS_KEV)).abs() < 1e-9);
         assert!((dir.length() - 1.0).abs() < 1e-6);
         assert_eq!(pair_production_photon(500.0, &mut rng).0, 0.0);
+    }
+
+    #[test]
+    fn forced_rayleigh_unit_normalization_high_z_compton_and_cdf_rel_mass_invariants() {
+        let tbl = make_physics_test_table();
+
+        // 1. Forced Rayleigh weight matches Fortran w_scattering_ 31-bin CWEIGHT normalization
+        //    (sum over the 31 discrete 6-deg bins == 31.0, and 10 deg >> unnormalized 0.04),
+        //    while coherent_angular_norm integrates the continuous form-factor solid angle to unity.
+        for &e_kev in &[30.0_f64, 140.0, 364.5] {
+            let mut bin_sum = 0.0;
+            for i in 0..30_u32 {
+                let th = (f64::from(i) + 0.5) * (PI / 30.0);
+                let mu = th.cos();
+                bin_sum += forced_rayleigh_weight(e_kev, mu, &tbl);
+            }
+            // Since C_0 = sin(0) = 0 and C_30 = sin(pi) = 0, summing the 30 intervals [0,6)..[174,180) equals 31.0!
+            assert!(
+                (bin_sum - 31.0).abs() < 1e-11,
+                "Fortran w_scattering_ 30-interval sum at {e_kev} keV was {bin_sum} (expected 31.0)"
+            );
+            assert!(
+                forced_rayleigh_weight(e_kev, 10.0_f64.to_radians().cos(), &tbl) > 2.0,
+                "10-deg Rayleigh weight must be form-factor normalized (> 2.0)"
+            );
+
+            let norm = coherent_angular_norm(e_kev, &tbl);
+            let f0 = tbl.form_factors[0];
+            let x_max = e_kev / HC_KEV_ANGSTROM;
+            let n = 4000;
+            let dx = x_max / f64::from(n);
+            let mut cont_int = 0.0;
+            for k in 0..n {
+                let x = (f64::from(k) + 0.5) * dx;
+                let mu = 1.0 - 2.0 * (x / x_max).powi(2);
+                let dmu_half = (2.0 * x / (x_max * x_max)) * dx;
+                let fr = tbl.form_factor(x) / f0;
+                cont_int += ((1.0 + mu * mu) * fr * fr / norm) * dmu_half;
+            }
+            assert!((cont_int - 1.0).abs() < 1e-4, "cont_int={cont_int}");
+        }
+
+        // 2. Forced Compton weight above 3023.5 keV must match exact Klein-Nishina, not clamped 3023.5 keV LUT
+        let e_hi = 4500.0_f64;
+        let cos_t = 0.25_f64;
+        let (_, w_got) = forced_compton_weight(e_hi, cos_t);
+        let alpha = e_hi / ELECTRON_REST_MASS_KEV;
+        let inv_eps = 1.0 + alpha * (1.0 - cos_t);
+        let eps = inv_eps.recip();
+        let dsig = 0.5 * R_E_SQ_CM2 * eps * eps * (eps + inv_eps - (1.0 - cos_t * cos_t));
+        let w_exact = 4.0 * PI * dsig / total_klein_nishina_cm2(alpha);
+        assert!(
+            (w_got - w_exact).abs() / w_exact < 1e-4,
+            "w_got={w_got}, w_exact={w_exact}"
+        );
+
+        // 3. Compton S(x, Z)/Z binding rejection must NOT be bypassed for x >= 2.0 A^-1
+        let mut pb_like = make_physics_test_table();
+        pb_like.effective_z = 82.0;
+        pb_like.x_momentum = vec![0.0, 2.0, 5.0, 20.0];
+        pb_like.scatter_functions = vec![0.0, 0.0, 0.0, 82.0]; // S(x)=0 for x <= 5 A^-1!
+        pb_like.form_factors = vec![82.0, 40.0, 15.0, 2.0];
+        pb_like.rebuild_lut();
+        let mut xrng = simind_core::XoshiroRng::from_seed_u64(77);
+        // At 140 keV, x = (140 / 12.3984) * sqrt((1 - cos_t)/2) <= 5.0 whenever cos_t > 1 - 2*(5/11.29)^2 = 0.608.
+        // Every accepted Compton scatter MUST have x > 5.0 (so cos_t < 0.61), whereas skipping x >= 2.0 accepts cos_t in [0.61, 0.93]!
+        for _ in 0..200 {
+            let (c, _) = compton_scatter(140.0, &pb_like, &mut xrng);
+            let x = 140.0 * (0.5 * (1.0 - c)).sqrt() / HC_KEV_ANGSTROM;
+            assert!(x > 5.0, "accepted forbidden bound-electron scatter at x={x} (cos_t={c})");
+        }
+
+        // 4. Multi-element .cr4 cumulative rel_mass CDF ([0.542, 0.972, 1.000] for Te/Cd/Zn in CZT):
+        // Zn (element 2, 2.8% differential mass) must be sampled ~2.8% of the time, NOT ~40%!
+        let mut czt_like = make_physics_test_table();
+        czt_like.rel_mass = [0.542, 0.972, 1.000];
+        czt_like.fluorescence_yield = [1.0, 1.0, 1.0];
+        czt_like.k_binding_energy_kev = [31.8, 26.7, 9.66];
+        czt_like.k_xray_energy_kev = [27.4, 31.0, 23.1, 26.1, 8.6, 9.6];
+        czt_like.k_xray_rel_prob = [1.0, 1.0, 1.0];
+        let mut zn_hits = 0usize;
+        let n_trials = 4000_usize;
+        for _ in 0..n_trials {
+            if let Some(ex) = sample_k_xray(140.0, &czt_like, &mut xrng)
+                && ex < 12.0
+            {
+                zn_hits += 1;
+            }
+        }
+        let zn_frac = (zn_hits as f64) / (n_trials as f64);
+        assert!(
+            (zn_frac - 0.028).abs() < 0.015,
+            "Zn K-X-ray fraction was {zn_frac:.4}, expected ~0.028"
+        );
     }
 }

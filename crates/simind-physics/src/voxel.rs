@@ -253,10 +253,19 @@ impl VoxelPhantom {
         excl_primary: u8,
         excl_secondary: u8,
     ) -> f64 {
-        let max_dist = crate::geometry::path_to_box(pos, dir, self.half_dims_cm);
+        let Some((t_enter, t_exit)) = crate::geometry::ray_box_interval(pos, dir, self.half_dims_cm)
+        else {
+            return 0.0;
+        };
+        let max_dist = t_exit - t_enter;
         if max_dist <= 0.0 || self.density_flat.is_empty() {
             return 0.0;
         }
+        let pos = if t_enter > 0.0 {
+            pos + dir * t_enter
+        } else {
+            pos
+        };
 
         let (mu_mass_1, mu_mass_2) = Self::mass_atten_pair(
             energy_kev,
@@ -343,10 +352,16 @@ impl VoxelPhantom {
         excl_primary: u8,
         excl_secondary: u8,
     ) -> Option<(DVec3, bool)> {
-        let max_dist = crate::geometry::path_to_box(pos, dir, self.half_dims_cm);
+        let (t_enter, t_exit) = crate::geometry::ray_box_interval(pos, dir, self.half_dims_cm)?;
+        let max_dist = t_exit - t_enter;
         if max_dist <= 0.0 || target_tau <= 0.0 || self.density_flat.is_empty() {
             return None;
         }
+        let pos = if t_enter > 0.0 {
+            pos + dir * t_enter
+        } else {
+            pos
+        };
 
         let (mu_mass_1, mu_mass_2) = Self::mass_atten_pair(
             energy_kev,
@@ -815,6 +830,12 @@ mod tests {
         let ext_dir = DVec3::new(0.0, 0.5, 0.866_025_4).normalize();
         assert_eq!(vp_c.optical_depth_to_exit(ext_pos, ext_dir, 140.0, &h2o_tbl, None, 0, 0), 0.0);
         assert_eq!(vp_c.step_by_optical_depth(ext_pos, ext_dir, 1.0, 140.0, &h2o_tbl, None, 0, 0), None);
+        // Exterior ray PARALLEL to the out-of-bounds face (pos=(0, 5, 0), dir=+Z) MUST also return 0.0 / None!
+        assert_eq!(vp_c.optical_depth_to_exit(ext_pos, DVec3::Z, 140.0, &h2o_tbl, None, 0, 0), 0.0);
+        assert_eq!(vp_c.step_by_optical_depth(ext_pos, DVec3::Z, 1.0e-6, 140.0, &h2o_tbl, None, 0, 0), None);
+        // Exterior ray ENTERING the voxel phantom (transmission ray from z=-10 along +Z through 4 cm slab) integrates full chord!
+        let tr_tau = vp_c.optical_depth_to_exit(DVec3::new(0.2, 0.2, -10.0), DVec3::Z, 140.0, &h2o_tbl, None, 0, 0);
+        assert!(tr_tau > 0.0, "exterior ray entering voxel phantom had zero optical depth");
         let _ = vp_c.sample_interaction_woodcock(
             DVec3::new(0.5, 0.5, -1.9),
             DVec3::Z,
