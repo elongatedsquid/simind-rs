@@ -21,12 +21,15 @@ impl CollimForcedScorer {
     #[inline]
     pub fn record(&mut self, j: usize, i: usize, weight: f64) {
         let (nj, ni) = self.image.dim();
-        if j < nj && i < ni {
+        if j < nj && i < ni && weight.is_finite() {
             self.image[[j, i]] += weight;
         }
     }
 
     pub fn merge(&mut self, other: &Self) {
+        if self.image.dim() != other.image.dim() {
+            return;
+        }
         self.image += &other.image;
     }
 
@@ -34,7 +37,7 @@ impl CollimForcedScorer {
     /// using separable 2D FFTs via `rustfft`.
     pub fn convolve_gaussian_2d(&self, sigma_pix: f64) -> Array2<f64> {
         let (nj, ni) = self.image.dim();
-        if sigma_pix <= 0.0 || nj == 0 || ni == 0 {
+        if !sigma_pix.is_finite() || sigma_pix <= 0.0 || nj == 0 || ni == 0 {
             return self.image.clone();
         }
 
@@ -135,8 +138,9 @@ mod tests {
         sc2.image[[16, 16]] = 40.0;
         sc.merge(&sc2);
 
-        // Zero/negative sigma or empty matrix returns exact unmodified image
+        // Zero/negative/NaN sigma or empty matrix returns exact unmodified image
         assert_eq!(sc.convolve_gaussian_2d(0.0), sc.image);
+        assert_eq!(sc.convolve_gaussian_2d(f64::NAN), sc.image);
         assert_eq!(CollimForcedScorer::new(0, 0).convolve_gaussian_2d(2.0).len(), 0);
 
         let blurred = sc.convolve_gaussian_2d(2.0);

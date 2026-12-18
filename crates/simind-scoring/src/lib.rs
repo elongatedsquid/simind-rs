@@ -12,10 +12,13 @@ pub use scattwin::ScattWinScorer;
 
 use simind_core::Photon;
 
-/// Lifecycle hook trait implemented by all scoring backends (`iscore_routine` 1..=11).
+/// Optional lifecycle hook trait implemented by scoring backends (`iscore_routine` 1..=11).
 ///
 /// Each worker thread owns an independent `Scorer` instance and merges it into the
-/// master accumulator at the end of a projection via [`Scorer::merge`].
+/// master accumulator at the end of a projection via [`Scorer::merge`]. Note that
+/// `simind-engine` calls each built-in scorer's typed `record*` method directly after
+/// detector energy/spatial resolution blurring; standalone callers invoking `on_crystal_interact`
+/// score unblurred positive crystal energy depositions (`photon.deposited_energy_kev > 0.0`).
 pub trait Scorer: Send {
     fn on_phantom_interact(&mut self, _photon: &Photon) {}
     fn on_forced_emit(&mut self, _photon: &Photon) {}

@@ -62,20 +62,29 @@ impl ScattWinScorer {
         weight: f64,
         scatter_order: u32,
     ) {
-        if self.pixel_size_cm <= 0.0 || !self.pixel_size_cm.is_finite() {
+        if self.pixel_size_cm <= 0.0
+            || !self.pixel_size_cm.is_finite()
+            || !energy_kev.is_finite()
+            || !xy_cm[0].is_finite()
+            || !xy_cm[1].is_finite()
+            || !weight.is_finite()
+        {
             return;
         }
         let (_, np, nj, ni) = self.total_proj.dim();
         if proj_idx >= np {
             return;
         }
-        let i = ((xy_cm[0] / self.pixel_size_cm) + (ni as f64) * 0.5).floor() as isize;
-        let j = ((xy_cm[1] / self.pixel_size_cm) + (nj as f64) * 0.5).floor() as isize;
-        if i < 0 || (i as usize) >= ni || j < 0 || (j as usize) >= nj {
+        let fx = (xy_cm[0] / self.pixel_size_cm) + (ni as f64) * 0.5;
+        let fy = (xy_cm[1] / self.pixel_size_cm) + (nj as f64) * 0.5;
+        if !fx.is_finite() || !fy.is_finite() || fx < 0.0 || fy < 0.0 {
             return;
         }
-        let iu = i as usize;
-        let ju = j as usize;
+        let iu = fx.floor() as usize;
+        let ju = fy.floor() as usize;
+        if iu >= ni || ju >= nj {
+            return;
+        }
 
         for (w_idx, win) in self.windows.iter().enumerate() {
             if energy_kev >= win.lower_kev && energy_kev <= win.upper_kev {
@@ -106,8 +115,14 @@ impl ScattWinScorer {
         out
     }
 
-    /// Merge another thread's `ScattWinScorer` of matching dimensions into `self`.
+    /// Merge another thread's `ScattWinScorer` of identical 4D dimensions into `self`
+    /// (rejecting mismatched shapes rather than broadcasting across projections).
     pub fn merge(&mut self, other: &Self) {
+        if self.total_proj.dim() != other.total_proj.dim()
+            || self.scatter_proj.dim() != other.scatter_proj.dim()
+        {
+            return;
+        }
         self.total_proj += &other.total_proj;
         self.scatter_proj += &other.scatter_proj;
     }
@@ -188,6 +203,9 @@ impl ScattWinScorer {
 
 impl Scorer for ScattWinScorer {
     fn on_crystal_interact(&mut self, photon: &Photon) {
+        if photon.deposited_energy_kev <= 0.0 {
+            return;
+        }
         let c = photon.interaction_centroid();
         self.record_hit(
             photon.deposited_energy_kev,
@@ -220,9 +238,17 @@ mod tests {
         let mut sw_a = ScattWinScorer::new(wins.clone(), &cfg);
         let mut sw_b = ScattWinScorer::new(wins, &cfg);
 
-        // Out-of-bounds XY and out-of-window energy are ignored
+        // Out-of-bounds XY, NaN inputs, and out-of-window energy are ignored (never binned into pixel 0!)
         sw_a.record_hit(140.0, [99.0, 0.0], 5.0, 0);
+        sw_a.record_hit(140.0, [f64::NAN, 0.0], 5.0, 0);
+        sw_a.record_hit(f64::NAN, [0.1, 0.1], 5.0, 0);
+        sw_a.record_hit(140.0, [0.1, 0.1], f64::NAN, 0);
         sw_a.record_hit(50.0, [0.1, 0.1], 5.0, 0);
+
+        // Mismatched 4D projection count must NOT broadcast during merge
+        let mut sw_3p = ScattWinScorer::with_projections(sw_a.windows.clone(), &cfg, 3);
+        sw_3p.merge(&sw_a);
+        assert_eq!(sw_3p.total_proj.sum(), 0.0);
 
         // Primary hit adds only to total_proj; scattered hit adds to both total_proj and scatter_proj
         sw_a.record_hit(140.0, [0.1, 0.1], 3.0, 0);

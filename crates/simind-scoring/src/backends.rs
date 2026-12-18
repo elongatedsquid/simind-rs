@@ -28,6 +28,10 @@ impl PenetrateScorer {
 
     #[inline]
     pub fn record(&mut self, j: usize, i: usize, weight: f64, collimator_flag: i32) {
+        let (nj, ni) = self.geometric.dim();
+        if j >= nj || i >= ni || !weight.is_finite() {
+            return;
+        }
         match collimator_flag {
             0 => self.geometric[[j, i]] += weight,
             1 => self.penetrated[[j, i]] += weight,
@@ -36,6 +40,9 @@ impl PenetrateScorer {
     }
 
     pub fn merge(&mut self, other: &Self) {
+        if self.geometric.dim() != other.geometric.dim() {
+            return;
+        }
         self.geometric += &other.geometric;
         self.penetrated += &other.penetrated;
         self.scattered += &other.scattered;
@@ -67,11 +74,18 @@ impl StdErrorScorer {
 
     #[inline]
     pub fn record(&mut self, j: usize, i: usize, weight: f64) {
+        let (nj, ni) = self.sum_w.dim();
+        if j >= nj || i >= ni || !weight.is_finite() {
+            return;
+        }
         self.sum_w[[j, i]] += weight;
         self.sum_w2[[j, i]] += weight * weight;
     }
 
     pub fn merge(&mut self, other: &Self) {
+        if self.sum_w.dim() != other.sum_w.dim() {
+            return;
+        }
         self.sum_w += &other.sum_w;
         self.sum_w2 += &other.sum_w2;
     }
@@ -79,10 +93,12 @@ impl StdErrorScorer {
     /// Compute pixel-wise Poisson Monte Carlo standard error $\sigma_{j,i} = \sqrt{\sum w^2}$
     /// (matching Fortran SIMIND `std_error_` and native GPU `std_error`).
     pub fn std_error_map(&self) -> Array2<f64> {
-        self.sum_w2.mapv(f64::sqrt)
+        self.sum_w2.mapv(|v| v.max(0.0).sqrt())
     }
 
-    /// Compute unbiased finite-sample standard error of the total pixel score across `n_histories`:
+    /// Compute finite-sample standard error across `n_histories` assuming at most one scored
+    /// weight per history per pixel (use [`Self::std_error_map`] when multiple forced-detection
+    /// scatter branches from a single history can hit the same pixel):
     /// $\sigma_{j,i} = \sqrt{\frac{N}{N - 1} \max\left(\sum w^2 - \frac{(\sum w)^2}{N},\, 0\right)}$.
     pub fn sample_std_error_map(&self, n_histories: u64) -> Array2<f64> {
         if n_histories <= 1 {
@@ -130,16 +146,31 @@ impl PileupScorer {
         }
     }
 
-    /// Paralyzable dead-time survival probability $e^{-R \tau}$.
+    /// Paralyzable dead-time survival probability $e^{-R \tau}$ (clamping negative/non-finite inputs to `0.0`).
     #[inline]
     pub fn survival_fraction(&self) -> f64 {
-        (-self.true_rate_cps * self.dead_time_s).exp()
+        let r = if self.true_rate_cps.is_finite() {
+            self.true_rate_cps.max(0.0)
+        } else {
+            0.0
+        };
+        let tau = if self.dead_time_s.is_finite() {
+            self.dead_time_s.max(0.0)
+        } else {
+            0.0
+        };
+        (-r * tau).exp()
     }
 
     /// Observed paralyzed count rate $R_{\text{obs}} = R_{\text{true}} e^{-R_{\text{true}} \tau}$.
     #[inline]
     pub fn observed_rate_cps(&self) -> f64 {
-        self.true_rate_cps * self.survival_fraction()
+        let r = if self.true_rate_cps.is_finite() {
+            self.true_rate_cps.max(0.0)
+        } else {
+            0.0
+        };
+        r * self.survival_fraction()
     }
 
     /// Apply paralyzable dead-time throughput loss $e^{-R \tau}$ to a 3D projection stack.
@@ -178,17 +209,32 @@ impl PixSpectraScorer {
 
     #[inline]
     pub fn record(&mut self, j: usize, i: usize, energy_kev: f64, weight: f64) {
-        if self.kev_per_channel <= 0.0 {
+        if !self.kev_per_channel.is_finite()
+            || self.kev_per_channel <= 0.0
+            || !energy_kev.is_finite()
+            || energy_kev < 0.0
+            || !weight.is_finite()
+        {
             return;
         }
-        let ch = (energy_kev / self.kev_per_channel).floor() as isize;
-        let (_, _, nc) = self.spectra.dim();
-        if ch >= 0 && (ch as usize) < nc {
-            self.spectra[[j, i, ch as usize]] += weight;
+        let (nj, ni, nc) = self.spectra.dim();
+        if j >= nj || i >= ni {
+            return;
+        }
+        let q = energy_kev / self.kev_per_channel;
+        if !q.is_finite() || q < 0.0 {
+            return;
+        }
+        let ch = q.floor() as usize;
+        if ch < nc {
+            self.spectra[[j, i, ch]] += weight;
         }
     }
 
     pub fn merge(&mut self, other: &Self) {
+        if self.spectra.dim() != other.spectra.dim() {
+            return;
+        }
         self.spectra += &other.spectra;
     }
 
@@ -226,16 +272,27 @@ pub struct LukeScorer {
 
 impl LukeScorer {
     pub fn new(num_bins: usize, dr_cm: f64) -> Self {
+        let clean_dr = if dr_cm.is_finite() && dr_cm > 0.0 {
+            dr_cm.max(1.0e-6)
+        } else {
+            1.0
+        };
         Self {
             radial_bins: vec![0.0; num_bins],
-            dr_cm: dr_cm.max(1.0e-6),
+            dr_cm: clean_dr,
         }
     }
 
     #[inline]
     pub fn record(&mut self, x_cm: f64, y_cm: f64, weight: f64) {
-        let r = x_cm.hypot(y_cm);
-        let idx = (r / self.dr_cm).floor() as usize;
+        if !x_cm.is_finite() || !y_cm.is_finite() || !weight.is_finite() || self.dr_cm <= 0.0 {
+            return;
+        }
+        let q = x_cm.hypot(y_cm) / self.dr_cm;
+        if !q.is_finite() || q < 0.0 {
+            return;
+        }
+        let idx = q.floor() as usize;
         if idx < self.radial_bins.len() {
             self.radial_bins[idx] += weight;
         }
@@ -250,6 +307,9 @@ impl LukeScorer {
 
 impl Scorer for LukeScorer {
     fn on_crystal_interact(&mut self, photon: &Photon) {
+        if photon.deposited_energy_kev <= 0.0 {
+            return;
+        }
         let c = photon.interaction_centroid();
         self.record(c.x, c.y, photon.weight);
     }
@@ -341,5 +401,17 @@ mod tests {
         let piled_proj = pu_a.apply_paralyzable_projection(&raw_proj);
         assert!((f64::from(piled_proj[[0, 0, 0]]) - 100.0 * (-1.0_f64).exp()).abs() < 1e-4);
         assert!((pu_a.observed_rate_cps() - 500_000.0 * (-1.0_f64).exp()).abs() < 1e-6);
+
+        // 8. Out-of-bounds pixel indices, NaN inputs, and negative dead-time guards never panic or corrupt bin 0
+        pen_a.record(99, 99, 1.0, 0);
+        pen_a.record(0, 0, f64::NAN, 0);
+        se_a.record(99, 99, 1.0);
+        se_a.record(0, 0, f64::NAN);
+        ps_a.record(99, 99, 25.0, 1.0);
+        ps_a.record(0, 0, f64::NAN, 1.0);
+        lk_a.record(f64::NAN, 0.0, 1.0);
+        assert_eq!(ps_a.spectra[[0, 0, 0]], 0.0);
+        assert_eq!(lk_a.radial_bins[0], 0.0);
+        assert_eq!(PileupScorer::new(-1.0, 1000.0).survival_fraction(), 1.0);
     }
 }

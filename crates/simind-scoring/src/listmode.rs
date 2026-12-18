@@ -1,4 +1,4 @@
-//! Event-by-event listmode scoring with streaming buffered CSV output.
+//! In-memory event-by-event listmode accumulator with buffered CSV output.
 
 use crate::Scorer;
 use simind_core::Photon;
@@ -43,12 +43,19 @@ impl ListmodeScorer {
         collimator_flag: i32,
         is_xray: bool,
     ) {
+        if !x_cm.is_finite()
+            || !y_cm.is_finite()
+            || !energy_kev.is_finite()
+            || !weight.is_finite()
+        {
+            return;
+        }
         self.events.push(ListmodeEvent {
             x_cm: x_cm as f32,
             y_cm: y_cm as f32,
             energy_kev: energy_kev as f32,
             weight: weight as f32,
-            proj_index: proj_index as u16,
+            proj_index: u16::try_from(proj_index).unwrap_or(u16::MAX),
             scatter_order: scatter_order.min(255) as u8,
             collimator_flag: collimator_flag.clamp(-128, 127) as i8,
             is_xray,
@@ -94,6 +101,9 @@ impl ListmodeScorer {
 
 impl Scorer for ListmodeScorer {
     fn on_crystal_interact(&mut self, photon: &Photon) {
+        if photon.deposited_energy_kev <= 0.0 {
+            return;
+        }
         let c = photon.interaction_centroid();
         self.record(
             c.x,
@@ -121,10 +131,12 @@ mod tests {
     fn listmode_record_clamping_merge_and_csv_roundtrip() {
         let mut a = ListmodeScorer::new();
         let mut b = ListmodeScorer::new();
-        a.record(1.25, -2.5, 140.5, 0.75, 0, 999, 1, false);
+        a.record(1.25, -2.5, 140.5, 0.75, 100_000, 999, 1, false);
+        a.record(f64::NAN, 0.0, 140.5, 0.75, 0, 0, 0, false);
         b.record(0.0, 0.5, 74.2, 0.25, 3, 2, 200, true);
         a.merge(b);
         assert_eq!(a.events.len(), 2);
+        assert_eq!(a.events[0].proj_index, u16::MAX);
         assert_eq!(a.events[0].scatter_order, 255);
         assert_eq!(a.events[1].collimator_flag, 127);
 
