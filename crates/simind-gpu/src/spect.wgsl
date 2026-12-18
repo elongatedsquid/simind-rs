@@ -603,8 +603,8 @@ fn rotate_dir(dir: vec3<f32>, cos_t: f32, phi: f32) -> vec3<f32> {
     let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
     let c_phi = cos(phi);
     let s_phi = sin(phi);
-    let perp_sq = 1.0 - dir.z * dir.z;
-    if perp_sq > 1.0e-12 {
+    let perp_sq = dir.x * dir.x + dir.y * dir.y;
+    if perp_sq > 1.0e-20 {
         let perp = sqrt(perp_sq);
         let sp = sin_t / perp;
         return vec3<f32>(

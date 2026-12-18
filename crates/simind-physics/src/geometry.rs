@@ -66,8 +66,9 @@ pub fn rotate_direction_trig_f32(dir: Vec3, cos_theta: f32, cos_phi: f32, sin_ph
     let u = dir.x;
     let v = dir.y;
     let w = dir.z;
-    let perp_sq = 1.0_f32 - w * w;
-    if perp_sq > 1.0e-12_f32 {
+    // Use `u^2 + v^2` rather than `1 - w^2` to avoid catastrophic f32 cancellation near |w| ~ 1
+    let perp_sq = u * u + v * v;
+    if perp_sq > 1.0e-20_f32 {
         let perp = perp_sq.sqrt();
         let s_over_p = sin_theta / perp;
         Vec3::new(
@@ -88,9 +89,10 @@ pub fn rotate_direction_trig(dir: DVec3, cos_theta: f64, cos_phi: f64, sin_phi: 
     let u = dir.x;
     let v = dir.y;
     let w = dir.z;
-    let perp_sq = 1.0 - w * w;
+    // Use `u^2 + v^2` rather than `1 - w^2` to avoid catastrophic cancellation near |w| ~ 1
+    let perp_sq = u * u + v * v;
 
-    if perp_sq > 1.0e-24 {
+    if perp_sq > 1.0e-30 {
         let perp = perp_sq.sqrt();
         let s_over_p = sin_theta / perp;
         let u_new = s_over_p * (u * w * cos_phi - v * sin_phi) + u * cos_theta;
@@ -351,10 +353,13 @@ mod tests {
             }
         }
 
-        // Polar singularity rotations (+Z, -Z) and oblique rotations in f64 & f32
+        // Polar singularity & near-axial (u = 2e-4, |w| ~ 1 - 2e-8) rotations in f64 & f32
+        let near_z64 = DVec3::new(2.0e-4, -1.5e-4, 1.0).normalize();
+        let near_z32 = Vec3::new(2.0e-4, -1.5e-4, 1.0).normalize();
         for (d64, d32) in [
             (DVec3::Z, Vec3::Z),
             (DVec3::NEG_Z, Vec3::NEG_Z),
+            (near_z64, near_z32),
             (DVec3::new(0.6, 0.8, 0.0), Vec3::new(0.6, 0.8, 0.0)),
         ] {
             let r64 = rotate_direction_trig(d64, 0.5, 0.6, 0.8);
