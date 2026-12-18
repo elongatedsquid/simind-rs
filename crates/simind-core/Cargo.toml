@@ -13,3 +13,6 @@ rand_xoshiro.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 wide.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

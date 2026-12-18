@@ -344,9 +344,9 @@ impl PileupScorer {
             let nrchan = out_spec.len();
 
             for _ in 0..n_bursts {
-                // Multiplicity m = 2 + Geometric(p_surv), capped at 8 coincident photons
+                // Multiplicity m = 2 + Geometric(p_surv), capped at 32 coincident photons
                 let mut m = 2usize;
-                while m < 8 && rng.uniform() > p_surv {
+                while m < 32 && rng.uniform() > p_surv {
                     m += 1;
                 }
                 let mut e_sum = 0.0_f64;
@@ -647,7 +647,7 @@ mod tests {
         let mut raw_p = Array2::<f64>::zeros((1, 9)); // 9 pixels of 2.0 cm -> [-9..+9 cm]
         raw_p[[0, 2]] = 100_000.0; // x = -4 cm
         raw_p[[0, 6]] = 100_000.0; // x = +4 cm
-        let mut raw_s = vec![0.0_f64; 1200]; // 1.0 keV/ch spanning up to 8 * 140 = 1120 keV sum bursts
+        let mut raw_s = vec![0.0_f64; 4600]; // 1.0 keV/ch spanning up to 32 * 140 = 4480 keV sum bursts
         raw_s[140] = 200_000.0;
         pu_sum.record_sample(140.0, -4.0, 0.0, 100_000.0);
         pu_sum.record_sample(140.0, 4.0, 0.0, 100_000.0);

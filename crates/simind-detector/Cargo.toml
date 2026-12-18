@@ -12,3 +12,7 @@ simind-physics.workspace = true
 glam.workspace = true
 ndarray.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+simind-io.workspace = true

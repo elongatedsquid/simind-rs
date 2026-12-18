@@ -57,6 +57,7 @@ glam = "0.29"
 ndarray = "0.16"
 pollster = "0.4"
 postcard = { version = "1", features = ["use-std"] }
+proptest = "1"
 rand = "0.9"
 rand_xoshiro = "0.7"
 rayon = "1"

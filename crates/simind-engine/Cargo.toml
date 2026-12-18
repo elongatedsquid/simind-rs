@@ -16,3 +16,6 @@ glam.workspace = true
 ndarray.workspace = true
 rayon.workspace = true
 wide.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -14,3 +14,4 @@ rustfft.workspace = true
 
 [dev-dependencies]
 glam.workspace = true
+proptest.workspace = true
