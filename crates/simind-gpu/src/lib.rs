@@ -347,11 +347,8 @@ impl GpuEngine {
             0.0
         };
 
-        let max_scatter = if cfg.flags.simulate_phantom_scatter() {
-            ini.max_scatter_phantom
-        } else {
-            0
-        };
+        let (phantom_cutoff_kev, max_scatter) =
+            cfg.resolved_phantom_cutoff_and_max_scatter(ini, &ctx.energy_windows);
         if max_scatter > 16 {
             return Err(GpuError::Unsupported(format!(
                 "max_scatter_orders ({max_scatter}) exceeds GPU scatter-order tally limit (16)"
@@ -1056,7 +1053,7 @@ impl GpuEngine {
 
             hv0,
             initial_weight: initial_weight as f32,
-            cutoff_kev: det.cutoff_kev as f32,
+            cutoff_kev: phantom_cutoff_kev as f32,
             theta_max: theta_max as f32,
 
             cos_max: theta_max.cos() as f32,

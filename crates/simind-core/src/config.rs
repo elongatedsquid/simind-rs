@@ -453,6 +453,49 @@ impl SimConfig {
     pub fn backscatter_material(&self) -> &str {
         self.data_files[6].trim()
     }
+
+    /// Resolve effective `(phantom_cutoff_kev, max_phantom_scatter)` matching Fortran SIMIND V8.0
+    /// `read_smc_file_` (`0x4395b0..0x4395ee`) and `reaini_` (`0x43335e..0x4333aa`):
+    /// - Any non-zero `Index 83` (`cutoff_energy_kev != 0.0`) switches the phantom scatter cap
+    ///   from `ini.max_scatter_phantom` to `ini.max_scatter_cutoff` (`10`).
+    /// - Negative `Index 83` (`-delta`) resolves to `(lowest_window_low_kev - delta).max(0.0)`.
+    /// - A positive cutoff `>= lowest_window_low_kev` (when a positive window is configured) is
+    ///   clamped to `0.0` so photopeak photons are never suppressed.
+    pub fn resolved_phantom_cutoff_and_max_scatter(
+        &self,
+        ini: &IniConfig,
+        extra_windows: &[crate::EnergyWindow],
+    ) -> (f64, u32) {
+        let (ewin_low, _) = self.params.resolved_energy_window_kev();
+        let mut lowest_win = ewin_low;
+        for w in extra_windows {
+            if w.lower_kev > 0.0 && (lowest_win <= 0.0 || w.lower_kev < lowest_win) {
+                lowest_win = w.lower_kev;
+            }
+        }
+        let raw = self.params.cutoff_energy_kev();
+        let cutoff_kev = if !raw.is_finite() || raw == 0.0 {
+            0.0
+        } else if raw < 0.0 {
+            if lowest_win > 0.0 {
+                (lowest_win - raw.abs()).max(0.0)
+            } else {
+                0.0
+            }
+        } else if lowest_win > 0.0 && raw >= lowest_win {
+            0.0
+        } else {
+            raw
+        };
+        let max_scatter = if !self.flags.simulate_phantom_scatter() {
+            0
+        } else if raw.is_finite() && raw != 0.0 {
+            ini.max_scatter_cutoff
+        } else {
+            ini.max_scatter_phantom
+        };
+        (cutoff_kev, max_scatter)
+    }
 }
 
 /// Global defaults parsed from `smc_dir/simind.ini`.

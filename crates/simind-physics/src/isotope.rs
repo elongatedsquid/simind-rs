@@ -17,13 +17,24 @@ pub enum IsotopeSampler {
 }
 
 impl IsotopeSampler {
-    /// Build a table sampler from a parsed `.isd` file.
+    /// Build a table sampler from a parsed `.isd` file (including all positive emission lines).
     pub fn from_table(table: &IsotopeTable) -> Self {
+        Self::from_table_with_cutoff(table, 0.0)
+    }
+
+    /// Build a table sampler from a parsed `.isd` file, filtering out emission lines at or below
+    /// `cutoff_kev` (`isotope_spectra_` `0x44e889` & `0x44f34f`).
+    pub fn from_table_with_cutoff(table: &IsotopeTable, cutoff_kev: f64) -> Self {
+        let min_e = if cutoff_kev.is_finite() {
+            cutoff_kev.max(0.0)
+        } else {
+            0.0
+        };
         let mut cdf = Vec::with_capacity(table.lines.len());
         let mut energies_kev = Vec::with_capacity(table.lines.len());
         let mut sum = 0.0_f64;
         for line in &table.lines {
-            if line.abundance > 0.0 && line.energy_kev > 0.0 {
+            if line.abundance > 0.0 && line.energy_kev > min_e {
                 sum += line.abundance;
                 cdf.push(sum);
                 energies_kev.push(line.energy_kev);

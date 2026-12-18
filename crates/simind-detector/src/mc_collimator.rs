@@ -110,7 +110,8 @@ impl MonteCarloCollimator {
             staggered,
             simulate_xrays: cfg.flags.simulate_xrays() && ini.xrays_collimator,
             exclude_mask: ini.exclude_interactions[5],
-            cutoff_kev: p.cutoff_energy_kev(),
+            // Index 83 (`cutoff_energy_kev`) only terminates phantom scatter (`MAIN__`), never Pb/W X-rays in `collim_1_`.
+            cutoff_kev: 0.0,
         }
     }
 
@@ -655,7 +656,9 @@ mod tests {
             let _ = cfg.params.set(54, shape_code);
             let _ = cfg.params.set(83, 10.0);
             let _ = cfg.flags.set(6, true);
-            let mc = MonteCarloCollimator::from_config(&cfg, &ini);
+            let mut mc = MonteCarloCollimator::from_config(&cfg, &ini);
+        assert_eq!(mc.cutoff_kev, 0.0);
+        mc.cutoff_kev = 10.0;
 
             // Center of primary cell (0.5*px, 0.5*py) is open hole; test all 4 quadrants + septum walls
             assert!(!mc.in_septa(0.5 * mc.pitch_x_cm, 0.5 * mc.pitch_y_cm));
@@ -684,7 +687,9 @@ mod tests {
         let _ = cfg.params.set(83, 10.0);
         let _ = cfg.flags.set(4, true);
         let _ = cfg.flags.set(6, true);
-        let mc = MonteCarloCollimator::from_config(&cfg, &ini);
+        let mut mc = MonteCarloCollimator::from_config(&cfg, &ini);
+        assert_eq!(mc.cutoff_kev, 0.0);
+        mc.cutoff_kev = 10.0;
         let zero_tbl = make_pb_table(0.0, 0.0, 0.0, 0.0);
         let mix_tbl = make_pb_table(0.5, 0.8, 0.6, 0.2);
 

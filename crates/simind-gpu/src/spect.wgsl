@@ -1278,7 +1278,7 @@ fn transport_mc_collimator(
 
     var real_hits = 0u;
     for (var step_i = 0u; step_i < 65536u; step_i = step_i + 1u) {
-        if e <= cfg.cutoff_kev || real_hits >= 64u {
+        if e <= 0.0 || real_hits >= 64u {
             return false;
         }
         let cs = lookup_cs(e, cfg.collim_lut_off, cfg.collim_lut_len);
@@ -1371,7 +1371,7 @@ fn transport_cover(
     let use_xrays = (cfg.flags & 128u) != 0u;
 
     for (var step_i = 0u; step_i < 32u; step_i = step_i + 1u) {
-        if e <= cfg.cutoff_kev {
+        if e <= 0.0 {
             return false;
         }
         let cs = lookup_cs(e, cfg.cover_lut_off, cfg.cover_lut_len);
@@ -1441,7 +1441,7 @@ fn transport_backscatter(
     var e = *energy;
     var scatters = 0u;
     for (var step_i = 0u; step_i < 64u; step_i = step_i + 1u) {
-        if e <= cfg.cutoff_kev {
+        if e <= 0.0 {
             return false;
         }
         let cs = lookup_cs(e, cfg.bs_lut_off, cfg.bs_lut_len);
@@ -1551,7 +1551,7 @@ fn transport_crystal(
     var dir = dir_in;
     var energy = e_in;
     var weight = w_in;
-    if energy <= cfg.cutoff_kev || weight <= 0.0 {
+    if energy <= 0.0 || weight <= 0.0 {
         return;
     }
     let cover_off = select(0.0, max(cfg.cover_thickness, 0.0), (cfg.flags & 256u) != 0u && cfg.cover_lut_len > 0u);
@@ -1571,12 +1571,7 @@ fn transport_crystal(
         if weight <= 0.0 {
             break;
         }
-        if energy <= cfg.cutoff_kev {
-            if energy > 0.0 {
-                deposited += energy;
-                centroid_sum += pos * energy;
-                energy = 0.0;
-            }
+        if energy <= 0.0 {
             if has_pending {
                 has_pending = false;
                 pos = pend_pos;
@@ -2143,7 +2138,7 @@ fn main(
                                 pdf_4pi = forced_rayleigh_pdf(a_e, cos_sc, mat_sf);
                             }
                             let forced_w = a_w * w_cone * eval_gtf(t) * pdf_4pi;
-                            if forced_e > cfg.cutoff_kev && forced_w > 0.0 {
+                            if forced_e > 0.0 && forced_w > 0.0 {
                                 var tau_out = 0.0;
                                 if is_voxel_phant {
                                     tau_out = voxel_optical_depth_to_exit(a_pos, dir_phant, forced_e);
@@ -2185,7 +2180,7 @@ fn main(
                         pdf_4pi = forced_rayleigh_pdf(a_e, cos_sc, mat_sf);
                     }
                     let forced_w = a_w * w_cone * pdf_4pi;
-                    if forced_e > cfg.cutoff_kev && forced_w > 0.0 {
+                    if forced_e > 0.0 && forced_w > 0.0 {
                         var tau_out = 0.0;
                         if is_voxel_phant {
                             tau_out = voxel_optical_depth_to_exit(a_pos, dir_phant, forced_e);

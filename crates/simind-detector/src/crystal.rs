@@ -119,7 +119,9 @@ impl ScintillationDetector {
             fwhm_spatial_cm,
             energy_sigma_coeff,
             spatial_sigma_cm,
-            cutoff_kev: p.cutoff_energy_kev(),
+            // Index 83 (`cutoff_energy_kev`) terminates phantom scatter loops in `MAIN__`, never
+            // crystal secondary/X-ray transport (`crystal_` tracks all positive-energy secondaries).
+            cutoff_kev: 0.0,
             energy_res_model,
             crystal_exclude_mask: ini.exclude_interactions[3],
             backscatter_exclude_mask: ini.exclude_interactions[4],
@@ -778,6 +780,8 @@ mod tests {
         let _ = cfg.flags.set(12, true);
 
         let mut det = ScintillationDetector::from_config(&cfg, &ini, EnergyResModel::default());
+        assert_eq!(det.cutoff_kev, 0.0);
+        det.cutoff_kev = 5.0;
         assert!((det.z_front_cm - 24.0).abs() < 1e-12);
         assert!(det.inside_aperture(9.0, 7.0) && det.inside_aperture_f32(9.0, 7.0));
         assert!(!det.inside_aperture(9.0, 9.0) && !det.inside_aperture_f32(9.0, 9.0));

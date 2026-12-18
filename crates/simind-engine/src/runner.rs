@@ -340,11 +340,8 @@ pub fn run_simulation_streaming(
         0.0
     };
 
-    let max_scatter = if cfg.flags.simulate_phantom_scatter() {
-        ini.max_scatter_phantom
-    } else {
-        0
-    };
+    let (_, max_scatter) =
+        cfg.resolved_phantom_cutoff_and_max_scatter(ini, &ctx.energy_windows);
 
     let (ewin_low, ewin_high) = cfg.params.resolved_energy_window_kev();
     let inv_kev_per_ch = if cfg.params.kev_per_channel() > 0.0 {
@@ -697,7 +694,8 @@ fn simulate_chunk<R: SimRng>(
 ) {
     let cfg = &ctx.config;
     let ini = &ctx.ini;
-    let cutoff_kev = cfg.params.cutoff_energy_kev();
+    let (cutoff_kev, _) =
+        cfg.resolved_phantom_cutoff_and_max_scatter(ini, &ctx.energy_windows);
     let use_cover = cfg.flags.simulate_cover();
     let cover_thick = cfg.params.cover_thickness_cm();
     let theta_max = ctx.collimator.sampling_theta_rad();
@@ -820,7 +818,6 @@ fn simulate_chunk<R: SimRng>(
                     cover_thick,
                     cover_excl,
                     cover_xrays,
-                    cutoff_kev,
                     inv_kev_per_ch,
                     ewin_low,
                     ewin_high,
@@ -940,7 +937,7 @@ fn simulate_chunk<R: SimRng>(
                     };
 
                     let forced_w = analog.weight * w_cone * pdf_4pi;
-                    if forced_e > cutoff_kev && forced_w > 0.0 {
+                    if forced_e > 0.0 && forced_w > 0.0 {
                         let tau_out = ctx.phantom.optical_depth_to_exit(
                             analog.pos,
                             dir_phant,
@@ -968,7 +965,6 @@ fn simulate_chunk<R: SimRng>(
                             cover_thick,
                             cover_excl,
                             cover_xrays,
-                            cutoff_kev,
                             inv_kev_per_ch,
                             ewin_low,
                             ewin_high,
@@ -1291,7 +1287,7 @@ fn simulate_chunk_analytical<R: SimRng>(
                                     )
                                 };
                                 let forced_w = analog_w * w_geom * pdf_4pi;
-                                if forced_e > cutoff_f32 && forced_w > 0.0_f32 {
+                                if forced_e > 0.0_f32 && forced_w > 0.0_f32 {
                                     let d_out = path_to_horiz_cylinder_f32(
                                         analog_pos,
                                         dir_cam,
@@ -1500,7 +1496,7 @@ fn simulate_chunk_analytical<R: SimRng>(
                         )
                     };
                     let forced_w = analog_w * w_geom * pdf_4pi;
-                    if forced_e > cutoff_kev && forced_w > 0.0 {
+                    if forced_e > 0.0 && forced_w > 0.0 {
                         let d_out = phantom.path_to_exit_interior(analog_pos, dir_phant);
                         let tau_out = phantom_table.lookup_unmasked(forced_e).total * d_out;
                         let w_enter = forced_w * fast_exp(-tau_out);
@@ -1560,7 +1556,6 @@ fn trace_to_detector<R: SimRng>(
     cover_thick: f64,
     cover_excl: u8,
     cover_xrays: bool,
-    cutoff_kev: f64,
     inv_kev_per_ch: f64,
     ewin_low: f64,
     ewin_high: f64,
@@ -1601,7 +1596,7 @@ fn trace_to_detector<R: SimRng>(
             cov_table,
             cover_excl,
             cover_xrays,
-            cutoff_kev,
+            ctx.detector.cutoff_kev,
             inside_ap,
             rng,
         )

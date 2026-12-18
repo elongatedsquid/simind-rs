@@ -99,8 +99,10 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
         _ => None,
     };
 
+    let (phantom_cutoff_kev, _) =
+        cfg.resolved_phantom_cutoff_and_max_scatter(&ini, &energy_windows);
     let isotope = match &spec.source.isotope {
-        Some(name) => IsotopeSampler::from_table(&db.isotope(name)?),
+        Some(name) => IsotopeSampler::from_table_with_cutoff(&db.isotope(name)?, phantom_cutoff_kev),
         None => IsotopeSampler::Monoenergetic(spec.source.energy_kev.abs()),
     };
 
