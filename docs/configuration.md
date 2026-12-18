@@ -26,7 +26,7 @@ simind-rs <INPUT_TOML> [OPTIONS]
 | `--seed <U64>` | — | `u64` | `[simulation].seed` | Override the master PRNG seed (`xoshiro256++`). |
 | `--histories <N>` | `-n` | `u64` | `[simulation].histories` | Override total photon histories per projection. |
 | `--mhd` | — | `bool` | `false` | Also export ITK MetaImage (`projections.mhd` + `projections.raw`). |
-| `--gpu` | — | `bool` | `false` | Execute on the GPU via `wgpu` (Vulkan / Metal / DX12), including native GPU `extra_windows`, `penetrate`, `std_error`, and `pileup_dead_time_us` scoring (falls back automatically to multi-core CPU for CPU-only modes such as `listmode`, `czt`, or specialized pinhole/Jaszczak geometries). |
+| `--gpu` | — | `bool` | `false` | Execute on the GPU via `wgpu` (Vulkan / Metal / DX12), including native GPU 4D `extra_windows`, `penetrate`, `std_error`, and `pileup_dead_time_us` scoring (falls back automatically to multi-core CPU for CPU-only modes such as `listmode`, `czt`, `collim_forced_sigma_pix`, `pix_spectra`, `luke_num_bins`, or specialized pinhole/Jaszczak geometries). |
 
 ---
 
@@ -153,17 +153,21 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `kev_per_channel` | `f64` | `0.5` | Energy bin width in keV/channel. |
 | `energy_window_low_kev` | `f64` | `126.0` | Primary photopeak window lower bound (keV). |
 | `energy_window_high_kev` | `f64` | `154.0` | Primary photopeak window upper bound (keV). |
-| `extra_windows` | `Array<Table>` | `[]` | Optional list of additional energy windows (`{ lower_kev, upper_kev, scatter_flag }`) for multi-window scatter scoring. Each window writes `window_N_total.nii.gz` and `window_N_scatter.nii.gz`. |
-| `listmode` | `bool` | `false` | Write event-by-event list-mode output (`listmode.csv`). |
+| `extra_windows` | `Array<Table>` | `[]` | Optional list of additional energy windows (`{ lower_kev, upper_kev, scatter_flag }`) for 4D multi-window SPECT scatter scoring. Each window writes 3D `(num_projections, matrix_j, matrix_i)` volumes `window_N_total.nii.gz` and `window_N_scatter.nii.gz` (plus `window_N_primary.nii.gz` when `scatter_flag > 0`). |
+| `listmode` | `bool` | `false` | Write streaming event-by-event list-mode output (`listmode.csv`). |
+| `listmode_full_spectrum` | `bool` | `false` | When `listmode = true`, record events across the full energy spectrum instead of gating inside `[energy_window_low_kev, energy_window_high_kev]`. |
 | `std_error` | `bool` | `false` | Write pixel-wise Monte Carlo standard error volume (`std_error.nii.gz`, supported natively on both CPU and `--gpu`). |
 | `penetrate` | `bool` | `false` | Write geometric / septal-penetration / septal-scatter split volumes (`penetrate_geom.nii.gz`, `penetrate_pen.nii.gz`, `penetrate_scat.nii.gz`, supported natively on both CPU and `--gpu`). |
-| `pileup_dead_time_us` | `f64` | `0.0` | Paralyzable dead-time resolving time in microseconds (`> 0.0` reports dead-time survival fraction). |
+| `pileup_dead_time_us` | `f64` | `0.0` | Paralyzable dead-time resolving time in microseconds (`> 0.0` reports dead-time survival fraction and writes `pileup_projections.nii.gz`). |
+| `collim_forced_sigma_pix` | `f64` | `0.0` | Optional 2D FFT Gaussian collimator PSF blur $\sigma$ in pixels (`> 0.0` writes `collim_forced.nii.gz`, CPU). |
+| `pix_spectra` | `bool` | `false` | Record per-pixel pulse-height spectra cube (`pix_spectra.nii.gz` of shape `(num_energy_channels, matrix_j, matrix_i)`, CPU). |
+| `luke_num_bins` | `usize` | `0` | Radial / MBP histogram bin count (`> 0` writes `luke_radial.csv` with bin width `pixel_size_cm`, CPU). |
 
 ---
 
 ## 3. Embedded Physics Database (`data/physics.pack`)
 
-`simind-rs` compiles [data/physics.pack](file:///home/malte/Archive/simind/simind-rs/data/physics.pack) directly into the binary via `include_bytes!`. It contains:
+`simind-rs` compiles [`data/physics.pack`](../data/physics.pack) directly into the binary via `include_bytes!`. It contains:
 - **90 materials** (0.5 keV cross-section grid 0–3023.5 keV, densities, K-shell fluorescence yields/energies, incoherent $S(x,Z)$ and coherent $F(x,Z)$ tables): e.g. `h2o`, `air`, `bone`, `tissue`, `lung`, `al`, `pb`, `pb_sb2`, `w`, `nai`, `bgo`, `labr3`, `cdte`, `czt`, `pmt`.
 - **223 isotopes** (gamma & X-ray emission lines and abundances): e.g. `tc99m`, `i123`, `i131`, `in111`, `lu177`, `tl201`, `ga67`, `f18`.
 - **113 collimator presets**: e.g. `ge-legp`, `ge-lehr`, `ge-megp`, `ge-hegp`, `si-lehr`, `ph-lehr`.
@@ -194,16 +198,20 @@ Running `simind-rs sim.toml -o out/` creates:
 | `out/spectrum.csv` | CSV | Columns: `channel,energy_kev,counts` (1 row per energy channel). |
 | `out/projections.nii.gz` | NIfTI-1 (`f32`) | 3D projection stack `(num_projections, matrix_j, matrix_i)` with `pixdim` set to `pixel_size_cm * 10` mm. |
 | `out/projections.mhd` + `.raw` | MetaImage | Written when `--mhd` is passed (compatible with ITK / SimpleITK / 3D Slicer / OpenGATE). |
-| `out/window_N_total.nii.gz` & `window_N_scatter.nii.gz` | NIfTI-1 (`f32`) | Written for each entry in `[scoring].extra_windows`. |
+| `out/window_N_{total,scatter,primary}.nii.gz` | NIfTI-1 (`f32`) | 3D `(num_projections, matrix_j, matrix_i)` volumes written for each entry in `[scoring].extra_windows` (`primary` written when `scatter_flag > 0`). |
 | `out/std_error.nii.gz` | NIfTI-1 (`f32`) | Pixel-wise standard error $\sqrt{\sum w^2}$ volume when `[scoring].std_error = true` (CPU & `--gpu`). |
 | `out/penetrate_{geom,pen,scat}.nii.gz` | NIfTI-1 (`f32`) | Geometric, septal-penetration, and collimator-scatter projection components when `[scoring].penetrate = true` (CPU & `--gpu`). |
-| `out/listmode.csv` | CSV | Event-by-event detections when `[scoring].listmode = true` (CPU). |
+| `out/pileup_projections.nii.gz` | NIfTI-1 (`f32`) | Dead-time attenuated projections scaled by $e^{-R\tau}$ when `[scoring].pileup_dead_time_us > 0.0` (CPU & `--gpu`). |
+| `out/listmode.csv` | CSV | Streaming event-by-event detections when `[scoring].listmode = true` (CPU). |
+| `out/collim_forced.nii.gz` | NIfTI-1 (`f32`) | 2D FFT Gaussian PSF-convolved projections when `[scoring].collim_forced_sigma_pix > 0.0` (CPU). |
+| `out/pix_spectra.nii.gz` | NIfTI-1 (`f32`) | Per-pixel energy spectra `(num_energy_channels, matrix_j, matrix_i)` when `[scoring].pix_spectra = true` (CPU). |
+| `out/luke_radial.csv` | CSV | Radial counts histogram when `[scoring].luke_num_bins > 0` (CPU). |
 
 ---
 
 ## 6. Complete Example Configs
 
-### Example A: Analytical Tc-99m Benchmark (see [examples/simind.toml](file:///home/malte/Archive/simind/simind-rs/examples/simind.toml))
+### Example A: Analytical Tc-99m Benchmark (see [`examples/simind.toml`](../examples/simind.toml))
 
 ```toml
 [simulation]
