@@ -44,7 +44,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `cutoff_kev` | `f64` | `0.0` | Low-energy transport cutoff in keV (`0.0` tracks down to absorption). |
 | `linear_theta_sampling` | `bool` | `true` | If `true`, samples forced-detection polar angle $\theta$ linearly in $[0, \theta_{\max}]$ with weight $\frac{1}{2}\theta_{\max}\sin\theta$; if `false`, samples $\cos\theta$ uniformly in solid angle. |
 | `simulate_phantom_scatter` | `bool` | `true` | Master toggle for phantom Compton/Rayleigh scattering. |
-| `fortran_v8_compat` | `bool` | `false` | Opt-in legacy Fortran SIMIND V8.0 binary compatibility mode (`false` uses physically exact phantom and PMT scatter functions $S(x,Z)$ and form factors $F(x,Z)$; `true` reproduces upstream Fortran V8.0's un-restored `c_user_+0x364` `IMAT=3` crystal table lookup on multi-order analog continuation for exact V8.0 oracle benchmarking). |
+| `fortran_v8_compat` | `bool` | `false` | Opt-in legacy Fortran SIMIND V8.0 binary compatibility mode (`false` uses physically exact phantom and PMT scatter functions $S(x,Z)$ and unit-normalized continuous Rayleigh phase functions; `true` reproduces upstream Fortran V8.0's 31-bin `w_scattering_` $\sin(0)=0$ Rayleigh table and un-restored `c_user_+0x364` `IMAT=3` crystal table lookup on multi-order analog continuation for exact V8.0 oracle benchmarking). |
 
 ---
 
@@ -52,9 +52,9 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `kind` | `string` | `"point"` | Source geometry: `"point"`, `"ellipsoid"`, `"box"`, `"horizontal_cylinder"`, `"vertical_cylinder"`, `"voxel"`, `"jaszczak"`, `"myocardium"`, or `"transmission"`. |
-| `energy_kev` | `f64` | `140.0` | Monoenergetic emission energy in keV (used when `isotope` is omitted). |
-| `isotope` | `string?` | *(none)* | Optional isotope name resolved from `physics.pack` (case-insensitive, e.g. `"tc99m"`, `"i131"`, `"i123"`, `"in111"`, `"lu177"`). When set, energies and abundances are sampled from the isotope decay table. |
+| `kind` | `string` | `"point"` | Source geometry (strictly validated): `"point"`, `"ellipsoid"`, `"box"`, `"horizontal_cylinder"`, `"vertical_cylinder"`, `"voxel"`, `"jaszczak"`, `"myocardium"`, or `"transmission"` (camera-mounted gantry-frame sheet/line source). |
+| `energy_kev` | `f64` | `140.0` | Monoenergetic emission energy in keV (used when `isotope` is omitted, or to set the beam energy when `kind = "transmission"`). |
+| `isotope` | `string?` | *(none)* | Optional isotope name resolved from `physics.pack` (case-insensitive, e.g. `"tc99m"`, `"i131"`, `"i123"`, `"in111"`, `"lu177"`). When set, energies and total decay yield are sampled from the `.isd` table, negative percentage energy windows center on the primary emission peak, and `energy_resolution_fwhm_pct` remains calibrated at `140.5 keV` (`reaini_`). |
 | `activity_mbq` | `f64` | `1.0` | Total source activity in MBq (used to normalize count rates and sensitivity in `cps/MBq`). |
 | `photons_per_decay` | `f64` | `1.0` | Photon emission yield per decay ($\gamma$, e.g. `0.879` for Tc-99m 140 keV). Overridden automatically when `isotope` is set. |
 | `half_dims_cm` | `[f64; 3]` | `[0.0, 0.0, 0.0]` | Half-dimensions `[hx, hy, hz]` in cm for analytical extended sources (`ellipsoid`, `box`, cylinders). |
@@ -82,8 +82,8 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `preset` | `string?` | `"ge-legp"` | Collimator preset code from `physics.pack` (case-insensitive, e.g. `"ge-legp"`, `"ge-lehr"`, `"ge-megp"`, `"ge-hegp"`). Populates hole size, septa, length, and hole shape; any explicit field below overrides the preset. |
-| `mode` | `string` | `"analytical"` | Transport model: `"analytical"`, `"monte_carlo"` (Woodcock septa + penetration + K-X-rays), `"dual"`, `"pinhole"`, `"fan_beam"`, `"slit_slat"`, or `"none"`. |
+| `preset` | `string?` | `"ge-legp"` | Collimator preset code from `physics.pack` (case-insensitive, e.g. `"ge-legp"`, `"ge-lehr"`, `"ge-megp"`, `"ge-hegp"`, or `"none"` to disable preset geometry). Populates hole size, septa, length, and hole shape; any explicit field below overrides the preset. |
+| `mode` | `string` | `"analytical"` | Transport model (strictly validated): `"analytical"`, `"monte_carlo"` (Woodcock septa + penetration + K-X-rays), `"dual"` (Anger oblique-chord energy cutoff), `"pinhole"`, `"fan_beam"`, `"converging"`, `"diverging"`, `"slit_slat"`, or `"none"`. |
 | `material` | `string` | `"pb_sb2"` | Septal material from `physics.pack` (used in `"monte_carlo"` and `"dual"` modes, e.g. `"pb_sb2"`, `"pb"`, `"w"`). |
 | `gap_cm` | `f64` | `0.0` | Air gap between collimator exit face and crystal entrance face (cm). |
 | `hole_x_cm` | `f64?` | *(from preset)* | Hole diameter / flat-to-flat size in X (cm). |
@@ -119,8 +119,12 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `simulate_xrays` | `bool` | `false` | Enable characteristic K-shell fluorescence X-ray emission in the crystal. |
 | `simulate_resolution` | `bool` | `true` | Apply Gaussian energy resolution and intrinsic spatial resolution blurring. |
 | `forced_interaction` | `bool` | `false` | Force the photon's first interaction to occur inside the crystal (variance reduction). |
-| `energy_resolution_fwhm_pct` | `f64` | `8.8` | Energy resolution FWHM (%) at the reference emission energy (used when `energy_res_model.model_id == 0`). |
+| `energy_resolution_fwhm_pct` | `f64` | `8.8` | Energy resolution FWHM (%) at `140.5 keV` in isotope mode or `abs(energy_kev)` in monoenergetic mode (used when `energy_res_model.model_id == 0`). |
 | `intrinsic_spatial_fwhm_cm` | `f64` | `0.34` | Intrinsic 2D spatial resolution FWHM on the crystal face (cm). |
+| `czt_pixel_pitch_cm` | `f64` | `0.246` | Solid-state CZT anode pixel pitch in cm (used when `model = "czt"`). |
+| `czt_electron_mpath_cm` | `f64` | `5.0` | CZT electron mean drift length $\lambda_e = \mu_e \tau_e E$ in cm for Hecht charge-induction modeling (`model = "czt"`). |
+| `czt_hole_mpath_cm` | `f64` | `0.5` | CZT hole mean drift length $\lambda_h = \mu_h \tau_h E$ in cm for Hecht tailing (`model = "czt"`). |
+| `czt_fwhm_electronic_kev` | `f64` | `3.0` | CZT baseline electronic readout noise FWHM in keV, combined in quadrature with Fano carrier-generation variance when `simulate_resolution = true` (`model = "czt"`). |
 
 #### `[detector.energy_res_model]` (Optional Parametric Energy Resolution)
 
@@ -181,8 +185,8 @@ Pass `--physics-pack /path/to/custom.pack` on the CLI to override the embedded d
 ## 4. Voxel Input Conventions (NIfTI-1)
 
 When `phantom.kind = "voxel"` or `source.kind = "voxel"`:
-- Supported file types: uncompressed `.nii` and gzip-compressed `.nii.gz` (little-endian NIfTI-1, datatypes `u8`, `i16`, `f32`, `f64`, with `scl_slope` / `scl_inter` applied automatically).
-- Voxel spacing is read from NIfTI `pixdim[1..=3]` (mm) and converted automatically to **cm**.
+- Supported file types: uncompressed `.nii` and gzip-compressed `.nii.gz` (little-endian NIfTI-1, datatypes `u8`, `i16`, `f32`, `f64`, with `scl_slope` / `scl_inter` applied automatically and strict validation rejecting non-positive dimensions/spacings or `NaN`/`Inf` voxels).
+- Voxel spacing is read from NIfTI `pixdim[1..=3]` (`[dx, dy, dz]` in mm) and mapped to SIMIND's `(nz, ny, nx)` volume axes (`(dz, dx, dy)` in **cm**) so anisotropic CT/SPECT volumes preserve exact physical dimensions along every axis.
 - Volume center is placed at the phantom origin `(0, 0, 0)`.
 - **Density volumes** (`phantom.file`): voxel values represent mass density in **`g/cm^3`** (e.g. `0.0` = air, `1.0` = water/soft tissue, `> 1.17` = `secondary_material` if configured).
 - **Activity volumes** (`source.file`): non-negative relative emission weights (normalized automatically into a 3D CDF).
