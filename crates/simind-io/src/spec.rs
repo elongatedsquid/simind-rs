@@ -31,6 +31,8 @@ pub struct SimulationSection {
     pub cutoff_kev: f64,
     pub linear_theta_sampling: bool,
     pub simulate_phantom_scatter: bool,
+    /// Optional opt-in Fortran SIMIND V8.0 binary compatibility mode (`false` by default).
+    pub fortran_v8_compat: bool,
 }
 
 impl Default for SimulationSection {
@@ -42,6 +44,7 @@ impl Default for SimulationSection {
             cutoff_kev: 0.0,
             linear_theta_sampling: true,
             simulate_phantom_scatter: true,
+            fortran_v8_compat: false,
         }
     }
 }
@@ -373,6 +376,7 @@ impl SimSpec {
             linear_theta_sampling: self.simulation.linear_theta_sampling,
             xrays_crystal: self.detector.simulate_xrays,
             default_collimator_material: self.collimator.material.clone(),
+            fortran_v8_compat: self.simulation.fortran_v8_compat,
             ..IniConfig::default()
         };
 

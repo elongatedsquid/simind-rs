@@ -910,6 +910,9 @@ impl GpuEngine {
         if has_bs {
             flags |= 1024;
         }
+        if ini.fortran_v8_compat {
+            flags |= 2048;
+        }
 
         let workgroup_size = 256_u32;
         let num_workgroups = select_workgroups(nr_proj, total_hist_u32);

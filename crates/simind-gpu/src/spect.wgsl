@@ -1383,13 +1383,17 @@ fn transport_backscatter(
     z_front: f32,
     rng: ptr<function, vec4<u32>>,
 ) -> bool {
+    if cfg.bs_thickness <= 0.0 || cfg.max_bs_scatter == 0u {
+        return false;
+    }
     let z_back = z_front + cfg.bs_thickness;
+    let bs_scat_mat = select(3u, 2u, (cfg.flags & 2048u) != 0u);
     var p = *pos;
     var d = *dir;
     var e = *energy;
     var scatters = 0u;
     for (var step_i = 0u; step_i < 64u; step_i = step_i + 1u) {
-        if e <= cfg.cutoff_kev || scatters > cfg.max_bs_scatter {
+        if e <= cfg.cutoff_kev {
             return false;
         }
         let cs = lookup_cs(e, cfg.bs_lut_off, cfg.bs_lut_len);
@@ -1401,6 +1405,9 @@ fn transport_backscatter(
         if next_z <= z_front && d.z < 0.0 {
             let dz = z_front - p.z;
             p = p + d * (dz / d.z);
+            if !inside_aperture(p.x, p.y) {
+                return false;
+            }
             *pos = p;
             *dir = d;
             *energy = e;
@@ -1409,17 +1416,23 @@ fn transport_backscatter(
         if next_z >= z_back && d.z > 0.0 {
             return false;
         }
+        if scatters >= cfg.max_bs_scatter {
+            return false;
+        }
         p = p + d * step;
+        if !inside_aperture(p.x, p.y) {
+            return false;
+        }
         let r = rng_f32(rng) * cs.total;
         if r < cs.photo {
             return false;
         } else if r < cs.photo + cs.compton {
-            let ce = compton_scatter(e, 3u, rng);
+            let ce = compton_scatter(e, bs_scat_mat, rng);
             e = ce.y;
             d = rotate_dir(d, ce.x, TAU * rng_f32(rng));
             scatters += 1u;
         } else if r < cs.photo + cs.compton + cs.rayleigh {
-            let cos_t = rayleigh_scatter(e, 3u, rng);
+            let cos_t = rayleigh_scatter(e, bs_scat_mat, rng);
             d = rotate_dir(d, cos_t, TAU * rng_f32(rng));
             scatters += 1u;
         } else {
@@ -2133,13 +2146,12 @@ fn main(
 
             // 2b. Continue analog photon
             if order < cfg.max_scatter {
+                let mat_sf = select(select(0u, 1u, is_bone), 2u, (cfg.flags & 2048u) != 0u);
                 if is_compton {
-                    let mat_sf = select(0u, 1u, is_bone);
                     let ce = compton_scatter(a_e, mat_sf, &rng);
                     a_e = ce.y;
                     a_dir = rotate_dir(a_dir, ce.x, TAU * rng_f32(&rng));
                 } else {
-                    let mat_sf = select(0u, 1u, is_bone);
                     let cos_t_r = rayleigh_scatter(a_e, mat_sf, &rng);
                     a_dir = rotate_dir(a_dir, cos_t_r, TAU * rng_f32(&rng));
                 }

@@ -44,6 +44,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `cutoff_kev` | `f64` | `0.0` | Low-energy transport cutoff in keV (`0.0` tracks down to absorption). |
 | `linear_theta_sampling` | `bool` | `true` | If `true`, samples forced-detection polar angle $\theta$ linearly in $[0, \theta_{\max}]$ with weight $\frac{1}{2}\theta_{\max}\sin\theta$; if `false`, samples $\cos\theta$ uniformly in solid angle. |
 | `simulate_phantom_scatter` | `bool` | `true` | Master toggle for phantom Compton/Rayleigh scattering. |
+| `fortran_v8_compat` | `bool` | `false` | Opt-in legacy Fortran SIMIND V8.0 binary compatibility mode (`false` uses physically exact phantom and PMT scatter functions $S(x,Z)$ and form factors $F(x,Z)$; `true` reproduces upstream Fortran V8.0's un-restored `c_user_+0x364` `IMAT=3` crystal table lookup on multi-order analog continuation for exact V8.0 oracle benchmarking). |
 
 ---
 

@@ -503,6 +503,10 @@ pub struct IniConfig {
     pub czt_cloud_samples: usize,
     pub source_code_map_resample: i32,
     pub write_mhd_header: bool,
+    /// Opt-in legacy Fortran SIMIND V8.0 binary compatibility mode (`false` by default).
+    /// When `true`, reproduces Fortran SIMIND V8.0's un-restored `c_user_+0x364` (`IMAT = 3`)
+    /// crystal scatter-function/form-factor lookup during multi-order phantom and PMT analog scattering.
+    pub fortran_v8_compat: bool,
 }
 
 impl Default for IniConfig {
@@ -549,6 +553,7 @@ impl Default for IniConfig {
             czt_cloud_samples: 20,
             source_code_map_resample: 0,
             write_mhd_header: true,
+            fortran_v8_compat: false,
         }
     }
 }

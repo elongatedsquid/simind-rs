@@ -1,6 +1,6 @@
 //! Scintillation crystal transport, energy resolution, and spatial blurring (`crystal_`).
 
-use crate::backscatter::transport_backscatter;
+use crate::backscatter::transport_backscatter_bounded;
 use glam::{DVec3, Vec3};
 use simind_core::{
     fast_exp, fast_exp_f32, fast_ln, fast_ln_f32, CrossSectionTable, EnergyResModel, IniConfig,
@@ -53,6 +53,7 @@ pub struct ScintillationDetector {
     pub crystal_exclude_mask: u8,
     pub backscatter_exclude_mask: u8,
     pub max_scatter_backscatter: u32,
+    pub fortran_v8_compat: bool,
 }
 
 impl ScintillationDetector {
@@ -101,6 +102,7 @@ impl ScintillationDetector {
             crystal_exclude_mask: ini.exclude_interactions[3],
             backscatter_exclude_mask: ini.exclude_interactions[4],
             max_scatter_backscatter: ini.max_scatter_backscatter,
+            fortran_v8_compat: ini.fortran_v8_compat,
         }
     }
 
@@ -235,18 +237,24 @@ impl ScintillationDetector {
                 {
                     let dz = z_back - photon.pos.z;
                     photon.advance(dz / photon.dir.z);
+                    let bs_scat = if self.fortran_v8_compat {
+                        crystal_table
+                    } else {
+                        bs_table
+                    };
                     if self.inside_aperture(photon.pos.x, photon.pos.y)
-                        && transport_backscatter(
+                        && transport_backscatter_bounded(
                             photon,
                             z_back,
                             self.backscatter_thickness_cm,
                             bs_table,
+                            bs_scat,
                             self.backscatter_exclude_mask,
                             self.max_scatter_backscatter,
                             self.cutoff_kev,
+                            |x, y| self.inside_aperture(x, y),
                             rng,
                         )
-                        && self.inside_aperture(photon.pos.x, photon.pos.y)
                     {
                         continue;
                     }
@@ -478,6 +486,7 @@ impl ScintillationDetector {
                         &mut weight,
                         self.z_front_cm + self.thickness_z_cm,
                         bs_table,
+                        crystal_table,
                         rng,
                     ) {
                         pos = pos64.as_vec3();
@@ -581,23 +590,30 @@ impl ScintillationDetector {
         weight: &mut f64,
         z_back: f64,
         bs_table: &CrossSectionTable,
+        crystal_table: &CrossSectionTable,
         rng: &mut R,
     ) -> bool {
         let mut tmp = Photon::new(*pos, *dir, *energy_kev, *weight);
         let dz = z_back - tmp.pos.z;
         tmp.advance(dz / tmp.dir.z);
+        let bs_scat = if self.fortran_v8_compat {
+            crystal_table
+        } else {
+            bs_table
+        };
         if self.inside_aperture(tmp.pos.x, tmp.pos.y)
-            && transport_backscatter(
+            && transport_backscatter_bounded(
                 &mut tmp,
                 z_back,
                 self.backscatter_thickness_cm,
                 bs_table,
+                bs_scat,
                 self.backscatter_exclude_mask,
                 self.max_scatter_backscatter,
                 self.cutoff_kev,
+                |x, y| self.inside_aperture(x, y),
                 rng,
             )
-            && self.inside_aperture(tmp.pos.x, tmp.pos.y)
         {
             *pos = tmp.pos;
             *dir = tmp.dir;

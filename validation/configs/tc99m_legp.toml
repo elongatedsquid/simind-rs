@@ -7,6 +7,9 @@ max_scatter_orders = 3
 cutoff_kev = 0.0
 linear_theta_sampling = true
 simulate_phantom_scatter = true
+# Reproduce upstream Fortran SIMIND V8.0's un-restored c_user_+0x364 (IMAT = 3) scatter-function
+# lookup on multi-order analog continuation so oracle regression checks match the V8.0 binary.
+fortran_v8_compat = true
 
 [source]
 kind = "point"

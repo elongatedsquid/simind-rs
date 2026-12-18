@@ -816,3 +816,96 @@ fn gpu_exclude_masks_low_weight_lds_overflow_exterior_and_zero_guards() -> TestR
 
     Ok(())
 }
+
+#[test]
+fn fortran_v8_compat_flag_matches_cpu_and_gpu_and_defaults_to_physical_phantom() -> TestResult {
+    let db = PhysicsDatabase::embedded()?;
+    assert!(!simind_core::IniConfig::default().fortran_v8_compat);
+
+    let toml_phys = r#"
+[simulation]
+histories = 400_000
+max_scatter_orders = 3
+[source]
+kind = "point"
+energy_kev = 140.0
+photons_per_decay = 0.879
+[phantom]
+kind = "horizontal_cylinder"
+material = "h2o"
+half_dims_cm = [8.32, 11.0, 11.0]
+[collimator]
+preset = "ge-legp"
+mode = "analytical"
+[detector]
+crystal = "nai"
+thickness_cm = 0.953
+distance_cm = 25.0
+"#;
+    let spec_phys = simind_io::SimSpec::from_toml_str(toml_phys, "phys.toml")?;
+    assert!(!spec_phys.simulation.fortran_v8_compat);
+    let (cfg_phys, ini_phys, eres_phys, wins_phys) = spec_phys.to_engine_configs(&db)?;
+    assert!(!ini_phys.fortran_v8_compat);
+
+    let spec_v8 = simind_io::SimSpec::from_toml_str(
+        &toml_phys.replace("max_scatter_orders = 3", "max_scatter_orders = 3\nfortran_v8_compat = true"),
+        "v8.toml",
+    )?;
+    assert!(spec_v8.simulation.fortran_v8_compat);
+    let (cfg_v8, ini_v8, eres_v8, wins_v8) = spec_v8.to_engine_configs(&db)?;
+    assert!(ini_v8.fortran_v8_compat);
+
+    let build_ctx = |cfg: simind_core::SimConfig,
+                     ini: simind_core::IniConfig,
+                     eres: simind_core::EnergyResModel,
+                     wins: Vec<EnergyWindow>|
+     -> Result<Arc<SimulationContext>, Box<dyn Error>> {
+        let mut ctx = SimulationContext::new(
+            cfg,
+            ini,
+            db.material("h2o")?,
+            db.material("nai")?,
+            None,
+            Some(db.material("pmt")?),
+            eres,
+        );
+        ctx.energy_windows = wins;
+        Ok(Arc::new(ctx))
+    };
+
+    let ctx_phys = build_ctx(cfg_phys, ini_phys, eres_phys, wins_phys)?;
+    let ctx_v8 = build_ctx(cfg_v8, ini_v8, eres_v8, wins_v8)?;
+
+    let cpu_opts = test_opts(42, Some(800_000));
+    let out_cpu_phys = run_simulation(&ctx_phys, &cpu_opts);
+    let out_cpu_v8 = run_simulation(&ctx_v8, &cpu_opts);
+
+    // Physical H2O S(x,Z) permits more forward 126..140 keV multi-scatter than Fortran V8.0's IMAT=3 NaI S(x,Z)
+    assert!(
+        out_cpu_phys.summary.sensitivity_cps_mbq > out_cpu_v8.summary.sensitivity_cps_mbq + 0.15,
+        "expected physical H2O sensitivity ({}) > Fortran V8 IMAT=3 compat ({})",
+        out_cpu_phys.summary.sensitivity_cps_mbq,
+        out_cpu_v8.summary.sensitivity_cps_mbq
+    );
+    assert!(
+        out_cpu_v8.summary.scatter_order_pct[0] > out_cpu_phys.summary.scatter_order_pct[0] + 0.8,
+        "expected V8 IMAT=3 Order-1 share ({:.2}%) > physical H2O ({:.2}%)",
+        out_cpu_v8.summary.scatter_order_pct[0],
+        out_cpu_phys.summary.scatter_order_pct[0]
+    );
+
+    if let Ok(gpu) = GpuEngine::new() {
+        let gpu_opts = test_opts(142, Some(2_000_000));
+        let out_gpu_v8 = gpu.run_simulation(&ctx_v8, &gpu_opts)?;
+        let rel = (out_gpu_v8.summary.sensitivity_cps_mbq - out_cpu_v8.summary.sensitivity_cps_mbq)
+            .abs()
+            / out_cpu_v8.summary.sensitivity_cps_mbq;
+        assert!(
+            rel < 0.015,
+            "GPU vs CPU V8 compat sensitivity mismatch: GPU={} vs CPU={}",
+            out_gpu_v8.summary.sensitivity_cps_mbq,
+            out_cpu_v8.summary.sensitivity_cps_mbq
+        );
+    }
+    Ok(())
+}

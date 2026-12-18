@@ -857,13 +857,18 @@ fn simulate_chunk<R: SimRng>(
 
             // 2b. Continue analog photon to next scatter order
             if order < max_scatter {
+                let analog_scat_tbl = if ini.fortran_v8_compat {
+                    &ctx.crystal_table
+                } else {
+                    active_tbl
+                };
                 if is_compton {
                     let (cos_t, new_e, c_phi, s_phi) =
-                        compton_scatter_trig(analog.energy_kev, active_tbl, rng);
+                        compton_scatter_trig(analog.energy_kev, analog_scat_tbl, rng);
                     analog.energy_kev = new_e;
                     analog.dir = rotate_direction_trig(analog.dir, cos_t, c_phi, s_phi);
                 } else {
-                    let cos_t = rayleigh_scatter(analog.energy_kev, active_tbl, rng);
+                    let cos_t = rayleigh_scatter(analog.energy_kev, analog_scat_tbl, rng);
                     let (c_phi, s_phi) = rng.unit_circle();
                     analog.dir = rotate_direction_trig(analog.dir, cos_t, c_phi, s_phi);
                 }
@@ -934,6 +939,11 @@ fn simulate_chunk_analytical<R: SimRng>(
 ) {
     let phantom_table = &ctx.phantom_table;
     let crystal_table = &ctx.crystal_table;
+    let analog_scat_table = if ctx.ini.fortran_v8_compat {
+        crystal_table
+    } else {
+        phantom_table
+    };
     let bs_table = ctx.backscatter_table.as_ref();
     let detector = &ctx.detector;
     let kn_4pi = kn_inv_4pi_lut();
@@ -1194,12 +1204,12 @@ fn simulate_chunk_analytical<R: SimRng>(
                         if order < max_scatter {
                             if is_compton {
                                 let (cos_t, new_e, c_phi, s_phi) =
-                                    compton_scatter_trig_f32(analog_e, phantom_table, kn_cdf, rng);
+                                    compton_scatter_trig_f32(analog_e, analog_scat_table, kn_cdf, rng);
                                 analog_e = new_e;
                                 analog_dir = rotate_direction_trig_f32(analog_dir, cos_t, c_phi, s_phi);
                             } else {
                                 let cos_t =
-                                    rayleigh_scatter(f64::from(analog_e), phantom_table, rng) as f32;
+                                    rayleigh_scatter(f64::from(analog_e), analog_scat_table, rng) as f32;
                                 let (_, c_phi, s_phi) = rng.uniform_and_unit_circle_f32();
                                 analog_dir = rotate_direction_trig_f32(analog_dir, cos_t, c_phi, s_phi);
                             }
@@ -1379,11 +1389,11 @@ fn simulate_chunk_analytical<R: SimRng>(
             if order < max_scatter {
                 if is_compton {
                     let (cos_t, new_e, c_phi, s_phi) =
-                        compton_scatter_trig_lut(analog_e, phantom_table, kn_cdf, rng);
+                        compton_scatter_trig_lut(analog_e, analog_scat_table, kn_cdf, rng);
                     analog_e = new_e;
                     analog_dir = rotate_direction_trig(analog_dir, cos_t, c_phi, s_phi);
                 } else {
-                    let cos_t = rayleigh_scatter(analog_e, phantom_table, rng);
+                    let cos_t = rayleigh_scatter(analog_e, analog_scat_table, rng);
                     let (c_phi, s_phi) = rng.unit_circle();
                     analog_dir = rotate_direction_trig(analog_dir, cos_t, c_phi, s_phi);
                 }
