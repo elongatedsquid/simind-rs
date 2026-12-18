@@ -68,12 +68,18 @@ impl ScintillationDetector {
             0.0
         };
         let spatial_sigma_cm = fwhm_spatial_cm * FWHM_TO_SIGMA;
+        let cover_offset_cm = if cfg.flags.simulate_cover() {
+            p.cover_thickness_cm().max(0.0)
+        } else {
+            0.0
+        };
         let z_front_cm = if cfg.flags.use_collimator() {
             p.distance_to_detector_cm()
                 + p.collimator_thickness_cm()
                 + p.collimator_to_detector_gap_cm()
+                + cover_offset_cm
         } else {
-            p.distance_to_detector_cm()
+            p.distance_to_detector_cm() + cover_offset_cm
         };
         Self {
             z_front_cm,
@@ -135,43 +141,90 @@ impl ScintillationDetector {
         always_blur_xy: bool,
         rng: &mut R,
     ) -> Option<DetectionOutcome> {
-        if !self.inside_aperture(photon.pos.x, photon.pos.y) || photon.dir.z <= 0.0 {
+        if !self.inside_aperture(photon.pos.x, photon.pos.y)
+            || photon.dir.z <= 0.0
+            || photon.energy_kev <= self.cutoff_kev
+            || photon.weight <= 0.0
+        {
             return None;
         }
 
         let z_front = self.z_front_cm;
         let z_back = z_front + self.thickness_z_cm;
+        let use_bs = self.simulate_backscatter && backscatter_table.is_some();
         let mut first_step = true;
+        let mut pending_annihilation: Option<(DVec3, DVec3)> = None;
 
         for _ in 0..64 {
-            if photon.energy_kev <= self.cutoff_kev || photon.weight <= 0.0 {
+            if photon.weight <= 0.0 {
+                break;
+            }
+            if photon.energy_kev <= self.cutoff_kev {
+                if photon.energy_kev > 0.0 {
+                    photon.deposit_energy(photon.energy_kev);
+                    photon.energy_kev = 0.0;
+                }
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
                 break;
             }
             let cs = crystal_table.lookup(photon.energy_kev, self.crystal_exclude_mask);
             if cs.total <= 0.0 {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
                 break;
             }
 
             let step = if first_step && self.forced_interaction {
-                // Forced first interaction in crystal (Flag 13):
-                // Path to back face along current ray
+                first_step = false;
                 let max_path = (z_back - photon.pos.z) / photon.dir.z;
+                if max_path <= 0.0 {
+                    break;
+                }
                 let p_interact = 1.0 - fast_exp(-cs.total * max_path);
                 if p_interact <= 0.0 {
                     break;
                 }
-                photon.weight *= p_interact;
-                let u = rng.uniform();
-                -fast_ln((1.0 - u * p_interact).max(1.0e-30)) * cs.inv_total
+                if use_bs && p_interact < 1.0 - 1.0e-9 {
+                    // Unbiased importance-sampled split between first-pass crystal interaction
+                    // (prob q) and uncollided transmission into the backscatter slab (prob 1 - q).
+                    let q = p_interact.clamp(0.5, 0.9);
+                    if rng.uniform() < q {
+                        photon.weight *= p_interact / q;
+                        let u = rng.uniform();
+                        -fast_ln((1.0 - u * p_interact).max(1.0e-30)) * cs.inv_total
+                    } else {
+                        photon.weight *= (1.0 - p_interact) / (1.0 - q);
+                        max_path + 1.0e-5
+                    }
+                } else {
+                    photon.weight *= p_interact;
+                    let u = rng.uniform();
+                    -fast_ln((1.0 - u * p_interact).max(1.0e-30)) * cs.inv_total
+                }
             } else {
+                first_step = false;
                 -fast_ln(rng.uniform().max(1.0e-30)) * cs.inv_total
             };
-            first_step = false;
 
             let next_pos = photon.pos + photon.dir * step;
 
             // Escaped out front of crystal
             if next_pos.z < z_front {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
                 break;
             }
             // Escaped out back of crystal -> optional backscatter compartment
@@ -198,10 +251,22 @@ impl ScintillationDetector {
                         continue;
                     }
                 }
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
                 break;
             }
             // Escaped laterally
             if !self.inside_aperture(next_pos.x, next_pos.y) {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
                 break;
             }
 
@@ -220,6 +285,12 @@ impl ScintillationDetector {
                     }
                     photon.deposit_energy(photon.energy_kev);
                     photon.energy_kev = 0.0;
+                    if let Some((p2, d2)) = pending_annihilation.take() {
+                        photon.pos = p2;
+                        photon.dir = d2;
+                        photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                        continue;
+                    }
                     break;
                 }
                 InteractionKind::Compton => {
@@ -235,11 +306,18 @@ impl ScintillationDetector {
                     photon.dir = rotate_direction_trig(photon.dir, cos_t, c_phi, s_phi);
                 }
                 InteractionKind::PairProduction => {
-                    let (dep, dir) = pair_production_photon(photon.energy_kev, rng);
-                    photon.deposit_energy(dep);
-                    // Track one 511 keV annihilation photon (classic SIMIND parbil_ approximation)
-                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
-                    photon.dir = dir;
+                    if photon.energy_kev >= 2.0 * ELECTRON_REST_MASS_KEV {
+                        let (dep, dir1) = pair_production_photon(photon.energy_kev, rng);
+                        photon.deposit_energy(dep);
+                        // Track both collinear 511 keV annihilation photons (parbil_ USA..ZSA)
+                        pending_annihilation = Some((photon.pos, -dir1));
+                        photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                        photon.dir = dir1;
+                    } else {
+                        photon.deposit_energy(photon.energy_kev);
+                        photon.energy_kev = 0.0;
+                        break;
+                    }
                 }
             }
         }
@@ -302,6 +380,13 @@ impl ScintillationDetector {
         let mut dir = dir_in.as_vec3();
         let mut energy_kev = energy_in as f32;
         let cutoff = self.cutoff_kev as f32;
+        if !self.inside_aperture_f32(pos.x, pos.y)
+            || dir.z <= 0.0
+            || energy_kev <= cutoff
+            || weight <= 0.0
+        {
+            return None;
+        }
         let z_front = self.z_front_cm as f32;
         let z_back = (self.z_front_cm + self.thickness_z_cm) as f32;
         let use_bs = self.simulate_backscatter && backscatter_table.is_some();
@@ -309,33 +394,73 @@ impl ScintillationDetector {
         let mut forced_first = self.forced_interaction;
         let mut deposited = 0.0_f32;
         let mut centroid_sum = Vec3::ZERO;
-        let mut interactions = 0_u32;
+        let mut pending_annihilation: Option<(Vec3, Vec3)> = None;
 
         for _ in 0..64 {
-            if energy_kev <= cutoff || weight <= 0.0 {
+            if weight <= 0.0 {
+                break;
+            }
+            if energy_kev <= cutoff {
+                if energy_kev > 0.0 {
+                    deposited += energy_kev;
+                    centroid_sum += pos * energy_kev;
+                }
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    pos = p2;
+                    dir = d2;
+                    energy_kev = ELECTRON_REST_MASS_KEV as f32;
+                    continue;
+                }
                 break;
             }
             let cs = crystal_table.lookup_unmasked_f32(energy_kev);
             if cs.total <= 0.0 {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    pos = p2;
+                    dir = d2;
+                    energy_kev = ELECTRON_REST_MASS_KEV as f32;
+                    continue;
+                }
                 break;
             }
 
             let step = if forced_first {
                 forced_first = false;
-                let max_path = (self.thickness_z_cm * inv_dir_z) as f32;
+                let max_path = (z_back - pos.z) * (inv_dir_z as f32);
+                if max_path <= 0.0 {
+                    break;
+                }
                 let p_interact = 1.0_f32 - fast_exp_f32(-cs.total * max_path);
                 if p_interact <= 0.0 {
                     break;
                 }
-                weight *= f64::from(p_interact);
-                -fast_ln_f32((1.0_f32 - rng.uniform_f32() * p_interact).max(1.0e-30_f32))
-                    * cs.inv_total
+                if use_bs && p_interact < 1.0_f32 - 1.0e-6_f32 {
+                    let q = p_interact.clamp(0.5_f32, 0.9_f32);
+                    if rng.uniform_f32() < q {
+                        weight *= f64::from(p_interact / q);
+                        -fast_ln_f32((1.0_f32 - rng.uniform_f32() * p_interact).max(1.0e-30_f32))
+                            * cs.inv_total
+                    } else {
+                        weight *= f64::from((1.0_f32 - p_interact) / (1.0_f32 - q));
+                        max_path + 1.0e-4_f32
+                    }
+                } else {
+                    weight *= f64::from(p_interact);
+                    -fast_ln_f32((1.0_f32 - rng.uniform_f32() * p_interact).max(1.0e-30_f32))
+                        * cs.inv_total
+                }
             } else {
                 -fast_ln_f32(rng.uniform_f32().max(1.0e-30_f32)) * cs.inv_total
             };
 
             let next_pos = pos + dir * step;
             if next_pos.z < z_front {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    pos = p2;
+                    dir = d2;
+                    energy_kev = ELECTRON_REST_MASS_KEV as f32;
+                    continue;
+                }
                 break;
             }
             if next_pos.z > z_back {
@@ -361,9 +486,21 @@ impl ScintillationDetector {
                         continue;
                     }
                 }
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    pos = p2;
+                    dir = d2;
+                    energy_kev = ELECTRON_REST_MASS_KEV as f32;
+                    continue;
+                }
                 break;
             }
             if !self.inside_aperture_f32(next_pos.x, next_pos.y) {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    pos = p2;
+                    dir = d2;
+                    energy_kev = ELECTRON_REST_MASS_KEV as f32;
+                    continue;
+                }
                 break;
             }
             pos = next_pos;
@@ -377,14 +514,18 @@ impl ScintillationDetector {
                     let dep = energy_kev - ex;
                     deposited += dep;
                     centroid_sum += pos * dep;
-                    interactions += 1;
                     energy_kev = ex;
                     dir = sample_isotropic(rng).as_vec3();
                     continue;
                 }
                 deposited += energy_kev;
                 centroid_sum += pos * energy_kev;
-                interactions += 1;
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    pos = p2;
+                    dir = d2;
+                    energy_kev = ELECTRON_REST_MASS_KEV as f32;
+                    continue;
+                }
                 break;
             } else if r < cs.photo + cs.compton {
                 let (cos_t, new_e, c_phi, s_phi) =
@@ -392,32 +533,32 @@ impl ScintillationDetector {
                 let dep = energy_kev - new_e;
                 deposited += dep;
                 centroid_sum += pos * dep;
-                interactions += 1;
                 energy_kev = new_e;
                 dir = rotate_direction_trig_f32(dir, cos_t, c_phi, s_phi);
             } else if r < cs.photo + cs.compton + cs.coherent {
                 let cos_t = rayleigh_scatter(f64::from(energy_kev), crystal_table, rng) as f32;
                 let (_, c_phi, s_phi) = rng.uniform_and_unit_circle_f32();
                 dir = rotate_direction_trig_f32(dir, cos_t, c_phi, s_phi);
-            } else {
-                let (dep, new_dir) = pair_production_photon(f64::from(energy_kev), rng);
+            } else if energy_kev >= (2.0 * ELECTRON_REST_MASS_KEV) as f32 {
+                let (dep, dir1) = pair_production_photon(f64::from(energy_kev), rng);
                 let dep32 = dep as f32;
                 deposited += dep32;
                 centroid_sum += pos * dep32;
-                interactions += 1;
+                let d1 = dir1.as_vec3();
+                pending_annihilation = Some((pos, -d1));
                 energy_kev = ELECTRON_REST_MASS_KEV as f32;
-                dir = new_dir.as_vec3();
+                dir = d1;
+            } else {
+                deposited += energy_kev;
+                centroid_sum += pos * energy_kev;
+                break;
             }
         }
 
         if deposited <= 0.0 {
             return None;
         }
-        let centroid = if interactions <= 1 {
-            pos
-        } else {
-            centroid_sum / deposited
-        };
+        let centroid = centroid_sum / deposited;
         Some(self.finalize_outcome_f32(
             deposited,
             centroid,
@@ -642,5 +783,123 @@ mod tests {
                 assert!(w_sum_64 > 20.0 && w_sum_32 > 20.0);
             }
         }
+
+        // 1. Protective cover (Flag 10) shifts crystal z_front_cm by cover_thickness_cm so crystal keeps full thickness
+        let mut cov_cfg = cfg.clone();
+        let _ = cov_cfg.params.set(9, 0.5);   // crystal thickness = 0.5 cm
+        let _ = cov_cfg.params.set(13, 0.6);  // cover thickness = 0.6 cm (> crystal!)
+        let _ = cov_cfg.flags.set(10, true);  // Flag 10: simulate_cover
+        let cov_det = ScintillationDetector::from_config(&cov_cfg, &ini, EnergyResModel::default());
+        assert!(
+            (cov_det.z_front_cm - 24.6).abs() < 1e-12,
+            "z_front_cm={} did not include 0.6 cm cover",
+            cov_det.z_front_cm
+        );
+
+        // 2. Single-Compton-then-Rayleigh/escape in transport & transport_fast preserves true interaction XY centroid
+        let mut nodiff_det = det.clone();
+        nodiff_det.simulate_resolution = false;
+        nodiff_det.forced_interaction = false;
+        nodiff_det.simulate_backscatter = false;
+        // At bin 280 ([139.75, 140.25) keV): pure Compton; all bins <= 279 (< 139.75 keV): pure Rayleigh
+        // (non-depositing!) so starting just inside bin 280 (139.755 keV) guarantees at most 1 Compton hit
+        // before Rayleigh scattering moves the photon off-axis!
+        let mut compton_then_rayleigh = make_nai_table(0.0, 0.0, 2.0, 0.0);
+        compton_then_rayleigh.compton[280] = 2.0;
+        compton_then_rayleigh.coherent[280] = 0.0;
+        compton_then_rayleigh.rebuild_lut();
+        let mut single_hits_64 = 0usize;
+        let mut single_hits_32 = 0usize;
+        for s in 0..300_u64 {
+            let mut r64 = XoshiroRng::from_seed_u64(9000 + s);
+            let mut ph64 = Photon::new(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 139.755, 1.0);
+            if let Some(o64) = nodiff_det.transport(&mut ph64, &compton_then_rayleigh, None, 0.0, 200.0, false, &mut r64)
+                && ph64.crystal_interactions == 1
+            {
+                single_hits_64 += 1;
+                assert!(
+                    o64.detected_xy_cm[0].abs() < 1e-12 && o64.detected_xy_cm[1].abs() < 1e-12,
+                    "f64 single-Compton centroid corrupted by post-Compton Rayleigh: {:?}",
+                    o64.detected_xy_cm
+                );
+            }
+            let mut r32 = XoshiroRng::from_seed_u64(70_000 + s);
+            if let Some(o32) = nodiff_det.transport_fast(
+                DVec3::new(0.0, 0.0, 24.0),
+                DVec3::Z,
+                1.0,
+                139.755,
+                1.0,
+                0,
+                &compton_then_rayleigh,
+                None,
+                kn_lut,
+                0.0,
+                200.0,
+                &mut r32,
+            )
+                && o32.detected_energy_kev > 1.0
+            {
+                single_hits_32 += 1;
+                assert!(
+                    o32.detected_xy_cm[0].abs() < 1e-6 && o32.detected_xy_cm[1].abs() < 1e-6,
+                    "f32 single-Compton centroid corrupted by post-Compton Rayleigh: {:?}",
+                    o32.detected_xy_cm
+                );
+            }
+        }
+        assert!(single_hits_64 > 30 && single_hits_32 > 30);
+
+        // 3. Forced interaction (Flag 13) + Backscatter (Flag 7) must preserve the uncollided
+        //    transmission-to-backscatter peak (< 115 keV pure backscatter events with 0 primary crystal scatter)
+        let pure_photo_crystal = make_nai_table(0.4, 0.0, 0.0, 0.0); // zero Compton in crystal!
+        let pure_compton_bs = make_nai_table(0.0, 2.0, 0.0, 0.0);
+        let mut fb_det = nodiff_det.clone();
+        fb_det.forced_interaction = true;
+        fb_det.simulate_backscatter = true;
+        fb_det.simulate_xrays = false;
+        let mut saw_bs_peak_64 = false;
+        let mut saw_bs_peak_32 = false;
+        for _ in 0..600 {
+            let mut ph = Photon::new(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 140.0, 1.0);
+            if let Some(o) = fb_det.transport(&mut ph, &pure_photo_crystal, Some(&pure_compton_bs), 0.0, 200.0, false, &mut rng)
+                && o.detected_energy_kev < 120.0
+            {
+                saw_bs_peak_64 = true;
+            }
+            if let Some(o) = fb_det.transport_fast(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 1.0, 140.0, 1.0, 0, &pure_photo_crystal, Some(&pure_compton_bs), kn_lut, 0.0, 200.0, &mut rng)
+                && o.detected_energy_kev < 120.0
+            {
+                saw_bs_peak_32 = true;
+            }
+        }
+        assert!(
+            saw_bs_peak_64 && saw_bs_peak_32,
+            "forced crystal interaction suppressed backscatter peak: f64={saw_bs_peak_64}, f32={saw_bs_peak_32}"
+        );
+
+        // 4. Pair production in a high-absorption crystal tracks BOTH 511 keV annihilation photons (producing 1800 keV full-energy peak)
+        let pair_then_photo = {
+            let mut t = make_nai_table(50.0, 0.0, 0.0, 0.0);
+            // Above 1500 keV: pure pair production; at 511 keV: strong photoelectric (mu=50 cm^-1)
+            for idx in 3000..5000 {
+                t.photo[idx] = 0.0;
+                t.pair[idx] = 5.0;
+            }
+            t.rebuild_lut();
+            t
+        };
+        let mut pair_det = nodiff_det;
+        pair_det.simulate_xrays = false;
+        let mut saw_full_pair = false;
+        for _ in 0..200 {
+            let mut ph = Photon::new(DVec3::new(0.0, 0.0, 24.0), DVec3::Z, 1800.0, 1.0);
+            if let Some(o) = pair_det.transport(&mut ph, &pair_then_photo, None, 0.0, 2000.0, false, &mut rng)
+                && (o.detected_energy_kev - 1800.0).abs() < 1e-3
+            {
+                saw_full_pair = true;
+            }
+        }
+        assert!(saw_full_pair, "pair production never produced full-energy 1800 keV peak (second 511 keV photon dropped)");
     }
 }

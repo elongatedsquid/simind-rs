@@ -89,13 +89,12 @@ impl AnalyticalCollimator {
         let shy = p.collimator_shift_y_cm();
 
         let (hole_area, cell_area, max_diam) = match p.hole_shape() {
-            HoleShape::Hexagonal | HoleShape::HexagonalRotated => {
+            HoleShape::Hexagonal => {
                 // Flat-to-flat diameter = dx; vertex-to-vertex diameter = dy = dx / cos(30 deg)
                 let d_flat = dx;
                 let d_vert = if dy > 0.0 { dy } else { dx / (PI / 6.0).cos() };
                 let area_hex = 0.5 * 3.0_f64.sqrt() * d_flat * d_flat;
                 let pitch = d_flat + sx;
-                // Hexagonal lattice unit cell area = (sqrt(3)/2) * pitch^2, or 2*shx*shy if given
                 let area_cell = if shx > 0.0 && shy > 0.0 {
                     2.0 * shx * shy
                 } else {
@@ -103,7 +102,25 @@ impl AnalyticalCollimator {
                 };
                 (area_hex, area_cell, d_vert)
             }
-            HoleShape::Square => {
+            HoleShape::HexagonalRotated => {
+                // Rotated 90 deg: flat-to-flat is along Y (dy when set, else dx); vertex-to-vertex is along X
+                let d_flat = if dy > 0.0 { dy.min(dx) } else { dx };
+                let d_vert = if dx > d_flat {
+                    dx
+                } else {
+                    d_flat / (PI / 6.0).cos()
+                };
+                let area_hex = 0.5 * 3.0_f64.sqrt() * d_flat * d_flat;
+                let s_flat = if sy > 0.0 { sy } else { sx };
+                let pitch = d_flat + s_flat;
+                let area_cell = if shx > 0.0 && shy > 0.0 {
+                    2.0 * shx * shy
+                } else {
+                    0.5 * 3.0_f64.sqrt() * pitch * pitch
+                };
+                (area_hex, area_cell, d_vert)
+            }
+            HoleShape::Square | HoleShape::Other(4) => {
                 let d_y = if dy > 0.0 { dy } else { dx };
                 let area_sq = dx * d_y;
                 let area_cell = (dx + sx) * (d_y + sy);
@@ -163,7 +180,8 @@ impl AnalyticalCollimator {
     /// Returns `false` if the photon falls outside the collimator acceptance cone.
     #[inline]
     pub fn transmit(&self, photon: &mut Photon) -> bool {
-        if photon.dir.z <= 1.0e-12 {
+        let dz = self.z_detector_cm - photon.pos.z;
+        if photon.dir.z <= 1.0e-12 || dz < 0.0 {
             photon.weight = 0.0;
             return false;
         }
@@ -181,7 +199,6 @@ impl AnalyticalCollimator {
         let gtf = self.eval_gtf_from_t(t);
 
         // Project photon position onto detector front face (z = z_detector_cm)
-        let dz = self.z_detector_cm - photon.pos.z;
         photon.pos = DVec3::new(
             photon.pos.x + slope_x * dz,
             photon.pos.y + slope_y * dz,
@@ -267,5 +284,26 @@ mod tests {
             let mut ph_wide = Photon::new(DVec3::ZERO, DVec3::new(0.8, 0.0, 0.6), 140.0, 1.0);
             assert!(!col.transmit(&mut ph_wide) && ph_wide.weight == 0.0);
         }
+
+        // Rotated hexagonal preset (dx = d/cos(30), dy = d, code = -3) must have the exact same
+        // hole area and acceptance angle as unrotated hexagonal preset (dx = d, dy = d/cos(30), code = +3)!
+        let mut hex_std = SimConfig::default();
+        let _ = hex_std.params.set(12, 20.0);
+        let _ = hex_std.params.set(46, 0.145);
+        let _ = hex_std.params.set(47, 0.145 / (PI / 6.0).cos());
+        let _ = hex_std.params.set(48, 0.02);
+        let _ = hex_std.params.set(49, 0.02);
+        let _ = hex_std.params.set(52, 2.405);
+        let _ = hex_std.params.set(54, 3.0);
+        let c_std = AnalyticalCollimator::from_config(&hex_std);
+
+        let mut hex_rot = hex_std;
+        let _ = hex_rot.params.set(46, 0.145 / (PI / 6.0).cos());
+        let _ = hex_rot.params.set(47, 0.145);
+        let _ = hex_rot.params.set(54, -3.0);
+        let c_rot = AnalyticalCollimator::from_config(&hex_rot);
+
+        assert!((c_rot.equiv_hole_radius_cm - c_std.equiv_hole_radius_cm).abs() < 1e-12);
+        assert!((c_rot.acceptance_angle_deg() - c_std.acceptance_angle_deg()).abs() < 1e-12);
     }
 }

@@ -25,9 +25,11 @@ pub fn transport_backscatter<R: SimRng>(
         return false;
     }
 
+    // Match Fortran back_scatter_ (0x41f2c7): reset backscatter counter per compartment entry.
+    photon.backscatter_order = 0;
     let z_rear = z_crystal_back + thickness_cm;
 
-    while photon.backscatter_order < max_scatter {
+    loop {
         if photon.energy_kev <= cutoff_kev || photon.weight <= 0.0 {
             return false;
         }
@@ -39,7 +41,8 @@ pub fn transport_backscatter<R: SimRng>(
         let step = -fast_ln(rng.uniform().max(1.0e-30)) * cs.inv_total;
         let next_z = photon.pos.z + photon.dir.z * step;
 
-        // Re-entered crystal through front face of backscatter slab
+        // Re-entered crystal through front face of backscatter slab (checked BEFORE max_scatter termination
+        // so a photon on its final allowed backscatter can step back into the crystal).
         if next_z <= z_crystal_back && photon.dir.z < 0.0 {
             let dz = z_crystal_back - photon.pos.z;
             photon.advance(dz / photon.dir.z);
@@ -47,6 +50,10 @@ pub fn transport_backscatter<R: SimRng>(
         }
         // Escaped out the rear of the backscatter slab
         if next_z >= z_rear && photon.dir.z > 0.0 {
+            return false;
+        }
+
+        if photon.backscatter_order >= max_scatter {
             return false;
         }
 
@@ -68,8 +75,6 @@ pub fn transport_backscatter<R: SimRng>(
             }
         }
     }
-
-    false
 }
 
 #[cfg(test)]
@@ -137,5 +142,19 @@ mod tests {
             }
         }
         assert!(reentered > 20 && escaped_or_abs > 100);
+
+        // max_scatter == 1 MUST still allow photons to re-enter the crystal after their 1st scatter,
+        // and backscatter_order resets on each entry into the backscatter compartment (matching Fortran back_scatter_).
+        let mut reentered_m1 = 0usize;
+        for _ in 0..800 {
+            let mut ph = Photon::new(DVec3::new(0.0, 0.0, 26.0), DVec3::Z, 140.0, 1.0);
+            ph.backscatter_order = 1; // left over from a prior round-trip
+            if transport_backscatter(&mut ph, 26.0, 4.0, &tbl, 0, 1, 10.0, &mut rng) {
+                reentered_m1 += 1;
+                assert_eq!(ph.backscatter_order, 1);
+                assert!((ph.pos.z - 26.0).abs() < 1e-11 && ph.dir.z < 0.0);
+            }
+        }
+        assert!(reentered_m1 > 15, "max_scatter=1 reentered={reentered_m1} (expected > 15)");
     }
 }

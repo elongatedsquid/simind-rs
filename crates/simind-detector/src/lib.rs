@@ -11,5 +11,5 @@ pub mod special_collimators;
 pub use collimator::AnalyticalCollimator;
 pub use crystal::{DetectionOutcome, ScintillationDetector};
 pub use czt::{CieGrid, CztDetector};
-pub use mc_collimator::{Collimator, MonteCarloCollimator};
+pub use mc_collimator::{compute_dual_cutoff_kev, Collimator, MonteCarloCollimator};
 pub use special_collimators::{FanBeamCollimator, PinholeCollimator, SlitSlatCollimator};

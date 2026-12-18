@@ -4,8 +4,8 @@
 use crate::collimator::AnalyticalCollimator;
 use crate::special_collimators::{FanBeamCollimator, PinholeCollimator, SlitSlatCollimator};
 use simind_core::{
-    fast_ln, CollimatorRoutine, CrossSectionTable, HoleShape, IniConfig, InteractionKind, Photon,
-    SimConfig, SimRng,
+    fast_ln, tables::CR4_ENERGY_STEP_KEV, CollimatorRoutine, CollimatorType, CrossSectionTable,
+    HoleShape, IniConfig, InteractionKind, Photon, SimConfig, SimRng,
 };
 use simind_physics::{
     compton_scatter_trig_lut, kn_inv_cdf_lut, rayleigh_scatter, rotate_direction_trig,
@@ -30,6 +30,7 @@ pub struct MonteCarloCollimator {
     inv_pitch_y: f64,
     half_hole_x: f64,
     half_hole_y: f64,
+    staggered: bool,
     pub simulate_xrays: bool,
     pub exclude_mask: u8,
     pub cutoff_kev: f64,
@@ -55,17 +56,34 @@ impl MonteCarloCollimator {
         let shx = p.collimator_shift_x_cm();
         let shy = p.collimator_shift_y_cm();
 
-        let (pitch_x_cm, pitch_y_cm) = match p.hole_shape() {
-            HoleShape::Hexagonal | HoleShape::HexagonalRotated => {
+        let (pitch_x_cm, pitch_y_cm, staggered) = match p.hole_shape() {
+            HoleShape::Hexagonal => {
                 let px = if shx > 0.0 { 2.0 * shx } else { hole_x_cm + sx };
                 let py = if shy > 0.0 {
                     2.0 * shy
                 } else {
                     (hole_x_cm + sx) * 3.0_f64.sqrt()
                 };
-                (px, py)
+                (px, py, true)
             }
-            _ => (hole_x_cm + sx, hole_y_cm + sy),
+            HoleShape::HexagonalRotated => {
+                // Rotated 90 deg: flat-to-flat diameter is min(hole_x, hole_y) when both set
+                let d_flat = hole_y_cm.min(hole_x_cm);
+                let s_flat = if sy > 0.0 { sy } else { sx };
+                let px = if shx > 0.0 {
+                    2.0 * shx
+                } else {
+                    (d_flat + s_flat) * 3.0_f64.sqrt()
+                };
+                let py = if shy > 0.0 {
+                    2.0 * shy
+                } else {
+                    d_flat + s_flat
+                };
+                (px, py, true)
+            }
+            HoleShape::Circular if shx > 0.0 && shy > 0.0 => (2.0 * shx, 2.0 * shy, true),
+            _ => (hole_x_cm + sx, hole_y_cm + sy, false),
         };
 
         let pitch_x_cm = pitch_x_cm.max(1.0e-6);
@@ -83,6 +101,7 @@ impl MonteCarloCollimator {
             inv_pitch_y: pitch_y_cm.recip(),
             half_hole_x: 0.5 * hole_x_cm,
             half_hole_y: 0.5 * hole_y_cm,
+            staggered,
             simulate_xrays: cfg.flags.simulate_xrays() && ini.xrays_collimator,
             exclude_mask: ini.exclude_interactions[5],
             cutoff_kev: p.cutoff_energy_kev(),
@@ -101,8 +120,22 @@ impl MonteCarloCollimator {
         let lx = (x - fx * self.pitch_x_cm) - 0.5 * self.pitch_x_cm;
         let ly = (y - fy * self.pitch_y_cm) - 0.5 * self.pitch_y_cm;
 
+        let corner_offset = |lx: f64, ly: f64| -> (f64, i64, f64, i64) {
+            let (c2x, hx) = if lx >= 0.0 {
+                (lx - 0.5 * self.pitch_x_cm, 2 * (ix + 1))
+            } else {
+                (lx + 0.5 * self.pitch_x_cm, 2 * ix)
+            };
+            let (c2y, hy) = if ly >= 0.0 {
+                (ly - 0.5 * self.pitch_y_cm, 2 * (iy + 1))
+            } else {
+                (ly + 0.5 * self.pitch_y_cm, 2 * iy)
+            };
+            (c2x, hx, c2y, hy)
+        };
+
         match self.hole_shape {
-            HoleShape::Hexagonal | HoleShape::HexagonalRotated => {
+            HoleShape::Hexagonal => {
                 let r_in = self.half_hole_x;
                 let inside_hex = |dx: f64, dy: f64| -> bool {
                     let ax = dx.abs();
@@ -112,37 +145,44 @@ impl MonteCarloCollimator {
                 if inside_hex(lx, ly) {
                     return Some((2 * ix + 1, 2 * iy + 1));
                 }
-                let (c2x, hx) = if lx >= 0.0 {
-                    (lx - 0.5 * self.pitch_x_cm, 2 * (ix + 1))
-                } else {
-                    (lx + 0.5 * self.pitch_x_cm, 2 * ix)
-                };
-                let (c2y, hy) = if ly >= 0.0 {
-                    (ly - 0.5 * self.pitch_y_cm, 2 * (iy + 1))
-                } else {
-                    (ly + 0.5 * self.pitch_y_cm, 2 * iy)
-                };
-                if inside_hex(c2x, c2y) {
-                    Some((hx, hy))
-                } else {
-                    None
-                }
+                let (c2x, hx, c2y, hy) = corner_offset(lx, ly);
+                inside_hex(c2x, c2y).then_some((hx, hy))
             }
-            HoleShape::Square => {
-                if lx.abs() <= self.half_hole_x && ly.abs() <= self.half_hole_y {
-                    Some((ix, iy))
-                } else {
-                    None
+            HoleShape::HexagonalRotated => {
+                let r_in = self.half_hole_x.min(self.half_hole_y);
+                let inside_hex_rot = |dx: f64, dy: f64| -> bool {
+                    let ax = dx.abs();
+                    let ay = dy.abs();
+                    ay <= r_in && (HALF_SQRT3 * ax + 0.5 * ay) <= r_in
+                };
+                if inside_hex_rot(lx, ly) {
+                    return Some((2 * ix + 1, 2 * iy + 1));
                 }
+                let (c2x, hx, c2y, hy) = corner_offset(lx, ly);
+                inside_hex_rot(c2x, c2y).then_some((hx, hy))
+            }
+            HoleShape::Square | HoleShape::Other(4) => {
+                (lx.abs() <= self.half_hole_x && ly.abs() <= self.half_hole_y).then_some((ix, iy))
             }
             HoleShape::Circular | HoleShape::Other(_) => {
-                if lx * lx + ly * ly <= self.half_hole_x * self.half_hole_x {
-                    Some((ix, iy))
+                let r2 = self.half_hole_x * self.half_hole_x;
+                if self.staggered {
+                    if lx * lx + ly * ly <= r2 {
+                        return Some((2 * ix + 1, 2 * iy + 1));
+                    }
+                    let (c2x, hx, c2y, hy) = corner_offset(lx, ly);
+                    (c2x * c2x + c2y * c2y <= r2).then_some((hx, hy))
                 } else {
-                    None
+                    (lx * lx + ly * ly <= r2).then_some((ix, iy))
                 }
             }
         }
+    }
+
+    /// Return `true` when holes use a 2-center staggered periodic cell.
+    #[inline(always)]
+    pub const fn is_staggered(&self) -> bool {
+        self.staggered
     }
 
     /// Return `true` if `(x, y)` lies inside the solid collimator septa (`outside_hole_`).
@@ -174,15 +214,34 @@ impl MonteCarloCollimator {
 
         let entry_hole = self.hole_id(photon.pos.x, photon.pos.y);
         let mut scattered = false;
+        let mut real_interactions = 0_u32;
         let kn_cdf = kn_inv_cdf_lut();
 
-        for _ in 0..256 {
-            if photon.energy_kev <= self.cutoff_kev || photon.weight <= 0.0 {
+        for _ in 0..65_536 {
+            if photon.energy_kev <= self.cutoff_kev
+                || photon.weight <= 0.0
+                || photon.dir.z.abs() < 1.0e-6
+                || real_interactions >= 64
+            {
                 return false;
             }
             let cs = collimator_table.lookup(photon.energy_kev, self.exclude_mask);
             if cs.total <= 0.0 {
-                break;
+                if photon.dir.z > 0.0 {
+                    let t_back = (self.z_back_cm - photon.pos.z) / photon.dir.z;
+                    let x_back = photon.pos.x + photon.dir.x * t_back;
+                    let y_back = photon.pos.y + photon.dir.y * t_back;
+                    let exit_hole = self.hole_id(x_back, y_back);
+                    let dz_out = self.z_detector_cm - photon.pos.z;
+                    photon.advance(dz_out / photon.dir.z);
+                    photon.collimator_flag = if scattered {
+                        2
+                    } else {
+                        i32::from(entry_hole.is_none() || entry_hole != exit_hole)
+                    };
+                    return true;
+                }
+                return false;
             }
             let step = -fast_ln(rng.uniform().max(1.0e-30)) * cs.inv_total;
             let next_z = photon.pos.z + photon.dir.z * step;
@@ -214,6 +273,7 @@ impl MonteCarloCollimator {
                 // Fictitious (null) collision in air hole
                 continue;
             }
+            real_interactions += 1;
 
             match sample_interaction(cs, rng) {
                 InteractionKind::Photoelectric => {
@@ -249,10 +309,42 @@ impl MonteCarloCollimator {
     }
 
     /// Maximum polar angle used for emission cone when using MC collimator (wider than geometric
-    /// acceptance to allow septal penetration).
+    /// acceptance to capture wide-angle septal penetration rays for medium/high-energy isotopes).
     pub fn acceptance_theta_rad(&self, analytical_theta_rad: f64) -> f64 {
-        (analytical_theta_rad * 3.0).min(0.45 * PI)
+        (analytical_theta_rad * 4.5)
+            .max(25.0_f64.to_radians())
+            .min(0.45 * PI)
     }
+}
+
+/// Compute Dual-collimator switching energy threshold in keV (`cutoff_col2` in Fortran SIMIND):
+/// uses explicit preset `cutoff_kev` (Index 58) when populated, otherwise solves
+/// `exp(-mu(E) * s_min) == dual_collimator_penetration_pct / 100` on the collimator attenuation table.
+pub fn compute_dual_cutoff_kev(
+    cfg: &SimConfig,
+    ini: &IniConfig,
+    collimator_table: Option<&CrossSectionTable>,
+) -> f64 {
+    let preset_cutoff = cfg.params.get(58).unwrap_or(0.0);
+    if preset_cutoff > 0.0 {
+        return preset_cutoff;
+    }
+    let Some(tbl) = collimator_table else {
+        return 100.0;
+    };
+    let pct = ini.dual_collimator_penetration_pct.clamp(0.01, 99.0);
+    let s_min = cfg.params.collimator_septa_x_cm().max(0.01);
+    let target_mu = -(pct / 100.0).ln() / s_min;
+    let excl = ini.exclude_interactions[5];
+    // Scan above Pb 88 keV K-edge (or from 20 keV up) for first energy where mu(E) <= target_mu
+    let n_bins = tbl.linear_lut.len();
+    for idx in (40..n_bins).step_by(2) {
+        let e_kev = (idx as f64) * CR4_ENERGY_STEP_KEV;
+        if e_kev > 90.0 && tbl.lookup(e_kev, excl).total <= target_mu {
+            return e_kev;
+        }
+    }
+    100.0
 }
 
 /// Unified collimator dispatcher replacing `collim_` (`0x412570`).
@@ -283,8 +375,65 @@ impl Collimator {
                 z_detector_cm: cfg.params.distance_to_detector_cm(),
             };
         }
+        let p = &cfg.params;
         let analytical = AnalyticalCollimator::from_config(cfg);
-        match cfg.params.collimator_routine() {
+        match p.collimator_type() {
+            CollimatorType::Pinhole => {
+                let z_ap = p.distance_to_detector_cm();
+                let focal = p
+                    .get(57)
+                    .unwrap_or(0.0)
+                    .max(p.collimator_thickness_cm())
+                    .max(1.0);
+                let radius = (0.5 * p.collimator_hole_x_cm()).max(0.01);
+                let half_cone_deg = p.get(59).unwrap_or(0.0);
+                let half_cone_rad = if half_cone_deg > 0.0 {
+                    (0.5 * half_cone_deg).to_radians().min(0.49 * PI)
+                } else {
+                    30.0_f64.to_radians()
+                };
+                return Self::Pinhole(PinholeCollimator {
+                    z_aperture_cm: z_ap,
+                    z_detector_cm: z_ap + focal,
+                    aperture_radius_cm: radius,
+                    half_cone_rad,
+                    offset_xy_cm: [p.collimator_shift_x_cm(), p.collimator_shift_y_cm()],
+                });
+            }
+            CollimatorType::FanBeam => {
+                let focal = p.get(57).unwrap_or(0.0);
+                return Self::FanBeam(FanBeamCollimator {
+                    z_detector_cm: analytical.z_detector_cm,
+                    length_cm: analytical.length_cm,
+                    focal_length_cm: focal,
+                    equiv_hole_radius_cm: analytical.equiv_hole_radius_cm,
+                    unit_cell_area_cm2: analytical.unit_cell_area_cm2,
+                });
+            }
+            CollimatorType::SlitSlat => {
+                let z_slit = p.distance_to_detector_cm();
+                let focal = p.get(57).unwrap_or(20.0).max(1.0);
+                let gap = p.collimator_hole_x_cm().max(0.01);
+                let septa = p.collimator_septa_x_cm().max(0.0);
+                return Self::SlitSlat(SlitSlatCollimator {
+                    z_slit_cm: z_slit,
+                    z_detector_cm: z_slit + focal,
+                    slit_half_width_y_cm: (0.5 * p.collimator_hole_y_cm()).max(0.01),
+                    slat_length_cm: p.collimator_thickness_cm().max(0.1),
+                    slat_gap_x_cm: gap,
+                    slat_pitch_x_cm: gap + septa,
+                });
+            }
+            _ => {}
+        }
+
+        let resolved_cutoff = if cutoff_kev > 0.0 {
+            cutoff_kev
+        } else {
+            p.get(58).ok().filter(|&v| v > 0.0).unwrap_or(100.0)
+        };
+
+        match p.collimator_routine() {
             CollimatorRoutine::MonteCarlo => Self::MonteCarlo {
                 analytical,
                 mc: MonteCarloCollimator::from_config(cfg, ini),
@@ -292,7 +441,7 @@ impl Collimator {
             CollimatorRoutine::Dual => Self::Dual {
                 analytical,
                 mc: MonteCarloCollimator::from_config(cfg, ini),
-                cutoff_kev,
+                cutoff_kev: resolved_cutoff,
             },
             CollimatorRoutine::Analytical | CollimatorRoutine::PinholeOrExternal(_) => {
                 Self::Analytical(analytical)
@@ -462,7 +611,7 @@ mod tests {
 
         assert!(!mc.transmit(&mut Photon::new(DVec3::ZERO, DVec3::NEG_Z, 364.0, 1.0), &mix_tbl, &mut rng));
         assert!(!mc.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 5.0, 1.0), &mix_tbl, &mut rng));
-        assert!(!mc.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 364.0, 1.0), &zero_tbl, &mut rng));
+        assert!(mc.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 364.0, 1.0), &zero_tbl, &mut rng));
 
         let mut saw_geom = false;
         let mut saw_pen = false;
@@ -538,5 +687,55 @@ mod tests {
         });
         assert!(c_ss.acceptance_angle_deg() > 0.0 && (c_ss.sampling_theta_rad() - 0.45 * PI).abs() < 1e-12);
         assert!(c_ss.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0), None, &mut rng));
+
+        // 1. High-attenuation septa (mu * L = 600 >> 256, e.g. Pb above 88 keV K-edge) MUST NOT
+        //    kill geometric photons traveling straight down an open collimator hole!
+        let heavy_pb = make_pb_table(200.0, 0.0, 0.0, 0.0); // mu = 200 cm^-1, L = 3 cm => mu*L = 600!
+        let mut hcfg = cfg.clone();
+        let _ = hcfg.params.set(52, 3.0);
+        let hmc = MonteCarloCollimator::from_config(&hcfg, &ini);
+        let hole_center = DVec3::new(0.5 * hmc.pitch_x_cm, 0.5 * hmc.pitch_y_cm, hmc.z_front_cm);
+        let mut survived = 0usize;
+        for _ in 0..50 {
+            let mut ph = Photon::new(hole_center, DVec3::Z, 90.0, 1.0);
+            if hmc.transmit(&mut ph, &heavy_pb, &mut rng) {
+                survived += 1;
+            }
+        }
+        assert_eq!(survived, 50, "Woodcock step cap killed {}/50 open-hole geometric photons!", 50 - survived);
+
+        // 2. Transparent collimator (cs.total == 0, e.g. exclude_mask == 4 with zero photo) transmits straight rays
+        let mut p_tr = Photon::new(hole_center, DVec3::Z, 140.0, 1.0);
+        assert!(hmc.transmit(&mut p_tr, &zero_tbl, &mut rng));
+
+        // 3. Rotated hexagonal holes (Index 54 = -3) have horizontal flat edges (vertex along X, flat along Y)
+        let mut rot_cfg = SimConfig::default();
+        let _ = rot_cfg.params.set(12, 20.0);
+        let _ = rot_cfg.params.set(46, 0.20 / (PI / 6.0).cos()); // vertex-to-vertex along X (~0.2309)
+        let _ = rot_cfg.params.set(47, 0.20);                    // flat-to-flat along Y (0.20)
+        let _ = rot_cfg.params.set(48, 0.04);
+        let _ = rot_cfg.params.set(49, 0.04);
+        let _ = rot_cfg.params.set(52, 3.0);
+        let _ = rot_cfg.params.set(54, -3.0);
+        let rot_mc = MonteCarloCollimator::from_config(&rot_cfg, &ini);
+        let cx = 0.5 * rot_mc.pitch_x_cm;
+        let cy = 0.5 * rot_mc.pitch_y_cm;
+        // At dx = 0.108 (> r_in = 0.10, < r_out = 0.11547), dy = 0: INSIDE rotated hex (vertex on X),
+        // whereas at dx = 0, dy = 0.108 (> r_in = 0.10): OUTSIDE rotated hex (flat on Y)!
+        assert!(!rot_mc.in_septa(cx + 0.108, cy), "rotated hex X-vertex should be open hole");
+        assert!(rot_mc.in_septa(cx, cy + 0.108), "rotated hex Y-flat beyond r_in should be septa");
+
+        // 4. Collimator::from_config dispatches CollimatorType (Index 55) for Pinhole (4), FanBeam (3), SlitSlat (5)
+        let mut ptype_cfg = cfg.clone();
+        let _ = ptype_cfg.flags.set(4, true);
+        let _ = ptype_cfg.params.set(53, 3.0);
+        let _ = ptype_cfg.params.set(55, 4.0); // Pinhole
+        assert!(matches!(Collimator::from_config(&ptype_cfg, &ini, 100.0), Collimator::Pinhole(_)));
+        let _ = ptype_cfg.params.set(53, 0.0);
+        let _ = ptype_cfg.params.set(55, 3.0); // FanBeam
+        assert!(matches!(Collimator::from_config(&ptype_cfg, &ini, 100.0), Collimator::FanBeam(_)));
+        let _ = ptype_cfg.params.set(53, 3.0);
+        let _ = ptype_cfg.params.set(55, 5.0); // SlitSlat
+        assert!(matches!(Collimator::from_config(&ptype_cfg, &ini, 100.0), Collimator::SlitSlat(_)));
     }
 }

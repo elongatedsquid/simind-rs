@@ -646,7 +646,7 @@ impl GpuEngine {
                 mc.pitch_y_cm as f32,
                 (0.5 * mc.hole_x_cm) as f32,
                 (0.5 * mc.hole_y_cm) as f32,
-                hole_shape_code(mc.hole_shape),
+                hole_shape_code(mc.hole_shape, mc.is_staggered()),
                 0.0_f32,
                 mc.simulate_xrays,
             ),
@@ -665,7 +665,7 @@ impl GpuEngine {
                 mc.pitch_y_cm as f32,
                 (0.5 * mc.hole_x_cm) as f32,
                 (0.5 * mc.hole_y_cm) as f32,
-                hole_shape_code(mc.hole_shape),
+                hole_shape_code(mc.hole_shape, mc.is_staggered()),
                 *cutoff_kev as f32,
                 mc.simulate_xrays,
             ),
@@ -1266,11 +1266,18 @@ fn xray_vec(table: &CrossSectionTable) -> [f32; 4] {
     ]
 }
 
-fn hole_shape_code(shape: HoleShape) -> u32 {
+fn hole_shape_code(shape: HoleShape, staggered: bool) -> u32 {
     match shape {
-        HoleShape::Hexagonal | HoleShape::HexagonalRotated => 0,
-        HoleShape::Square => 1,
-        HoleShape::Circular | HoleShape::Other(_) => 2,
+        HoleShape::Hexagonal => 0,
+        HoleShape::Square | HoleShape::Other(4) => 1,
+        HoleShape::HexagonalRotated => 3,
+        HoleShape::Circular | HoleShape::Other(_) => {
+            if staggered {
+                4
+            } else {
+                2
+            }
+        }
     }
 }
 
@@ -1335,11 +1342,12 @@ mod tests {
         assert_eq!(select_workgroups(4, 100_000), 128);
         assert_eq!(select_workgroups(128, 100_000), 16);
 
-        assert_eq!(hole_shape_code(HoleShape::Hexagonal), 0);
-        assert_eq!(hole_shape_code(HoleShape::HexagonalRotated), 0);
-        assert_eq!(hole_shape_code(HoleShape::Square), 1);
-        assert_eq!(hole_shape_code(HoleShape::Circular), 2);
-        assert_eq!(hole_shape_code(HoleShape::Other(7)), 2);
+        assert_eq!(hole_shape_code(HoleShape::Hexagonal, true), 0);
+        assert_eq!(hole_shape_code(HoleShape::HexagonalRotated, true), 3);
+        assert_eq!(hole_shape_code(HoleShape::Square, false), 1);
+        assert_eq!(hole_shape_code(HoleShape::Circular, false), 2);
+        assert_eq!(hole_shape_code(HoleShape::Circular, true), 4);
+        assert_eq!(hole_shape_code(HoleShape::Other(7), false), 2);
 
         let db = PhysicsDatabase::embedded();
         assert!(db.is_ok());

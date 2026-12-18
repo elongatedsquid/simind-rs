@@ -325,9 +325,29 @@ fn lookup_form_factor_ratio(x_mom: f32, mat_idx: u32) -> f32 {
 
 fn forced_rayleigh_pdf(energy_kev: f32, cos_theta: f32, mat_idx: u32) -> f32 {
     let cos_t = clamp(cos_theta, -1.0, 1.0);
-    let x_mom = energy_kev * sqrt(max(0.5 * (1.0 - cos_t), 0.0)) * INV_HC_ANGSTROM;
-    let f_r = lookup_form_factor_ratio(x_mom, mat_idx);
-    return 0.75 * (1.0 + cos_t * cos_t) * f_r * f_r;
+    if energy_kev <= 0.0 {
+        return 0.75 * (1.0 + cos_t * cos_t);
+    }
+    let dtheta = PI / 30.0;
+    let e_over_hc = energy_kev * INV_HC_ANGSTROM;
+    var sum_cw = 0.0;
+    var bin_cw = 0.0;
+    for (var i = 0u; i <= 30u; i = i + 1u) {
+        let theta = f32(i) * dtheta;
+        let sin_th = sin(theta);
+        let cos_th = cos(theta);
+        let x_mom = e_over_hc * sin(0.5 * theta);
+        let f_r = lookup_form_factor_ratio(x_mom, mat_idx);
+        let cw = (1.0 + cos_th * cos_th) * sin_th * f_r * f_r;
+        if cos_th > cos_t {
+            bin_cw = cw;
+        }
+        sum_cw += cw;
+    }
+    if sum_cw > 0.0 {
+        return 31.0 * bin_cw / sum_cw;
+    }
+    return 0.0;
 }
 
 // Exact q = x^2 CDF inversion of [F(x, Z)/F(0)]^2 + Thomson (1 + cos^2)/2 rejection
@@ -418,14 +438,10 @@ fn sample_kn_cos(energy_kev: f32, u: f32) -> f32 {
 
 fn compton_scatter(energy_kev: f32, mat_idx: u32, rng: ptr<function, vec4<u32>>) -> vec2<f32> {
     let alpha = energy_kev * INV_ME_C2;
-    for (var iter = 0u; iter < 32u; iter = iter + 1u) {
+    for (var iter = 0u; iter < 64u; iter = iter + 1u) {
         let u = rng_f32(rng);
         let cos_t = sample_kn_cos(energy_kev, u);
         let omc = max(1.0 - cos_t, 0.0);
-        if energy_kev * energy_kev * omc >= 1230.0 {
-            let eps = 1.0 / (1.0 + alpha * omc);
-            return vec2<f32>(cos_t, energy_kev * eps);
-        }
         let x_mom = energy_kev * sqrt(0.5 * omc) * INV_HC_ANGSTROM;
         let sf = lookup_scatter_sf(x_mom, mat_idx);
         if sf >= 1.0 || rng_f32(rng) <= sf {
@@ -985,7 +1001,39 @@ fn hole_id(x: f32, y: f32) -> vec3<i32> {
         }
         return vec3<i32>(0, 0, 0);
     }
-    if (lx * lx + ly * ly) <= (cfg.collim_half_hx * cfg.collim_half_hx) {
+    if cfg.collim_hole_shape == 3u {
+        let r_in = min(cfg.collim_half_hx, cfg.collim_half_hy);
+        let ax1 = abs(lx);
+        let ay1 = abs(ly);
+        if ay1 <= r_in && (HALF_SQRT3 * ax1 + 0.5 * ay1) <= r_in {
+            return vec3<i32>(2 * ix + 1, 2 * iy + 1, 1);
+        }
+        let c2x = select(lx + 0.5 * cfg.collim_pitch_x, lx - 0.5 * cfg.collim_pitch_x, lx >= 0.0);
+        let hx = select(2 * ix, 2 * (ix + 1), lx >= 0.0);
+        let c2y = select(ly + 0.5 * cfg.collim_pitch_y, ly - 0.5 * cfg.collim_pitch_y, ly >= 0.0);
+        let hy = select(2 * iy, 2 * (iy + 1), ly >= 0.0);
+        let ax2 = abs(c2x);
+        let ay2 = abs(c2y);
+        if ay2 <= r_in && (HALF_SQRT3 * ax2 + 0.5 * ay2) <= r_in {
+            return vec3<i32>(hx, hy, 1);
+        }
+        return vec3<i32>(0, 0, 0);
+    }
+    let r2 = cfg.collim_half_hx * cfg.collim_half_hx;
+    if cfg.collim_hole_shape == 4u {
+        if (lx * lx + ly * ly) <= r2 {
+            return vec3<i32>(2 * ix + 1, 2 * iy + 1, 1);
+        }
+        let c2x = select(lx + 0.5 * cfg.collim_pitch_x, lx - 0.5 * cfg.collim_pitch_x, lx >= 0.0);
+        let hx = select(2 * ix, 2 * (ix + 1), lx >= 0.0);
+        let c2y = select(ly + 0.5 * cfg.collim_pitch_y, ly - 0.5 * cfg.collim_pitch_y, ly >= 0.0);
+        let hy = select(2 * iy, 2 * (iy + 1), ly >= 0.0);
+        if (c2x * c2x + c2y * c2y) <= r2 {
+            return vec3<i32>(hx, hy, 1);
+        }
+        return vec3<i32>(0, 0, 0);
+    }
+    if (lx * lx + ly * ly) <= r2 {
         return vec3<i32>(ix, iy, 1);
     }
     return vec3<i32>(0, 0, 0);
@@ -1016,13 +1064,29 @@ fn transport_mc_collimator(
     var scattered = false;
     let use_xrays = (cfg.flags & 64u) != 0u;
 
-    for (var step_i = 0u; step_i < 256u; step_i = step_i + 1u) {
-        if e <= cfg.cutoff_kev {
+    var real_hits = 0u;
+    for (var step_i = 0u; step_i < 65536u; step_i = step_i + 1u) {
+        if e <= cfg.cutoff_kev || real_hits >= 64u {
             return false;
         }
         let cs = lookup_cs(e, cfg.collim_lut_off, cfg.collim_lut_len);
         if cs.total <= 0.0 {
-            break;
+            if d.z <= 1.0e-7 {
+                return false;
+            }
+            let p_back = p + d * ((cfg.collim_z_back - p.z) / d.z);
+            if scattered {
+                *col_flag = 2u;
+            } else {
+                let exit_h = hole_id(p_back.x, p_back.y);
+                let same_hole = entry_h.z == 1 && exit_h.z == 1 && entry_h.x == exit_h.x && entry_h.y == exit_h.y;
+                *col_flag = select(1u, 0u, same_hole);
+            }
+            p = p + d * ((cfg.z_detector - p.z) / d.z);
+            *pos = p;
+            *dir = d;
+            *energy = e;
+            return true;
         }
         let step = -log(max(rng_f32(rng), 1.0e-30)) * cs.inv_total;
         let next_z = p.z + d.z * step;
@@ -1048,6 +1112,7 @@ fn transport_mc_collimator(
         if !in_septa(p.x, p.y) {
             continue;
         }
+        real_hits += 1u;
         let r = rng_f32(rng) * cs.total;
         if r < cs.photo {
             if use_xrays {
@@ -1264,7 +1329,11 @@ fn transport_crystal(
     var dir = dir_in;
     var energy = e_in;
     var weight = w_in;
-    let z_front = cfg.z_detector;
+    if energy <= cfg.cutoff_kev || weight <= 0.0 {
+        return;
+    }
+    let cover_off = select(0.0, max(cfg.cover_thickness, 0.0), (cfg.flags & 256u) != 0u && cfg.cover_lut_len > 0u);
+    let z_front = cfg.z_detector + cover_off;
     let z_back = z_front + cfg.crystal_thickness;
     var forced_first = (cfg.flags & 16u) != 0u;
     let use_bs = (cfg.flags & 2u) != 0u && (cfg.flags & 1024u) != 0u;
@@ -1272,32 +1341,77 @@ fn transport_crystal(
 
     var deposited = 0.0;
     var centroid_sum = vec3<f32>(0.0, 0.0, 0.0);
-    var interactions = 0u;
+    var has_pending = false;
+    var pend_pos = vec3<f32>(0.0, 0.0, 0.0);
+    var pend_dir = vec3<f32>(0.0, 0.0, 1.0);
 
     for (var step_i = 0u; step_i < 64u; step_i = step_i + 1u) {
-        if energy <= cfg.cutoff_kev || weight <= 0.0 {
+        if weight <= 0.0 {
+            break;
+        }
+        if energy <= cfg.cutoff_kev {
+            if energy > 0.0 {
+                deposited += energy;
+                centroid_sum += pos * energy;
+                energy = 0.0;
+            }
+            if has_pending {
+                has_pending = false;
+                pos = pend_pos;
+                dir = pend_dir;
+                energy = ELECTRON_REST_MASS_KEV;
+                continue;
+            }
             break;
         }
         let cs = lookup_cs(energy, cfg.crystal_lut_off, cfg.crystal_lut_len);
         if cs.total <= 0.0 {
+            if has_pending {
+                has_pending = false;
+                pos = pend_pos;
+                dir = pend_dir;
+                energy = ELECTRON_REST_MASS_KEV;
+                continue;
+            }
             break;
         }
         var step = 0.0;
         if forced_first {
             forced_first = false;
-            let max_path = cfg.crystal_thickness * inv_w;
+            let max_path = (z_back - pos.z) * inv_w;
+            if max_path <= 0.0 {
+                break;
+            }
             let p_int = 1.0 - exp(-cs.total * max_path);
             if p_int <= 0.0 {
                 break;
             }
-            weight *= p_int;
-            step = -log(max(1.0 - rng_f32(rng) * p_int, 1.0e-30)) * cs.inv_total;
+            if use_bs && p_int < 1.0 - 1.0e-6 {
+                let q = clamp(p_int, 0.5, 0.9);
+                if rng_f32(rng) < q {
+                    weight *= p_int / q;
+                    step = -log(max(1.0 - rng_f32(rng) * p_int, 1.0e-30)) * cs.inv_total;
+                } else {
+                    weight *= (1.0 - p_int) / (1.0 - q);
+                    step = max_path + 1.0e-4;
+                }
+            } else {
+                weight *= p_int;
+                step = -log(max(1.0 - rng_f32(rng) * p_int, 1.0e-30)) * cs.inv_total;
+            }
         } else {
             step = -log(max(rng_f32(rng), 1.0e-30)) * cs.inv_total;
         }
 
         let next_pos = pos + dir * step;
         if next_pos.z < z_front {
+            if has_pending {
+                has_pending = false;
+                pos = pend_pos;
+                dir = pend_dir;
+                energy = ELECTRON_REST_MASS_KEV;
+                continue;
+            }
             break;
         }
         if next_pos.z > z_back {
@@ -1315,9 +1429,23 @@ fn transport_crystal(
                     continue;
                 }
             }
+            if has_pending {
+                has_pending = false;
+                pos = pend_pos;
+                dir = pend_dir;
+                energy = ELECTRON_REST_MASS_KEV;
+                continue;
+            }
             break;
         }
         if !inside_aperture(next_pos.x, next_pos.y) {
+            if has_pending {
+                has_pending = false;
+                pos = pend_pos;
+                dir = pend_dir;
+                energy = ELECTRON_REST_MASS_KEV;
+                continue;
+            }
             break;
         }
         pos = next_pos;
@@ -1330,7 +1458,6 @@ fn transport_crystal(
                     let dep = energy - ex;
                     deposited += dep;
                     centroid_sum += pos * dep;
-                    interactions += 1u;
                     energy = ex;
                     dir = sample_isotropic(rng);
                     continue;
@@ -1338,26 +1465,38 @@ fn transport_crystal(
             }
             deposited += energy;
             centroid_sum += pos * energy;
-            interactions += 1u;
+            if has_pending {
+                has_pending = false;
+                pos = pend_pos;
+                dir = pend_dir;
+                energy = ELECTRON_REST_MASS_KEV;
+                continue;
+            }
             break;
         } else if r < cs.photo + cs.compton {
             let ce = compton_scatter(energy, 2u, rng);
             let dep = energy - ce.y;
             deposited += dep;
             centroid_sum += pos * dep;
-            interactions += 1u;
             energy = ce.y;
             dir = rotate_dir(dir, ce.x, TAU * rng_f32(rng));
         } else if r < cs.photo + cs.compton + cs.rayleigh {
             let cos_t = rayleigh_scatter(energy, 2u, rng);
             dir = rotate_dir(dir, cos_t, TAU * rng_f32(rng));
-        } else {
-            let dep = max(energy - 2.0 * ELECTRON_REST_MASS_KEV, 0.0);
+        } else if energy >= 2.0 * ELECTRON_REST_MASS_KEV {
+            let dep = energy - 2.0 * ELECTRON_REST_MASS_KEV;
             deposited += dep;
             centroid_sum += pos * dep;
-            interactions += 1u;
+            let d1 = sample_isotropic(rng);
+            has_pending = true;
+            pend_pos = pos;
+            pend_dir = -d1;
             energy = ELECTRON_REST_MASS_KEV;
-            dir = sample_isotropic(rng);
+            dir = d1;
+        } else {
+            deposited += energy;
+            centroid_sum += pos * energy;
+            break;
         }
     }
 
@@ -1365,7 +1504,7 @@ fn transport_crystal(
         return;
     }
 
-    let centroid = select(centroid_sum / deposited, pos, interactions <= 1u);
+    let centroid = centroid_sum / deposited;
     var det_e = deposited;
     var det_x = centroid.x;
     var det_y = centroid.y;
@@ -1490,17 +1629,19 @@ fn trace_to_detector(
         pos = vec3<f32>(pos.x + dir.x * inv_w * dz, pos.y + dir.y * inv_w * dz, cfg.z_detector);
     }
 
+    if !inside_aperture(pos.x, pos.y) {
+        return;
+    }
+
     // 2. Optional protective cover layer
     if (cfg.flags & 256u) != 0u {
         if !transport_cover(&pos, &dir, &energy, rng) {
             return;
         }
-        if dir.z <= 1.0e-7 { return; }
+        if dir.z <= 1.0e-7 || !inside_aperture(pos.x, pos.y) {
+            return;
+        }
         inv_w = 1.0 / dir.z;
-    }
-
-    if !inside_aperture(pos.x, pos.y) {
-        return;
     }
 
     // 3. Crystal detector
@@ -1785,10 +1926,8 @@ fn main(
                         forced_e = fc.x;
                         pdf_4pi = fc.y;
                     } else {
-                        let omc = max(1.0 - cos_sc, 0.0);
-                        let x_mom = a_e * sqrt(0.5 * omc) * INV_HC_ANGSTROM;
-                        let f_approx = exp(-1.6 * x_mom);
-                        pdf_4pi = 0.75 * (1.0 + cos_sc * cos_sc) * f_approx * f_approx;
+                        let mat_sf = select(0u, 1u, is_bone);
+                        pdf_4pi = forced_rayleigh_pdf(a_e, cos_sc, mat_sf);
                     }
                     let forced_w = a_w * w_cone * pdf_4pi;
                     if forced_e > cfg.cutoff_kev && forced_w > 0.0 {

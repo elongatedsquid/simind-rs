@@ -5,8 +5,8 @@ use crate::crystal::DetectionOutcome;
 use ndarray::Array3;
 use simind_core::{CrossSectionTable, InteractionKind, Photon, SimRng};
 use simind_physics::{
-    compton_scatter, rayleigh_scatter, rotate_direction, sample_interaction, sample_isotropic,
-    sample_k_xray,
+    compton_scatter, pair_production_photon, rayleigh_scatter, rotate_direction,
+    sample_interaction, sample_isotropic, sample_k_xray, ELECTRON_REST_MASS_KEV,
 };
 use std::f64::consts::TAU;
 
@@ -23,9 +23,22 @@ pub struct CieGrid {
 impl CieGrid {
     /// Trilinear interpolation of CIE at `(x, y, z)` (`cie_interpolate3d_`).
     pub fn interpolate_3d(&self, x: f64, y: f64, z: f64) -> f64 {
+        let (nz, ny, nx) = self.values.dim();
+        if self.x_coords.is_empty()
+            || self.y_coords.is_empty()
+            || self.z_coords.is_empty()
+            || nx == 0
+            || ny == 0
+            || nz == 0
+        {
+            return 0.0;
+        }
         let (ix0, ix1, fx) = bracket(&self.x_coords, x);
         let (iy0, iy1, fy) = bracket(&self.y_coords, y);
         let (iz0, iz1, fz) = bracket(&self.z_coords, z);
+        let (ix0, ix1) = (ix0.min(nx - 1), ix1.min(nx - 1));
+        let (iy0, iy1) = (iy0.min(ny - 1), iy1.min(ny - 1));
+        let (iz0, iz1) = (iz0.min(nz - 1), iz1.min(nz - 1));
 
         let c000 = self.values[[iz0, iy0, ix0]];
         let c100 = self.values[[iz0, iy0, ix1]];
@@ -95,6 +108,44 @@ impl CztDetector {
         (term_e + term_h).clamp(0.0, 1.0)
     }
 
+    /// Evaluate Charge Collection Efficiency at `(x_cm, y_cm, depth_cm)` with optional 2D Gaussian
+    /// electron-cloud sharing (`cloud_sigma_cm > 0.0`, matching Fortran `cie_interpolate3d_dr_`).
+    #[inline]
+    pub fn cce_with_cloud(
+        &self,
+        x_cm: f64,
+        y_cm: f64,
+        depth_cm: f64,
+        cloud_sigma_cm: f64,
+    ) -> f64 {
+        let Some(grid) = &self.cie_grid else {
+            return self.hecht_cce(depth_cm);
+        };
+        let pitch = self.pixel_pitch_cm;
+        if pitch <= 0.0 {
+            return self.hecht_cce(depth_cm);
+        }
+        if cloud_sigma_cm <= 0.0 {
+            let lx = x_cm.rem_euclid(pitch);
+            let ly = y_cm.rem_euclid(pitch);
+            return grid.interpolate_3d(lx, ly, depth_cm).clamp(0.0, 1.0);
+        }
+        // 3x3 2D Gauss-Hermite quadrature for N(0, sigma^2): nodes {-sqrt(3)*sigma, 0, +sqrt(3)*sigma},
+        // weights {1/6, 2/3, 1/6}
+        let s3 = 1.732_050_807_568_877_2;
+        let nodes = [-s3 * cloud_sigma_cm, 0.0, s3 * cloud_sigma_cm];
+        let weights = [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0];
+        let mut acc = 0.0_f64;
+        for (wy, dy) in weights.into_iter().zip(nodes) {
+            let ly = (y_cm + dy).rem_euclid(pitch);
+            for (wx, dx) in weights.into_iter().zip(nodes) {
+                let lx = (x_cm + dx).rem_euclid(pitch);
+                acc += wx * wy * grid.interpolate_3d(lx, ly, depth_cm).clamp(0.0, 1.0);
+            }
+        }
+        acc.clamp(0.0, 1.0)
+    }
+
     /// Transport `photon` inside the CZT crystal and compute induced signal via Hecht or 3D CIE.
     pub fn transport<R: SimRng>(
         &self,
@@ -102,9 +153,24 @@ impl CztDetector {
         crystal_table: &CrossSectionTable,
         rng: &mut R,
     ) -> Option<DetectionOutcome> {
+        self.transport_with_cloud(photon, crystal_table, 0.0, rng)
+    }
+
+    /// Transport `photon` inside the CZT crystal with optional lateral Gaussian charge-cloud
+    /// radius `cloud_sigma_cm` (`0.0` disables charge-cloud sharing).
+    pub fn transport_with_cloud<R: SimRng>(
+        &self,
+        photon: &mut Photon,
+        crystal_table: &CrossSectionTable,
+        cloud_sigma_cm: f64,
+        rng: &mut R,
+    ) -> Option<DetectionOutcome> {
         if photon.pos.x.abs() > self.half_length_x_cm
             || photon.pos.y.abs() > self.half_width_y_cm
             || photon.dir.z <= 0.0
+            || photon.energy_kev <= self.cutoff_kev
+            || photon.weight <= 0.0
+            || self.thickness_z_cm <= 0.0
         {
             return None;
         }
@@ -113,13 +179,35 @@ impl CztDetector {
         let mut induced_energy_kev = 0.0_f64;
         let mut x_sum = 0.0_f64;
         let mut y_sum = 0.0_f64;
+        let mut pending_annihilation: Option<(glam::DVec3, glam::DVec3)> = None;
 
         for _ in 0..64 {
-            if photon.energy_kev <= self.cutoff_kev || photon.weight <= 0.0 {
+            if photon.energy_kev <= self.cutoff_kev {
+                if photon.energy_kev > 0.0 {
+                    let depth = (photon.pos.z - z_front).clamp(0.0, self.thickness_z_cm);
+                    let cce = self.cce_with_cloud(photon.pos.x, photon.pos.y, depth, cloud_sigma_cm);
+                    let dep = photon.energy_kev * cce;
+                    induced_energy_kev += dep;
+                    x_sum += photon.pos.x * dep;
+                    y_sum += photon.pos.y * dep;
+                    photon.energy_kev = 0.0;
+                }
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
                 break;
             }
             let cs = crystal_table.lookup(photon.energy_kev, self.exclude_mask);
             if cs.total <= 0.0 {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
                 break;
             }
             let step = -rng.uniform().max(1.0e-30).ln() / cs.total;
@@ -129,17 +217,17 @@ impl CztDetector {
                 || next.x.abs() > self.half_length_x_cm
                 || next.y.abs() > self.half_width_y_cm
             {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
                 break;
             }
             photon.pos = next;
             let depth = photon.pos.z - z_front;
-            let cce = if let Some(grid) = &self.cie_grid {
-                let lx = photon.pos.x.rem_euclid(self.pixel_pitch_cm);
-                let ly = photon.pos.y.rem_euclid(self.pixel_pitch_cm);
-                grid.interpolate_3d(lx, ly, depth).clamp(0.0, 1.0)
-            } else {
-                self.hecht_cce(depth)
-            };
+            let cce = self.cce_with_cloud(photon.pos.x, photon.pos.y, depth, cloud_sigma_cm);
 
             match sample_interaction(cs, rng) {
                 InteractionKind::Photoelectric => {
@@ -159,6 +247,12 @@ impl CztDetector {
                     x_sum += photon.pos.x * dep;
                     y_sum += photon.pos.y * dep;
                     photon.energy_kev = 0.0;
+                    if let Some((p2, d2)) = pending_annihilation.take() {
+                        photon.pos = p2;
+                        photon.dir = d2;
+                        photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                        continue;
+                    }
                     break;
                 }
                 InteractionKind::Compton => {
@@ -174,7 +268,25 @@ impl CztDetector {
                     let cos_t = rayleigh_scatter(photon.energy_kev, crystal_table, rng);
                     photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
                 }
-                InteractionKind::PairProduction => break,
+                InteractionKind::PairProduction => {
+                    if photon.energy_kev >= 2.0 * ELECTRON_REST_MASS_KEV {
+                        let (dep_kin, dir1) = pair_production_photon(photon.energy_kev, rng);
+                        let dep = dep_kin * cce;
+                        induced_energy_kev += dep;
+                        x_sum += photon.pos.x * dep;
+                        y_sum += photon.pos.y * dep;
+                        pending_annihilation = Some((photon.pos, -dir1));
+                        photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                        photon.dir = dir1;
+                    } else {
+                        let dep = photon.energy_kev * cce;
+                        induced_energy_kev += dep;
+                        x_sum += photon.pos.x * dep;
+                        y_sum += photon.pos.y * dep;
+                        photon.energy_kev = 0.0;
+                        break;
+                    }
+                }
             }
         }
 
@@ -183,10 +295,23 @@ impl CztDetector {
         }
         let cx = x_sum / induced_energy_kev;
         let cy = y_sum / induced_energy_kev;
-        // Snap to CZT anode pixel center
-        let px = ((cx / self.pixel_pitch_cm).floor() + 0.5) * self.pixel_pitch_cm;
-        let py = ((cy / self.pixel_pitch_cm).floor() + 0.5) * self.pixel_pitch_cm;
-        let sigma_e = self.fwhm_electronic_kev / 2.354_820_045_030_949_3;
+        // Snap to CZT anode pixel center when pixel_pitch_cm > 0
+        let (px, py) = if self.pixel_pitch_cm > 0.0 {
+            (
+                ((cx / self.pixel_pitch_cm).floor() + 0.5) * self.pixel_pitch_cm,
+                ((cy / self.pixel_pitch_cm).floor() + 0.5) * self.pixel_pitch_cm,
+            )
+        } else {
+            (cx, cy)
+        };
+        // Electronic + CZT Fano noise (Fortran stdev_energy_ F = 0.14, w_pair = 4.64 eV)
+        let sigma_elec = self.fwhm_electronic_kev / 2.354_820_045_030_949_3;
+        let var_fano = if self.fwhm_electronic_kev > 0.0 {
+            0.14 * 0.004_64 * induced_energy_kev
+        } else {
+            0.0
+        };
+        let sigma_e = (sigma_elec * sigma_elec + var_fano).sqrt();
         let det_e = (induced_energy_kev + rng.normal() * sigma_e).max(0.0);
 
         Some(DetectionOutcome {
@@ -337,5 +462,55 @@ mod tests {
             }
             assert!(hits > 50);
         }
+
+        // Empty CIE grid and zero pixel_pitch_cm must never panic or produce NaN
+        let empty_grid = CieGrid {
+            x_coords: Vec::new(),
+            y_coords: Vec::new(),
+            z_coords: Vec::new(),
+            values: Array3::<f64>::zeros((0, 0, 0)),
+        };
+        assert_eq!(empty_grid.interpolate_3d(0.1, 0.1, 0.1), 0.0);
+
+        let mut zero_pitch_det = det.clone();
+        zero_pitch_det.pixel_pitch_cm = 0.0;
+        zero_pitch_det.cie_grid = None;
+        let mut ph_zp = Photon::new(DVec3::new(0.1, -0.2, 20.0), DVec3::Z, 140.0, 1.0);
+        if let Some(out) = zero_pitch_det.transport(&mut ph_zp, &mix_tbl, &mut rng) {
+            assert!(out.detected_xy_cm[0].is_finite() && out.detected_xy_cm[1].is_finite());
+        }
+
+        // PairProduction in CZT must deposit kinetic + annihilation energy rather than returning None
+        let pure_pair_czt = make_czt_table(0.0, 0.0, 0.0, 5.0);
+        let mut ph_pair = Photon::new(DVec3::new(0.0, 0.0, 20.0), DVec3::Z, 1800.0, 1.0);
+        assert!(
+            det.transport(&mut ph_pair, &pure_pair_czt, &mut rng).is_some(),
+            "CZT PairProduction deposited zero energy"
+        );
+
+        // Gaussian charge-cloud sharing (`cie_interpolate3d_dr_`) smooths sharp inter-pixel CIE drop-offs
+        let mut edge_vals = Array3::<f64>::from_elem((2, 3, 3), 0.95);
+        for k in 0..2 {
+            for j in 0..3 {
+                edge_vals[[k, j, 0]] = 0.40; // inter-pixel gap deficit at x=0
+                edge_vals[[k, j, 2]] = 0.40; // inter-pixel gap deficit at x=pitch
+            }
+        }
+        let edge_grid = CieGrid {
+            x_coords: vec![0.0, 0.125, 0.25],
+            y_coords: vec![0.0, 0.125, 0.25],
+            z_coords: vec![0.0, 0.5],
+            values: edge_vals,
+        };
+        det.cie_grid = Some(edge_grid);
+        let cce_pt = det.cce_with_cloud(0.125, 0.125, 0.25, 0.0);
+        let cce_cloud = det.cce_with_cloud(0.125, 0.125, 0.25, 0.04);
+        assert!((cce_pt - 0.95).abs() < 1e-12);
+        assert!(cce_cloud < cce_pt && cce_cloud > 0.40);
+        let mut ph_cloud = Photon::new(DVec3::new(0.125, 0.125, 20.0), DVec3::Z, 140.0, 1.0);
+        assert!(
+            det.transport_with_cloud(&mut ph_cloud, &mix_tbl, 0.03, &mut rng)
+                .is_some()
+        );
     }
 }

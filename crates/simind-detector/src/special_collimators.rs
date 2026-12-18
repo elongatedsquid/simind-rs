@@ -22,6 +22,14 @@ impl PinholeCollimator {
     /// Project `photon` through the pinhole aperture onto the detector plane.
     #[inline]
     pub fn transmit(&self, photon: &mut Photon) -> bool {
+        self.transmit_with_penetration(photon, 0.0)
+    }
+
+    /// Project `photon` through a symmetric double-cone knife-edge pinhole with linear
+    /// attenuation `mu_cm_inv` (`0.0` = opaque geometric knife-edge; `> 0.0` = Metzler exponential
+    /// edge penetration setting `collimator_flag = 1`).
+    #[inline]
+    pub fn transmit_with_penetration(&self, photon: &mut Photon, mu_cm_inv: f64) -> bool {
         if photon.dir.z <= 1.0e-12 || photon.weight <= 0.0 {
             return false;
         }
@@ -29,27 +37,42 @@ impl PinholeCollimator {
         if dz_ap <= 0.0 {
             return false;
         }
-        let t_ap = dz_ap / photon.dir.z;
-        let x_ap = photon.pos.x + photon.dir.x * t_ap - self.offset_xy_cm[0];
-        let y_ap = photon.pos.y + photon.dir.y * t_ap - self.offset_xy_cm[1];
-        if x_ap * x_ap + y_ap * y_ap > self.aperture_radius_cm * self.aperture_radius_cm {
-            photon.weight = 0.0;
-            return false;
-        }
         let cos_theta = photon.dir.z;
         if cos_theta < self.half_cone_rad.cos() {
             photon.weight = 0.0;
             return false;
         }
+        let t_ap = dz_ap / cos_theta;
+        let x_ap = photon.pos.x + photon.dir.x * t_ap - self.offset_xy_cm[0];
+        let y_ap = photon.pos.y + photon.dir.y * t_ap - self.offset_xy_cm[1];
+        let r2 = x_ap * x_ap + y_ap * y_ap;
+        let r0_sq = self.aperture_radius_cm * self.aperture_radius_cm;
+        if r2 > r0_sq {
+            if mu_cm_inv <= 0.0 {
+                photon.weight = 0.0;
+                return false;
+            }
+            let delta_r = r2.sqrt() - self.aperture_radius_cm;
+            let tan_alpha = self.half_cone_rad.tan().max(1.0e-3);
+            let chord = 2.0 * delta_r / (tan_alpha * cos_theta);
+            let atten = (-mu_cm_inv * chord).exp();
+            if atten <= 1.0e-12 {
+                photon.weight = 0.0;
+                return false;
+            }
+            photon.weight *= atten;
+            photon.collimator_flag = 1;
+        } else {
+            photon.collimator_flag = 0;
+        }
         // Advance to detector face
         let dz_det = self.z_detector_cm - photon.pos.z;
         photon.pos = DVec3::new(
-            photon.pos.x + (photon.dir.x / photon.dir.z) * dz_det,
-            photon.pos.y + (photon.dir.y / photon.dir.z) * dz_det,
+            photon.pos.x + (photon.dir.x / cos_theta) * dz_det,
+            photon.pos.y + (photon.dir.y / cos_theta) * dz_det,
             self.z_detector_cm,
         );
-        photon.collimator_flag = 0;
-        true
+        photon.weight > 0.0
     }
 }
 
@@ -67,10 +90,18 @@ impl FanBeamCollimator {
     /// Transmit `photon` analytically through a fan-beam collimator focusing in Y.
     #[inline]
     pub fn transmit(&self, photon: &mut Photon) -> bool {
-        if photon.dir.z <= 1.0e-12 || photon.weight <= 0.0 {
+        if photon.dir.z <= 1.0e-12
+            || photon.weight <= 0.0
+            || self.equiv_hole_radius_cm <= 0.0
+            || self.unit_cell_area_cm2 <= 0.0
+        {
             return false;
         }
         let dz_det = self.z_detector_cm - photon.pos.z;
+        if dz_det < 0.0 {
+            photon.weight = 0.0;
+            return false;
+        }
         let slope_x = photon.dir.x / photon.dir.z;
         let slope_y = photon.dir.y / photon.dir.z;
         let x_det = photon.pos.x + slope_x * dz_det;
@@ -113,6 +144,13 @@ impl SlitSlatCollimator {
     /// Transmit `photon` through slit in Y and parallel slats in X.
     #[inline]
     pub fn transmit(&self, photon: &mut Photon) -> bool {
+        self.transmit_with_penetration(photon, 0.0)
+    }
+
+    /// Transmit `photon` through a knife-edge Y-slit (with optional exponential edge penetration
+    /// when `mu_cm_inv > 0.0`) and parallel X-slats.
+    #[inline]
+    pub fn transmit_with_penetration(&self, photon: &mut Photon, mu_cm_inv: f64) -> bool {
         if photon.dir.z <= 1.0e-12 || photon.weight <= 0.0 {
             return false;
         }
@@ -121,10 +159,26 @@ impl SlitSlatCollimator {
             return false;
         }
         let y_slit = photon.pos.y + (photon.dir.y / photon.dir.z) * dz_slit;
-        if y_slit.abs() > self.slit_half_width_y_cm {
-            photon.weight = 0.0;
-            return false;
-        }
+        let abs_y = y_slit.abs();
+        let penetrated = if abs_y > self.slit_half_width_y_cm {
+            if mu_cm_inv <= 0.0 {
+                photon.weight = 0.0;
+                return false;
+            }
+            let delta_y = abs_y - self.slit_half_width_y_cm;
+            // Standard 60-degree full knife-edge opening (half-angle 30 deg, tan = 1/sqrt(3))
+            let tan_alpha = 0.577_350_269_189_625_8;
+            let chord = 2.0 * delta_y / (tan_alpha * photon.dir.z);
+            let atten = (-mu_cm_inv * chord).exp();
+            if atten <= 1.0e-12 {
+                photon.weight = 0.0;
+                return false;
+            }
+            photon.weight *= atten;
+            true
+        } else {
+            false
+        };
         // Parallel-slat triangular acceptance in X
         let dx_lat = self.slat_length_cm * (photon.dir.x / photon.dir.z).abs();
         if dx_lat >= self.slat_gap_x_cm {
@@ -139,7 +193,7 @@ impl SlitSlatCollimator {
             self.z_detector_cm,
         );
         photon.weight *= gtf_x;
-        photon.collimator_flag = 0;
+        photon.collimator_flag = i32::from(penetrated);
         photon.weight > 0.0
     }
 }
@@ -217,5 +271,32 @@ mod tests {
         let mut ss_hit = Photon::new(DVec3::new(3.0, 0.0, 0.0), DVec3::Z, 140.0, 1.0);
         assert!(ss.transmit(&mut ss_hit));
         assert!((ss_hit.pos.x - 3.0).abs() < 1e-12 && (ss_hit.weight - 0.8).abs() < 1e-12);
+
+        // Zero-radius / zero-area FanBeam must return false cleanly without NaN weight corruption
+        let fb_zero = FanBeamCollimator {
+            z_detector_cm: 25.0,
+            length_cm: 4.0,
+            focal_length_cm: 50.0,
+            equiv_hole_radius_cm: 0.0,
+            unit_cell_area_cm2: 0.0,
+        };
+        let mut p_fbz = Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0);
+        assert!(!fb_zero.transmit(&mut p_fbz));
+        assert!(p_fbz.weight.is_finite());
+
+        // 4. Knife-edge exponential penetration for Pinhole and SlitSlat (Metzler model):
+        //    rays grazing just outside aperture_radius_cm attenuate as exp(-mu * d_edge) when mu > 0,
+        //    setting collimator_flag = 1 (septal penetration), whereas mu <= 0 rejects cleanly.
+        let mut graze_ph = Photon::new(DVec3::new(0.28, 0.0, 0.0), DVec3::Z, 364.0, 1.0);
+        assert!(!ph.transmit_with_penetration(&mut graze_ph.clone(), 0.0));
+        assert!(ph.transmit_with_penetration(&mut graze_ph, 25.0));
+        assert!(graze_ph.weight > 0.0 && graze_ph.weight < 1.0);
+        assert_eq!(graze_ph.collimator_flag, 1);
+
+        let mut graze_ss = Photon::new(DVec3::new(0.0, 0.17, 0.0), DVec3::Z, 364.0, 1.0);
+        assert!(!ss.transmit_with_penetration(&mut graze_ss.clone(), 0.0));
+        assert!(ss.transmit_with_penetration(&mut graze_ss, 25.0));
+        assert!(graze_ss.weight > 0.0 && graze_ss.weight < 0.8);
+        assert_eq!(graze_ss.collimator_flag, 1);
     }
 }
