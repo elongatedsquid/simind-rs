@@ -16,9 +16,61 @@ pub struct PinholeCollimator {
     pub half_cone_rad: f64,
     /// Aperture lateral offset `(x, y)` (cm).
     pub offset_xy_cm: [f64; 2],
+    /// Enable Metzler 3D oblique double-cone knife-edge penetration when `collimator_table` is present.
+    pub knife_edge_penetration: bool,
+}
+
+impl Default for PinholeCollimator {
+    fn default() -> Self {
+        Self {
+            z_aperture_cm: 10.0,
+            z_detector_cm: 30.0,
+            aperture_radius_cm: 0.25,
+            half_cone_rad: 30.0_f64.to_radians(),
+            offset_xy_cm: [0.0, 0.0],
+            knife_edge_penetration: false,
+        }
+    }
 }
 
 impl PinholeCollimator {
+    /// Exact 3D oblique double-cone knife-edge path length $\Delta L$ (cm) through the pinhole wall
+    /// for a ray intersecting the aperture plane $z = z_{\text{ap}}$ at local offset `(x_ap, y_ap)`
+    /// with unit direction `dir` (`dir.z = cos_theta > 0`).
+    ///
+    /// Generalizes Metzler et al. (IEEE TMI 2001, Eq. 11)
+    /// $\Delta L = \frac{2 \Delta r \tan\alpha}{\cos\theta (\tan^2\alpha - \tan^2\theta)}$
+    /// to arbitrary 3D skew rays via cancellation-free Citardauq roots.
+    #[inline]
+    pub fn metzler_knife_edge_chord(&self, x_ap: f64, y_ap: f64, dir: DVec3) -> Option<f64> {
+        let r2 = x_ap * x_ap + y_ap * y_ap;
+        let r0 = self.aperture_radius_cm.max(0.0);
+        let dr2 = r2 - r0 * r0;
+        if dr2 <= 0.0 {
+            return Some(0.0);
+        }
+        let dz = dir.z;
+        let tan_a = self.half_cone_rad.tan().max(1.0e-3);
+        let dz_tan = dz * tan_a;
+        let d_perp2 = dir.x * dir.x + dir.y * dir.y;
+        let a = dz_tan * dz_tan - d_perp2;
+        if dz <= 1.0e-12 || a < -1.0e-12 {
+            return None;
+        }
+        let a_pos = a.max(0.0);
+        let p = x_ap * dir.x + y_ap * dir.y;
+        let b_plus = r0 * dz_tan - p;
+        let b_minus = r0 * dz_tan + p;
+        let disc_plus = (b_plus * b_plus + a_pos * dr2).max(0.0).sqrt();
+        let disc_minus = (b_minus * b_minus + a_pos * dr2).max(0.0).sqrt();
+        let denom_plus = b_plus + disc_plus;
+        let denom_minus = b_minus + disc_minus;
+        if denom_plus <= 1.0e-15 || denom_minus <= 1.0e-15 {
+            return None;
+        }
+        Some(dr2 / denom_plus + dr2 / denom_minus)
+    }
+
     /// Project `photon` through the pinhole aperture onto the detector plane.
     #[inline]
     pub fn transmit(&self, photon: &mut Photon) -> bool {
@@ -26,8 +78,8 @@ impl PinholeCollimator {
     }
 
     /// Project `photon` through a symmetric double-cone knife-edge pinhole with linear
-    /// attenuation `mu_cm_inv` (`0.0` = opaque geometric knife-edge; `> 0.0` = Metzler exponential
-    /// edge penetration setting `collimator_flag = 1`).
+    /// attenuation `mu_cm_inv` (`0.0` = opaque geometric knife-edge; `> 0.0` = exact 3D Metzler
+    /// oblique exponential edge penetration setting `collimator_flag = 1`).
     #[inline]
     pub fn transmit_with_penetration(&self, photon: &mut Photon, mu_cm_inv: f64) -> bool {
         if photon.dir.z <= 1.0e-12 || photon.weight <= 0.0 {
@@ -52,9 +104,10 @@ impl PinholeCollimator {
                 photon.weight = 0.0;
                 return false;
             }
-            let delta_r = r2.sqrt() - self.aperture_radius_cm;
-            let tan_alpha = self.half_cone_rad.tan().max(1.0e-3);
-            let chord = 2.0 * delta_r / (tan_alpha * cos_theta);
+            let Some(chord) = self.metzler_knife_edge_chord(x_ap, y_ap, photon.dir) else {
+                photon.weight = 0.0;
+                return false;
+            };
             let atten = (-mu_cm_inv * chord).exp();
             if atten <= 1.0e-12 {
                 photon.weight = 0.0;
@@ -193,6 +246,21 @@ pub struct SlitSlatCollimator {
     pub slat_length_cm: f64,
     pub slat_gap_x_cm: f64,
     pub slat_pitch_x_cm: f64,
+    pub knife_edge_penetration: bool,
+}
+
+impl Default for SlitSlatCollimator {
+    fn default() -> Self {
+        Self {
+            z_slit_cm: 10.0,
+            z_detector_cm: 25.0,
+            slit_half_width_y_cm: 0.15,
+            slat_length_cm: 3.0,
+            slat_gap_x_cm: 0.20,
+            slat_pitch_x_cm: 0.25,
+            knife_edge_penetration: false,
+        }
+    }
 }
 
 impl SlitSlatCollimator {
@@ -202,8 +270,8 @@ impl SlitSlatCollimator {
         self.transmit_with_penetration(photon, 0.0)
     }
 
-    /// Transmit `photon` through a knife-edge Y-slit (with optional exponential edge penetration
-    /// when `mu_cm_inv > 0.0`) and parallel X-slats.
+    /// Transmit `photon` through a symmetric 60-degree double-wedge knife-edge Y-slit
+    /// (with exact oblique exponential edge penetration when `mu_cm_inv > 0.0`) and parallel X-slats.
     #[inline]
     pub fn transmit_with_penetration(&self, photon: &mut Photon, mu_cm_inv: f64) -> bool {
         if photon.dir.z <= 1.0e-12 || photon.weight <= 0.0 {
@@ -213,6 +281,7 @@ impl SlitSlatCollimator {
         if dz_slit <= 0.0 {
             return false;
         }
+        let slope_y = (photon.dir.y / photon.dir.z).abs();
         let y_slit = photon.pos.y + (photon.dir.y / photon.dir.z) * dz_slit;
         let abs_y = y_slit.abs();
         let penetrated = if abs_y > self.slit_half_width_y_cm {
@@ -223,7 +292,12 @@ impl SlitSlatCollimator {
             let delta_y = abs_y - self.slit_half_width_y_cm;
             // Standard 60-degree full knife-edge opening (half-angle 30 deg, tan = 1/sqrt(3))
             let tan_alpha = 0.577_350_269_189_625_8;
-            let chord = 2.0 * delta_y / (tan_alpha * photon.dir.z);
+            let denom = tan_alpha * tan_alpha - slope_y * slope_y;
+            if denom <= 1.0e-12 {
+                photon.weight = 0.0;
+                return false;
+            }
+            let chord = (2.0 * delta_y * tan_alpha) / (photon.dir.z * denom);
             let atten = (-mu_cm_inv * chord).exp();
             if atten <= 1.0e-12 {
                 photon.weight = 0.0;
@@ -266,6 +340,7 @@ mod tests {
             aperture_radius_cm: 0.25,
             half_cone_rad: 35.0_f64.to_radians(),
             offset_xy_cm: [0.0, 0.0],
+            knife_edge_penetration: false,
         };
         assert!(!ph.transmit(&mut Photon::new(DVec3::ZERO, DVec3::NEG_Z, 140.0, 1.0)));
         assert!(!ph.transmit(&mut Photon::new(DVec3::new(0.0, 0.0, 15.0), DVec3::Z, 140.0, 1.0)));
@@ -315,6 +390,7 @@ mod tests {
             slat_length_cm: 4.0,
             slat_gap_x_cm: 0.20,
             slat_pitch_x_cm: 0.25,
+            knife_edge_penetration: false,
         };
         assert!(!ss.transmit(&mut Photon::new(DVec3::ZERO, DVec3::NEG_Z, 140.0, 1.0)));
         assert!(!ss.transmit(&mut Photon::new(DVec3::new(0.0, 0.0, 12.0), DVec3::Z, 140.0, 1.0)));
@@ -353,5 +429,24 @@ mod tests {
         assert!(ss.transmit_with_penetration(&mut graze_ss, 25.0));
         assert!(graze_ss.weight > 0.0 && graze_ss.weight < 0.8);
         assert_eq!(graze_ss.collimator_flag, 1);
+
+        // 5. Exact Metzler meridian oblique chord identity:
+        //    2 * dr * tan_a / (cos_t * (tan_a^2 - tan_t^2)) > normal-incidence 2 * dr / tan_a
+        let theta = 20.0_f64.to_radians();
+        let dir_obl = DVec3::new(theta.sin(), 0.0, theta.cos());
+        let dr = 0.04;
+        let x_ap = ph.aperture_radius_cm + dr;
+        let chord_obl = ph.metzler_knife_edge_chord(x_ap, 0.0, dir_obl).unwrap_or(0.0);
+        let tan_a = ph.half_cone_rad.tan();
+        let tan_t = theta.tan();
+        let metzler_exact = (2.0 * dr * tan_a) / (theta.cos() * (tan_a * tan_a - tan_t * tan_t));
+        assert!((chord_obl - metzler_exact).abs() < 1e-12);
+        let chord_norm = ph.metzler_knife_edge_chord(x_ap, 0.0, DVec3::Z).unwrap_or(0.0);
+        assert!(chord_obl > chord_norm * 1.3);
+
+        // 3D tangential skew ray (y_ap = r_ap, dir along +X) stays finite and positive
+        let dir_skew = DVec3::new(theta.sin(), 0.0, theta.cos());
+        let chord_skew = ph.metzler_knife_edge_chord(0.0, x_ap, dir_skew).unwrap_or(0.0);
+        assert!(chord_skew > chord_norm && chord_skew < chord_obl);
     }
 }

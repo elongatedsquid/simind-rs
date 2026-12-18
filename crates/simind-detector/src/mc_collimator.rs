@@ -422,6 +422,7 @@ impl Collimator {
                     aperture_radius_cm: radius,
                     half_cone_rad,
                     offset_xy_cm: [p.collimator_shift_x_cm(), p.collimator_shift_y_cm()],
+                    knife_edge_penetration: is_mc_or_dual,
                 });
             }
             CollimatorType::FanBeam if !is_mc_or_dual => {
@@ -466,6 +467,7 @@ impl Collimator {
                     slat_length_cm: p.collimator_thickness_cm().max(0.1),
                     slat_gap_x_cm: gap,
                     slat_pitch_x_cm: gap + septa,
+                    knife_edge_penetration: is_mc_or_dual,
                 });
             }
             _ => {}
@@ -562,10 +564,24 @@ impl Collimator {
                     analytical.transmit(photon)
                 }
             }
-            Self::Pinhole(p) => p.transmit(photon),
+            Self::Pinhole(p) => {
+                let mu = if p.knife_edge_penetration {
+                    collimator_table.map_or(0.0, |tbl| tbl.lookup_unmasked(photon.energy_kev).total)
+                } else {
+                    0.0
+                };
+                p.transmit_with_penetration(photon, mu)
+            }
             Self::FanBeam(f) => f.transmit(photon),
             Self::ConeBeam(c) => c.transmit(photon),
-            Self::SlitSlat(s) => s.transmit(photon),
+            Self::SlitSlat(s) => {
+                let mu = if s.knife_edge_penetration {
+                    collimator_table.map_or(0.0, |tbl| tbl.lookup_unmasked(photon.energy_kev).total)
+                } else {
+                    0.0
+                };
+                s.transmit_with_penetration(photon, mu)
+            }
             Self::None { z_detector_cm } => {
                 let dz = *z_detector_cm - photon.pos.z;
                 if photon.dir.z > 1.0e-12 && dz >= 0.0 {
@@ -726,9 +742,12 @@ mod tests {
             aperture_radius_cm: 0.5,
             half_cone_rad: 0.5,
             offset_xy_cm: [0.0, 0.0],
+            knife_edge_penetration: true,
         });
         assert!(c_ph.acceptance_angle_deg() > 20.0 && c_ph.sampling_theta_rad() <= 0.5);
-        assert!(c_ph.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0), None, &mut rng));
+        assert!(c_ph.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0), Some(&mix_tbl), &mut rng));
+        let mut p_pen = Photon::new(DVec3::new(0.55, 0.0, 0.0), DVec3::Z, 364.0, 1.0);
+        assert!(c_ph.transmit(&mut p_pen, Some(&mix_tbl), &mut rng) && p_pen.collimator_flag == 1);
 
         let c_fb = Collimator::FanBeam(FanBeamCollimator {
             z_detector_cm: 25.0,
@@ -747,6 +766,7 @@ mod tests {
             slat_length_cm: 4.0,
             slat_gap_x_cm: 0.2,
             slat_pitch_x_cm: 0.25,
+            knife_edge_penetration: true,
         });
         assert!(c_ss.acceptance_angle_deg() > 0.0 && (c_ss.sampling_theta_rad() - 0.45 * PI).abs() < 1e-12);
         assert!(c_ss.transmit(&mut Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0), None, &mut rng));

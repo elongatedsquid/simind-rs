@@ -89,6 +89,8 @@ fn czt_detector_and_special_collimators_and_scorers() -> TestResult {
         hole_mpath_cm: 0.5,
         cie_grid: None,
         fwhm_electronic_kev: 3.5,
+        cloud_sigma_cm: 0.0,
+        multi_pixel_readout: false,
         simulate_resolution: true,
         simulate_xrays: true,
         cutoff_kev: 5.0,
@@ -125,6 +127,7 @@ fn czt_detector_and_special_collimators_and_scorers() -> TestResult {
         aperture_radius_cm: 0.2,
         half_cone_rad: 1.0,
         offset_xy_cm: [0.0, 0.0],
+        knife_edge_penetration: false,
     };
     let mut p1 = Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0);
     assert!(ph.transmit(&mut p1));
@@ -146,6 +149,7 @@ fn czt_detector_and_special_collimators_and_scorers() -> TestResult {
         slat_length_cm: 4.0,
         slat_gap_x_cm: 0.2,
         slat_pitch_x_cm: 0.25,
+        knife_edge_penetration: false,
     };
     let mut p3 = Photon::new(DVec3::ZERO, DVec3::Z, 140.0, 1.0);
     assert!(ss.transmit(&mut p3));

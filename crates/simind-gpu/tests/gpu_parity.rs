@@ -483,6 +483,8 @@ fn gpu_rejects_cpu_only_modes_cleanly() -> TestResult {
         hole_mpath_cm: 1.0,
         cie_grid: None,
         fwhm_electronic_kev: 2.0,
+        cloud_sigma_cm: 0.0,
+        multi_pixel_readout: false,
         simulate_resolution: true,
         simulate_xrays: false,
         cutoff_kev: 20.0,
@@ -537,6 +539,7 @@ fn gpu_rejects_cpu_only_modes_cleanly() -> TestResult {
             aperture_radius_cm: 0.2,
             half_cone_rad: 0.4,
             offset_xy_cm: [0.0, 0.0],
+            knife_edge_penetration: false,
         }),
         Collimator::FanBeam(FanBeamCollimator {
             z_detector_cm: 20.0,
@@ -552,6 +555,7 @@ fn gpu_rejects_cpu_only_modes_cleanly() -> TestResult {
             slat_length_cm: 4.0,
             slat_gap_x_cm: 0.15,
             slat_pitch_x_cm: 0.2,
+            knife_edge_penetration: false,
         }),
     ] {
         let mut c = base_context(&db)?;

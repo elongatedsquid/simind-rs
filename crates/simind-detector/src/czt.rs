@@ -90,10 +90,50 @@ pub struct CztDetector {
     /// Optional 3D CIE lookup grid (falls back to analytical Hecht equation if `None`).
     pub cie_grid: Option<CieGrid>,
     pub fwhm_electronic_kev: f64,
+    /// Lateral 2D Gaussian electron-cloud radius $\sigma$ (cm) for CIE averaging & inter-pixel charge sharing.
+    pub cloud_sigma_cm: f64,
+    /// When `true`, accumulates induced charge per individual anode pad (`czt_energymap`) instead of
+    /// snapping the multi-hit centroid to a single pixel.
+    pub multi_pixel_readout: bool,
     pub simulate_resolution: bool,
     pub simulate_xrays: bool,
     pub cutoff_kev: f64,
     pub exclude_mask: u8,
+}
+
+impl Default for CztDetector {
+    fn default() -> Self {
+        Self {
+            z_front_cm: 20.0,
+            thickness_z_cm: 0.5,
+            half_length_x_cm: 20.0,
+            half_width_y_cm: 20.0,
+            pixel_pitch_cm: 0.246,
+            electron_mpath_cm: 5.0,
+            hole_mpath_cm: 0.5,
+            cie_grid: None,
+            fwhm_electronic_kev: 3.0,
+            cloud_sigma_cm: 0.0,
+            multi_pixel_readout: false,
+            simulate_resolution: true,
+            simulate_xrays: false,
+            cutoff_kev: 0.0,
+            exclude_mask: 0,
+        }
+    }
+}
+
+/// Fast Abramowitz & Stegun 7.1.26 approximation of `erf(z)` (`max |err| < 1.5e-7`).
+#[inline]
+fn erf_approx(z: f64) -> f64 {
+    let sign = if z < 0.0 { -1.0 } else { 1.0 };
+    let x = z.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    sign * (1.0 - poly * (-x * x).exp())
 }
 
 impl CztDetector {
@@ -154,7 +194,241 @@ impl CztDetector {
         crystal_table: &CrossSectionTable,
         rng: &mut R,
     ) -> Option<DetectionOutcome> {
-        self.transport_with_cloud(photon, crystal_table, 0.0, rng)
+        self.transport_with_cloud(photon, crystal_table, self.cloud_sigma_cm, rng)
+    }
+
+    /// Transport `photon` inside the CZT crystal, appending either a single centroid detection
+    /// (`multi_pixel_readout == false`) or one independent readout per triggered anode pad
+    /// (`multi_pixel_readout == true`, including Gaussian inter-pixel charge sharing when
+    /// `cloud_sigma_cm > 0.0`) into `out`.
+    pub fn transport_pixels<R: SimRng>(
+        &self,
+        photon: &mut Photon,
+        crystal_table: &CrossSectionTable,
+        out: &mut Vec<DetectionOutcome>,
+        rng: &mut R,
+    ) {
+        out.clear();
+        if !self.multi_pixel_readout || self.pixel_pitch_cm <= 0.0 {
+            if let Some(hit) =
+                self.transport_with_cloud(photon, crystal_table, self.cloud_sigma_cm, rng)
+            {
+                out.push(hit);
+            }
+            return;
+        }
+        if photon.pos.x.abs() > self.half_length_x_cm
+            || photon.pos.y.abs() > self.half_width_y_cm
+            || photon.dir.z <= 0.0
+            || photon.energy_kev <= self.cutoff_kev
+            || photon.weight <= 0.0
+            || self.thickness_z_cm <= 0.0
+        {
+            return;
+        }
+
+        let z_front = self.z_front_cm;
+        let z_back = z_front + self.thickness_z_cm;
+        let pitch = self.pixel_pitch_cm;
+        let sigma = self.cloud_sigma_cm.max(0.0);
+        let mut pad_hits: Vec<(i32, i32, f64)> = Vec::with_capacity(8);
+        let mut pending_annihilation: Option<(glam::DVec3, glam::DVec3)> = None;
+
+        let mut add_deposition = |x: f64, y: f64, dep_induced_kev: f64| {
+            if dep_induced_kev <= 0.0 {
+                return;
+            }
+            let ix0 = (x / pitch).floor() as i32;
+            let iy0 = (y / pitch).floor() as i32;
+            if sigma <= 1.0e-7 {
+                let cx = (f64::from(ix0) + 0.5) * pitch;
+                let cy = (f64::from(iy0) + 0.5) * pitch;
+                if cx.abs() <= self.half_length_x_cm && cy.abs() <= self.half_width_y_cm {
+                    if let Some(slot) = pad_hits.iter_mut().find(|p| p.0 == ix0 && p.1 == iy0) {
+                        slot.2 += dep_induced_kev;
+                    } else {
+                        pad_hits.push((ix0, iy0, dep_induced_kev));
+                    }
+                }
+                return;
+            }
+            // Exact separable 2D Gaussian pad integral across surrounding 3x3 anode pads
+            let inv_s2 = (std::f64::consts::SQRT_2 * sigma).recip();
+            let mut wx = [0.0_f64; 3];
+            let mut wy = [0.0_f64; 3];
+            let mut sum_wx = 0.0_f64;
+            let mut sum_wy = 0.0_f64;
+            for (idx, d) in (-1_i32..=1).enumerate() {
+                let kx = f64::from(ix0 + d);
+                let ky = f64::from(iy0 + d);
+                wx[idx] = 0.5
+                    * (erf_approx(((kx + 1.0) * pitch - x) * inv_s2)
+                        - erf_approx((kx * pitch - x) * inv_s2))
+                        .max(0.0);
+                wy[idx] = 0.5
+                    * (erf_approx(((ky + 1.0) * pitch - y) * inv_s2)
+                        - erf_approx((ky * pitch - y) * inv_s2))
+                        .max(0.0);
+                sum_wx += wx[idx];
+                sum_wy += wy[idx];
+            }
+            let norm = (sum_wx * sum_wy).max(1.0e-30);
+            for (ay, dy) in (-1_i32..=1).enumerate() {
+                let iy = iy0 + dy;
+                let cy = (f64::from(iy) + 0.5) * pitch;
+                if cy.abs() > self.half_width_y_cm || wy[ay] <= 1.0e-9 {
+                    continue;
+                }
+                for (ax, dx) in (-1_i32..=1).enumerate() {
+                    let ix = ix0 + dx;
+                    let cx = (f64::from(ix) + 0.5) * pitch;
+                    if cx.abs() > self.half_length_x_cm || wx[ax] <= 1.0e-9 {
+                        continue;
+                    }
+                    let q = dep_induced_kev * (wx[ax] * wy[ay]) / norm;
+                    if q > 1.0e-9 {
+                        if let Some(slot) = pad_hits.iter_mut().find(|p| p.0 == ix && p.1 == iy) {
+                            slot.2 += q;
+                        } else {
+                            pad_hits.push((ix, iy, q));
+                        }
+                    }
+                }
+            }
+        };
+
+        for _ in 0..64 {
+            if photon.energy_kev <= self.cutoff_kev {
+                if photon.energy_kev > 0.0 {
+                    let depth = (photon.pos.z - z_front).clamp(0.0, self.thickness_z_cm);
+                    let cce = self.cce_with_cloud(photon.pos.x, photon.pos.y, depth, sigma);
+                    let dep = photon.energy_kev * cce;
+                    photon.deposit_energy(dep);
+                    add_deposition(photon.pos.x, photon.pos.y, dep);
+                    photon.energy_kev = 0.0;
+                }
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
+                break;
+            }
+            let cs = crystal_table.lookup(photon.energy_kev, self.exclude_mask);
+            if cs.total <= 0.0 {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
+                break;
+            }
+            let step = -rng.uniform().max(1.0e-30).ln() / cs.total;
+            let next = photon.pos + photon.dir * step;
+            if next.z < z_front
+                || next.z > z_back
+                || next.x.abs() > self.half_length_x_cm
+                || next.y.abs() > self.half_width_y_cm
+            {
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    photon.pos = p2;
+                    photon.dir = d2;
+                    photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                    continue;
+                }
+                break;
+            }
+            photon.pos = next;
+            let depth = photon.pos.z - z_front;
+            let cce = self.cce_with_cloud(photon.pos.x, photon.pos.y, depth, sigma);
+
+            match sample_interaction(cs, rng) {
+                InteractionKind::Photoelectric => {
+                    if self.simulate_xrays
+                        && let Some(e_xray) = sample_k_xray(photon.energy_kev, crystal_table, rng)
+                    {
+                        let dep = (photon.energy_kev - e_xray) * cce;
+                        photon.deposit_energy(dep);
+                        add_deposition(photon.pos.x, photon.pos.y, dep);
+                        photon.energy_kev = e_xray;
+                        photon.dir = sample_isotropic(rng);
+                        photon.is_xray = true;
+                        continue;
+                    }
+                    let dep = photon.energy_kev * cce;
+                    photon.deposit_energy(dep);
+                    add_deposition(photon.pos.x, photon.pos.y, dep);
+                    photon.energy_kev = 0.0;
+                    if let Some((p2, d2)) = pending_annihilation.take() {
+                        photon.pos = p2;
+                        photon.dir = d2;
+                        photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                        continue;
+                    }
+                    break;
+                }
+                InteractionKind::Compton => {
+                    let (cos_t, new_e) = compton_scatter(photon.energy_kev, crystal_table, rng);
+                    let dep = (photon.energy_kev - new_e) * cce;
+                    photon.deposit_energy(dep);
+                    add_deposition(photon.pos.x, photon.pos.y, dep);
+                    photon.energy_kev = new_e;
+                    photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                }
+                InteractionKind::Rayleigh => {
+                    let cos_t = rayleigh_scatter(photon.energy_kev, crystal_table, rng);
+                    photon.dir = rotate_direction(photon.dir, cos_t, TAU * rng.uniform());
+                }
+                InteractionKind::PairProduction => {
+                    if photon.energy_kev >= 2.0 * ELECTRON_REST_MASS_KEV {
+                        let (dep_kin, dir1) = pair_production_photon(photon.energy_kev, rng);
+                        let dep = dep_kin * cce;
+                        photon.deposit_energy(dep);
+                        add_deposition(photon.pos.x, photon.pos.y, dep);
+                        pending_annihilation = Some((photon.pos, -dir1));
+                        photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                        photon.dir = dir1;
+                    } else {
+                        let dep = photon.energy_kev * cce;
+                        photon.deposit_energy(dep);
+                        add_deposition(photon.pos.x, photon.pos.y, dep);
+                        photon.energy_kev = 0.0;
+                        if let Some((p2, d2)) = pending_annihilation.take() {
+                            photon.pos = p2;
+                            photon.dir = d2;
+                            photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let thresh = self.cutoff_kev.max(1.0e-6);
+        let sigma_elec = self.fwhm_electronic_kev.max(0.0) / 2.354_820_045_030_949_3;
+        for (ix, iy, q_kev) in pad_hits {
+            if q_kev <= thresh {
+                continue;
+            }
+            let det_e = if self.simulate_resolution {
+                let var_fano = 0.14 * 0.004_64 * q_kev;
+                let sigma_e = (sigma_elec * sigma_elec + var_fano).sqrt();
+                (q_kev + rng.normal() * sigma_e).max(0.0)
+            } else {
+                q_kev
+            };
+            if det_e > 0.0 {
+                out.push(DetectionOutcome {
+                    detected_energy_kev: det_e,
+                    detected_xy_cm: [(f64::from(ix) + 0.5) * pitch, (f64::from(iy) + 0.5) * pitch],
+                    weight: photon.weight,
+                    scatter_order: photon.scatter_order,
+                });
+            }
+        }
     }
 
     /// Transport `photon` inside the CZT crystal with optional lateral Gaussian charge-cloud
@@ -355,6 +629,8 @@ mod tests {
             hole_mpath_cm: 100.0,
             cie_grid: None,
             fwhm_electronic_kev: 4.0,
+            cloud_sigma_cm: 0.0,
+            multi_pixel_readout: false,
             simulate_resolution: true,
             simulate_xrays: false,
             cutoff_kev: 0.0,
@@ -446,6 +722,8 @@ mod tests {
             hole_mpath_cm: 0.08,
             cie_grid: None,
             fwhm_electronic_kev: 0.0,
+            cloud_sigma_cm: 0.0,
+            multi_pixel_readout: false,
             simulate_resolution: false,
             simulate_xrays: true,
             cutoff_kev: 5.0,
@@ -530,5 +808,47 @@ mod tests {
             det.transport_with_cloud(&mut ph_cloud, &mix_tbl, 0.03, &mut rng)
                 .is_some()
         );
+
+        // Multi-anode per-pixel readout (`multi_pixel_readout = true`) + inter-pixel Gaussian charge sharing:
+        // a hit right on a pixel corner `(0.25, 0.25)` with `cloud_sigma_cm = 0.04` splits induced energy
+        // equally across the 4 sharing anode pads and conserves total induced energy!
+        let mut mp_det = CztDetector {
+            z_front_cm: 20.0,
+            thickness_z_cm: 2.0,
+            half_length_x_cm: 10.0,
+            half_width_y_cm: 10.0,
+            pixel_pitch_cm: 0.25,
+            electron_mpath_cm: 500.0,
+            hole_mpath_cm: 500.0,
+            cie_grid: None,
+            fwhm_electronic_kev: 0.0,
+            cloud_sigma_cm: 0.04,
+            multi_pixel_readout: true,
+            simulate_resolution: false,
+            simulate_xrays: false,
+            cutoff_kev: 1.0,
+            exclude_mask: 0,
+        };
+        let pure_pe_czt = make_czt_table(50.0, 0.0, 0.0, 0.0);
+        let mut pad_out = Vec::new();
+        let mut corner_ph = Photon::new(DVec3::new(0.25, 0.25, 20.0), DVec3::Z, 140.0, 1.0);
+        mp_det.transport_pixels(&mut corner_ph, &pure_pe_czt, &mut pad_out, &mut rng);
+        assert_eq!(pad_out.len(), 4, "corner charge cloud must split across 4 anode pads");
+        let sum_pad_e: f64 = pad_out.iter().map(|h| h.detected_energy_kev).sum();
+        assert!((sum_pad_e - corner_ph.deposited_energy_kev).abs() < 1e-6);
+
+        // Multi-site Compton + K-X-ray events with `cloud_sigma_cm = 0.0` produce >= 2 distinct anode hits
+        mp_det.cloud_sigma_cm = 0.0;
+        mp_det.simulate_xrays = true;
+        let compton_pe_czt = make_czt_table(1.5, 2.5, 0.0, 0.0);
+        let mut multi_hit_events = 0usize;
+        for _ in 0..300 {
+            let mut ph = Photon::new(DVec3::new(0.125, 0.125, 20.0), DVec3::Z, 364.0, 1.0);
+            mp_det.transport_pixels(&mut ph, &compton_pe_czt, &mut pad_out, &mut rng);
+            if pad_out.len() >= 2 {
+                multi_hit_events += 1;
+            }
+        }
+        assert!(multi_hit_events > 10, "expected multi-pixel Compton/K-X-ray CZT events");
     }
 }

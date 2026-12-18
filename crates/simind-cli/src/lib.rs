@@ -197,6 +197,7 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
                     cfg.params.collimator_shift_x_cm(),
                     cfg.params.collimator_shift_y_cm(),
                 ],
+                knife_edge_penetration: spec.collimator.pinhole_penetration,
             })
         }
         "fan_beam" | "fanbeam" => {
@@ -222,6 +223,7 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
                 slat_length_cm: spec.collimator.slat_height_cm.max(0.1),
                 slat_gap_x_cm: gap,
                 slat_pitch_x_cm: gap + septa,
+                knife_edge_penetration: spec.collimator.pinhole_penetration,
             })
         }
         _ => Collimator::from_config(&cfg, &ini, dual_cutoff_kev),
@@ -243,6 +245,8 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
             hole_mpath_cm: spec.detector.czt_hole_mpath_cm,
             cie_grid: None,
             fwhm_electronic_kev: spec.detector.czt_fwhm_electronic_kev,
+            cloud_sigma_cm: spec.detector.czt_cloud_sigma_cm,
+            multi_pixel_readout: spec.detector.czt_multi_pixel,
             simulate_resolution: detector.simulate_resolution,
             simulate_xrays: detector.simulate_xrays,
             cutoff_kev: detector.cutoff_kev,
