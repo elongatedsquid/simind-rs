@@ -297,6 +297,15 @@ impl GpuEngine {
                 "per-event listmode CSV scoring is currently CPU-only".to_owned(),
             ));
         }
+        if ctx.extra_scoring.collim_forced_sigma_pix > 0.0
+            || ctx.extra_scoring.pix_spectra
+            || ctx.extra_scoring.luke_num_bins > 0
+        {
+            return Err(GpuError::Unsupported(
+                "specialized collim_forced / pix_spectra / luke scorers are currently CPU-only"
+                    .to_owned(),
+            ));
+        }
 
         let cfg = &ctx.config;
         let ini = &ctx.ini;
@@ -710,7 +719,7 @@ impl GpuEngine {
         });
 
         let npix = ni * nj;
-        let mut total_proj_elems = npix * (nr_proj + num_extra_win * 2);
+        let mut total_proj_elems = npix * nr_proj * (1 + num_extra_win * 2);
         let std_err_off = if ctx.extra_scoring.std_error {
             let off = total_proj_elems as u32;
             total_proj_elems += npix * nr_proj;
@@ -1014,20 +1023,26 @@ impl GpuEngine {
         let mut total_scattwin = if ctx.energy_windows.is_empty() {
             None
         } else {
-            Some(ScattWinScorer::new(ctx.energy_windows.clone(), cfg))
+            Some(ScattWinScorer::with_projections(
+                ctx.energy_windows.clone(),
+                cfg,
+                nr_proj.max(1),
+            ))
         };
         if let Some(sw) = total_scattwin.as_mut() {
             let sw_base = nr_proj * npix;
             for wi in 0..num_extra_win {
-                let tot_base = sw_base + npix * (wi * 2);
-                let scat_base = sw_base + npix * (wi * 2 + 1);
-                for j in 0..nj {
-                    for i in 0..ni {
-                        let idx = j * ni + i;
-                        sw.total_proj[[wi, j, i]] =
-                            f64::from(f32::from_bits(proj_data[tot_base + idx]));
-                        sw.scatter_proj[[wi, j, i]] =
-                            f64::from(f32::from_bits(proj_data[scat_base + idx]));
+                for proj_idx in 0..nr_proj {
+                    let tot_base = sw_base + npix * ((wi * 2) * nr_proj + proj_idx);
+                    let scat_base = sw_base + npix * ((wi * 2 + 1) * nr_proj + proj_idx);
+                    for j in 0..nj {
+                        for i in 0..ni {
+                            let idx = j * ni + i;
+                            sw.total_proj[[wi, proj_idx, j, i]] =
+                                f64::from(f32::from_bits(proj_data[tot_base + idx]));
+                            sw.scatter_proj[[wi, proj_idx, j, i]] =
+                                f64::from(f32::from_bits(proj_data[scat_base + idx]));
+                        }
                     }
                 }
             }
@@ -1122,11 +1137,14 @@ impl GpuEngine {
             command_line: opts.command_line.clone(),
         };
 
-        let pileup_survival_fraction = if ctx.extra_scoring.pileup_dead_time_us > 0.0 {
-            Some((-total_spec_rate * ctx.extra_scoring.pileup_dead_time_us * 1.0e-6).exp())
-        } else {
-            None
-        };
+        let (pileup_survival_fraction, pileup_projections) =
+            if ctx.extra_scoring.pileup_dead_time_us > 0.0 {
+                let surv = (-total_spec_rate * ctx.extra_scoring.pileup_dead_time_us * 1.0e-6).exp();
+                let surv_f32 = surv as f32;
+                (Some(surv), Some(projections.mapv(|v| v * surv_f32)))
+            } else {
+                (None, None)
+            };
 
         let std_error = if ctx.extra_scoring.std_error {
             let mut arr = Array3::<f32>::zeros((nr_proj, nj, ni));
@@ -1178,6 +1196,10 @@ impl GpuEngine {
             penetrate_pen,
             penetrate_scat,
             pileup_survival_fraction,
+            pileup_projections,
+            collim_forced: None,
+            pix_spectra: None,
+            luke: None,
         })
     }
 }

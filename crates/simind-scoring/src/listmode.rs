@@ -1,7 +1,9 @@
-//! Event-by-event listmode scoring with structured CSV output.
+//! Event-by-event listmode scoring with streaming buffered CSV output.
 
-use std::fmt::Write as _;
-use std::fs;
+use crate::Scorer;
+use simind_core::Photon;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 /// Single listmode detection event.
@@ -63,10 +65,16 @@ impl ListmodeScorer {
     }
 
     fn write_csv_path(&self, path: &Path) -> simind_io::Result<()> {
-        let mut out = String::with_capacity(self.events.len() * 56 + 80);
-        out.push_str("x_cm,y_cm,energy_kev,weight,proj_index,scatter_order,collimator_flag,is_xray\n");
+        let map_err = |source| simind_io::IoError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        };
+        let file = File::create(path).map_err(map_err)?;
+        let mut out = BufWriter::with_capacity(64 * 1024, file);
+        out.write_all(b"x_cm,y_cm,energy_kev,weight,proj_index,scatter_order,collimator_flag,is_xray\n")
+            .map_err(map_err)?;
         for ev in &self.events {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "{:.5},{:.5},{:.3},{:.6e},{},{},{},{}",
                 ev.x_cm,
@@ -77,18 +85,37 @@ impl ListmodeScorer {
                 ev.scatter_order,
                 ev.collimator_flag,
                 u8::from(ev.is_xray),
-            );
+            )
+            .map_err(map_err)?;
         }
-        fs::write(path, out).map_err(|source| simind_io::IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })
+        out.flush().map_err(map_err)
+    }
+}
+
+impl Scorer for ListmodeScorer {
+    fn on_crystal_interact(&mut self, photon: &Photon) {
+        let c = photon.interaction_centroid();
+        self.record(
+            c.x,
+            c.y,
+            photon.deposited_energy_kev,
+            photon.weight,
+            0,
+            photon.scatter_order,
+            photon.collimator_flag,
+            photon.is_xray,
+        );
+    }
+
+    fn merge(&mut self, other: Self) {
+        Self::merge(self, other);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn listmode_record_clamping_merge_and_csv_roundtrip() {

@@ -59,9 +59,13 @@ fn extra_scorers_myocard_transmission_cover_and_czt_conservation_invariants() ->
         energy_windows: Vec::new(),
         extra_scoring: ExtraScoringConfig {
             listmode: true,
+            listmode_full_spectrum: true,
             std_error: true,
             penetrate: true,
             pileup_dead_time_us: 2.5,
+            collim_forced_sigma_pix: 1.5,
+            pix_spectra: true,
+            luke_num_bins: 8,
         },
     };
     // Narrow aperture and small matrix so peripheral scattered rays test both aperture and matrix clipping,
@@ -82,6 +86,10 @@ fn extra_scorers_myocard_transmission_cover_and_czt_conservation_invariants() ->
     assert_eq!(out.summary.total_histories, 2000);
     assert!(out.summary.is_all_finite());
     assert!(out.pileup_survival_fraction.is_some_and(|f| f > 0.0 && f <= 1.0));
+    assert!(out.pileup_projections.is_some());
+    assert!(out.collim_forced.is_some());
+    assert!(out.pix_spectra.as_ref().is_some_and(|ps| ps.spectra.sum() > 0.0));
+    assert!(out.luke.as_ref().is_some_and(|lk| lk.radial_bins.iter().sum::<f64>() > 0.0));
     assert!(out.std_error.is_some());
     assert!(out.listmode.is_some());
 
@@ -344,7 +352,7 @@ fn zero_hit_finiteness_and_analytical_fast_path_edge_regimes() -> Result<()> {
     vdens[[0, 0, 0]] = 0.0;
     let vp = VoxelPhantom::new(vdens, DVec3::ONE, 1.17, 0.2);
     let (vc, vi, ve, _) = SimSpec::default().to_engine_configs(&db)?;
-    let mut vctx = SimulationContext::new(vc, vi, h2o, nai, None, None, ve);
+    let mut vctx = SimulationContext::new(vc, vi, h2o.clone(), nai.clone(), None, None, ve);
     vctx.phantom = PhantomModel::Voxel(vp);
     let vout = run_simulation(
         &Arc::new(vctx),
@@ -357,5 +365,62 @@ fn zero_hit_finiteness_and_analytical_fast_path_edge_regimes() -> Result<()> {
         },
     );
     assert!(vout.summary.is_all_finite());
+
+    // Zero histories (histories_override = Some(0)) must never divide by 0.0 or produce NaN/Inf
+    let (zc, zi, ze, _) = SimSpec::default().to_engine_configs(&db)?;
+    let zero_hist_ctx = Arc::new(SimulationContext::new(zc, zi, h2o.clone(), nai.clone(), None, None, ze));
+    let zero_hist_out = run_simulation(
+        &zero_hist_ctx,
+        &RunOptions {
+            seed: 9,
+            histories_override: Some(0),
+            input_name: "zero_hist".to_owned(),
+            output_name: "zero_hist_out".to_owned(),
+            command_line: String::new(),
+        },
+    );
+    assert_eq!(zero_hist_out.summary.total_histories, 0);
+    assert_eq!(zero_hist_out.summary.initial_weight, 0.0);
+    assert!(zero_hist_out.summary.is_all_finite());
+
+    // External source behind an analytical water phantom must experience Beer-Lambert attenuation
+    // AND produce non-zero phantom scatter (both fast analytical path and general path)
+    let air = db.material("air")?;
+    let mut ext_spec = SimSpec::default();
+    ext_spec.phantom.kind = "box".to_owned();
+    ext_spec.phantom.half_dims_cm = [10.0, 10.0, 5.0]; // 10 cm Z chord [-5, +5]
+    ext_spec.source.kind = "point".to_owned();
+    ext_spec.source.position_cm = [0.0, 0.0, -8.0]; // exterior at z = -8 cm!
+    let (ec, ei, ee, _) = ext_spec.to_engine_configs(&db)?;
+    let ext_air_ctx = Arc::new(SimulationContext::new(
+        ec.clone(),
+        ei.clone(),
+        air,
+        nai.clone(),
+        None,
+        None,
+        ee,
+    ));
+    let ext_h2o_ctx = Arc::new(SimulationContext::new(ec, ei, h2o, nai, None, None, ee));
+    let ext_opts = RunOptions {
+        seed: 314,
+        histories_override: Some(25_000),
+        input_name: "ext".to_owned(),
+        output_name: "ext_out".to_owned(),
+        command_line: String::new(),
+    };
+    let out_air = run_simulation(&ext_air_ctx, &ext_opts);
+    let out_h2o = run_simulation(&ext_h2o_ctx, &ext_opts);
+    assert!(
+        out_h2o.summary.sensitivity_cps_mbq < 0.45 * out_air.summary.sensitivity_cps_mbq,
+        "external source through 10 cm H2O was not attenuated: H2O={}, air={}",
+        out_h2o.summary.sensitivity_cps_mbq,
+        out_air.summary.sensitivity_cps_mbq
+    );
+    assert!(
+        out_h2o.summary.scatter_to_primary > 0.01,
+        "external source produced zero phantom scatter: spr={}",
+        out_h2o.summary.scatter_to_primary
+    );
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Parallel Monte Carlo simulation runner replacing `MAIN__` (analytical & voxel phantoms,
 //! analytical/MC/Dual collimators, `.isd` isotopes, multi-projection SPECT, and `scattwin`).
 
-use crate::tally::Tally;
+use crate::tally::{Tally, TallyF64};
 use glam::{DVec3, Vec3};
 use ndarray::Array3;
 use rayon::prelude::*;
@@ -12,8 +12,8 @@ use simind_core::{
 };
 use wide::f32x8;
 use simind_detector::{
-    layer::transport_cover_layer, AnalyticalCollimator, Collimator, CztDetector,
-    ScintillationDetector,
+    compute_dual_cutoff_kev, layer::transport_cover_layer, AnalyticalCollimator, Collimator,
+    CztDetector, ScintillationDetector,
 };
 use simind_io::output::SimulationSummary;
 use simind_physics::{
@@ -24,7 +24,10 @@ use simind_physics::{
     sample_isotropic, sample_isotropic_f32, AnalyticalPhantom, AnalyticalSource, IsotopeSampler,
     JaszczakSource, MyocardSource, SpectOrbit, TransmissionSource, VoxelPhantom, VoxelSource,
 };
-use simind_scoring::{ListmodeScorer, PenetrateScorer, PileupScorer, ScattWinScorer, StdErrorScorer};
+use simind_scoring::{
+    CollimForcedScorer, ListmodeScorer, LukeScorer, PenetrateScorer, PileupScorer,
+    PixSpectraScorer, ScattWinScorer, StdErrorScorer,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -60,7 +63,11 @@ impl PhantomModel {
     ) -> f64 {
         match self {
             Self::Analytical(p) => {
-                let d = p.path_to_exit(pos, dir);
+                let d = if p.contains(pos) {
+                    p.path_to_exit_interior(pos, dir)
+                } else {
+                    p.ray_entry_and_chord(pos, dir).map_or(0.0, |(_, chord)| chord)
+                };
                 if d <= 0.0 {
                     0.0
                 } else {
@@ -101,15 +108,24 @@ impl SourceModel {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExtraScoringConfig {
     pub listmode: bool,
+    pub listmode_full_spectrum: bool,
     pub std_error: bool,
     pub penetrate: bool,
     pub pileup_dead_time_us: f64,
+    pub collim_forced_sigma_pix: f64,
+    pub pix_spectra: bool,
+    pub luke_num_bins: usize,
 }
 
 impl ExtraScoringConfig {
     #[inline]
-    pub const fn needs_per_event_hooks(&self) -> bool {
-        self.listmode || self.std_error || self.penetrate
+    pub fn needs_per_event_hooks(&self) -> bool {
+        self.listmode
+            || self.std_error
+            || self.penetrate
+            || self.collim_forced_sigma_pix > 0.0
+            || self.pix_spectra
+            || self.luke_num_bins > 0
     }
 }
 
@@ -150,7 +166,8 @@ impl SimulationContext {
         let phantom = PhantomModel::Analytical(AnalyticalPhantom::from_config(&config));
         let isotope = IsotopeSampler::Monoenergetic(config.params.photon_energy_kev().abs());
         let orbit = SpectOrbit::from_config(&config);
-        let collimator = Collimator::from_config(&config, &ini, 100.0);
+        let dual_cutoff = compute_dual_cutoff_kev(&config, &ini, None);
+        let collimator = Collimator::from_config(&config, &ini, dual_cutoff);
         let detector = ScintillationDetector::from_config(&config, &ini, energy_res_model);
         Self {
             config,
@@ -197,6 +214,10 @@ pub struct SimulationOutput {
     pub penetrate_pen: Option<Array3<f32>>,
     pub penetrate_scat: Option<Array3<f32>>,
     pub pileup_survival_fraction: Option<f64>,
+    pub pileup_projections: Option<Array3<f32>>,
+    pub collim_forced: Option<Array3<f32>>,
+    pub pix_spectra: Option<PixSpectraScorer>,
+    pub luke: Option<LukeScorer>,
 }
 
 /// Per-chunk optional extra scorers (only allocated when enabled).
@@ -205,13 +226,17 @@ struct ChunkExtras {
     listmode: Option<ListmodeScorer>,
     std_error: Option<StdErrorScorer>,
     penetrate: Option<PenetrateScorer>,
+    collim_forced: Option<CollimForcedScorer>,
+    pix_spectra: Option<PixSpectraScorer>,
+    luke: Option<LukeScorer>,
 }
 
 impl ChunkExtras {
     fn new(ctx: &SimulationContext, nj: usize, ni: usize) -> Self {
+        let p = &ctx.config.params;
         Self {
             scattwin: (!ctx.energy_windows.is_empty())
-                .then(|| ScattWinScorer::new(ctx.energy_windows.clone(), &ctx.config)),
+                .then(|| ScattWinScorer::with_projections(ctx.energy_windows.clone(), &ctx.config, 1)),
             listmode: ctx.extra_scoring.listmode.then(ListmodeScorer::new),
             std_error: ctx
                 .extra_scoring
@@ -221,6 +246,13 @@ impl ChunkExtras {
                 .extra_scoring
                 .penetrate
                 .then(|| PenetrateScorer::new(nj, ni)),
+            collim_forced: (ctx.extra_scoring.collim_forced_sigma_pix > 0.0)
+                .then(|| CollimForcedScorer::new(nj, ni)),
+            pix_spectra: ctx.extra_scoring.pix_spectra.then(|| {
+                PixSpectraScorer::new(nj, ni, p.num_energy_channels(), p.kev_per_channel())
+            }),
+            luke: (ctx.extra_scoring.luke_num_bins > 0)
+                .then(|| LukeScorer::new(ctx.extra_scoring.luke_num_bins, p.pixel_size_cm())),
         }
     }
 
@@ -235,6 +267,15 @@ impl ChunkExtras {
             a.merge(b);
         }
         if let (Some(a), Some(b)) = (self.penetrate.as_mut(), other.penetrate.as_ref()) {
+            a.merge(b);
+        }
+        if let (Some(a), Some(b)) = (self.collim_forced.as_mut(), other.collim_forced.as_ref()) {
+            a.merge(b);
+        }
+        if let (Some(a), Some(b)) = (self.pix_spectra.as_mut(), other.pix_spectra.as_ref()) {
+            a.merge(b);
+        }
+        if let (Some(a), Some(b)) = (self.luke.as_mut(), other.luke.as_ref()) {
             a.merge(b);
         }
     }
@@ -259,8 +300,11 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
         .isotope
         .photons_per_decay()
         .unwrap_or_else(|| cfg.params.photons_per_decay());
-    let initial_weight =
-        (1.0e6 * cfg.params.activity_mbq() * gamma) / (total_histories_per_proj as f64);
+    let initial_weight = if total_histories_per_proj > 0 {
+        (1.0e6 * cfg.params.activity_mbq() * gamma) / (total_histories_per_proj as f64)
+    } else {
+        0.0
+    };
 
     let max_scatter = if cfg.flags.simulate_phantom_scatter() {
         ini.max_scatter_phantom
@@ -280,11 +324,15 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
     let ni = cfg.params.matrix_size_i();
     let nj = cfg.params.matrix_size_j();
     let mut projections = Array3::<f32>::zeros((nr_proj, nj, ni));
-    let mut total_tally = Tally::new(cfg, max_scatter);
+    let mut total_tally = TallyF64::new(cfg, max_scatter);
     let mut total_scattwin = if ctx.energy_windows.is_empty() {
         None
     } else {
-        Some(ScattWinScorer::new(ctx.energy_windows.clone(), cfg))
+        Some(ScattWinScorer::with_projections(
+            ctx.energy_windows.clone(),
+            cfg,
+            nr_proj.max(1),
+        ))
     };
     let mut total_listmode = ctx.extra_scoring.listmode.then(ListmodeScorer::new);
     let mut total_std_err = ctx
@@ -303,11 +351,33 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
         .extra_scoring
         .penetrate
         .then(|| Array3::<f32>::zeros((nr_proj, nj, ni)));
+    let mut total_collim_forced = (ctx.extra_scoring.collim_forced_sigma_pix > 0.0)
+        .then(|| Array3::<f32>::zeros((nr_proj, nj, ni)));
+    let mut total_pix_spectra = ctx.extra_scoring.pix_spectra.then(|| {
+        PixSpectraScorer::new(
+            nj,
+            ni,
+            cfg.params.num_energy_channels(),
+            cfg.params.kev_per_channel(),
+        )
+    });
+    let mut total_luke = (ctx.extra_scoring.luke_num_bins > 0)
+        .then(|| LukeScorer::new(ctx.extra_scoring.luke_num_bins, cfg.params.pixel_size_cm()));
 
     let num_threads = rayon::current_num_threads().max(1);
-    let num_chunks = (num_threads * 8).min(total_histories_per_proj.max(1) as usize);
-    let base_chunk = total_histories_per_proj / (num_chunks as u64);
-    let rem = total_histories_per_proj % (num_chunks as u64);
+    let num_chunks = if total_histories_per_proj == 0 {
+        0
+    } else {
+        (num_threads * 8).min(total_histories_per_proj as usize)
+    };
+    let (base_chunk, rem) = if num_chunks > 0 {
+        (
+            total_histories_per_proj / (num_chunks as u64),
+            total_histories_per_proj % (num_chunks as u64),
+        )
+    } else {
+        (0, 0)
+    };
 
     let base_distance_cm = cfg.params.distance_to_detector_cm();
     for (proj_idx, &angle_rad) in ctx.orbit.angles_rad.iter().enumerate() {
@@ -315,7 +385,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
         let proj_seed = opts.seed.wrapping_add((proj_idx as u64).wrapping_mul(0x517c_c1b7));
         let master_rng = XoshiroRng::from_seed_u64(proj_seed);
 
-        let (proj_tally, proj_extras): (Tally, ChunkExtras) = (0..num_chunks)
+        let (proj_tally, proj_extras): (TallyF64, ChunkExtras) = (0..num_chunks)
             .into_par_iter()
             .map(|chunk_idx| {
                 let n_hist = base_chunk + u64::from((chunk_idx as u64) < rem);
@@ -339,10 +409,12 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
                     &mut tally,
                     &mut extras,
                 );
-                (tally, extras)
+                let mut t64 = TallyF64::new(cfg, max_scatter);
+                t64.merge_tally(&tally);
+                (t64, extras)
             })
             .reduce(
-                || (Tally::new(cfg, max_scatter), ChunkExtras::new(ctx, nj, ni)),
+                || (TallyF64::new(cfg, max_scatter), ChunkExtras::new(ctx, nj, ni)),
                 |(mut acc_t, mut acc_e), (part_t, part_e)| {
                     acc_t.merge(&part_t);
                     acc_e.merge(part_e);
@@ -352,12 +424,12 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
 
         for j in 0..nj {
             for i in 0..ni {
-                projections[[proj_idx, j, i]] = proj_tally.projection[[j, i]];
+                projections[[proj_idx, j, i]] = proj_tally.projection[[j, i]] as f32;
             }
         }
         total_tally.merge(&proj_tally);
         if let (Some(a), Some(b)) = (total_scattwin.as_mut(), proj_extras.scattwin.as_ref()) {
-            a.merge(b);
+            a.merge_projection(proj_idx, b);
         }
         if let (Some(a), Some(b)) = (total_listmode.as_mut(), proj_extras.listmode) {
             a.merge(b);
@@ -384,10 +456,26 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
                 }
             }
         }
+        if let (Some(dst), Some(cf)) =
+            (total_collim_forced.as_mut(), proj_extras.collim_forced.as_ref())
+        {
+            let conv = cf.convolve_gaussian_2d(ctx.extra_scoring.collim_forced_sigma_pix);
+            for j in 0..nj {
+                for i in 0..ni {
+                    dst[[proj_idx, j, i]] = conv[[j, i]] as f32;
+                }
+            }
+        }
+        if let (Some(a), Some(b)) = (total_pix_spectra.as_mut(), proj_extras.pix_spectra.as_ref()) {
+            a.merge(b);
+        }
+        if let (Some(a), Some(b)) = (total_luke.as_mut(), proj_extras.luke.as_ref()) {
+            a.merge(b);
+        }
     }
 
     let elapsed_secs = start.elapsed().as_secs_f64();
-    let proj_norm = nr_proj as f64;
+    let proj_norm = (nr_proj.max(1)) as f64;
 
     let ewin_total = (total_tally.primary_ewin_weight + total_tally.scatter_ewin_weight) / proj_norm;
     let total_spec_rate = total_tally.total_spectrum_weight / proj_norm;
@@ -434,7 +522,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
     let spectrum: Vec<f64> = total_tally
         .spectrum
         .iter()
-        .map(|&v| f64::from(v) / proj_norm)
+        .map(|&v| v / proj_norm)
         .collect();
     let max_value_spectrum = spectrum.iter().copied().fold(0.0_f64, f64::max);
     let max_value_projection = projections
@@ -466,15 +554,19 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
         command_line: opts.command_line.clone(),
     };
 
-    let pileup_survival_fraction = if ctx.extra_scoring.pileup_dead_time_us > 0.0 {
-        let p = PileupScorer::new(
-            ctx.extra_scoring.pileup_dead_time_us * 1.0e-6,
-            total_spec_rate,
-        );
-        Some(p.survival_fraction())
-    } else {
-        None
-    };
+    let (pileup_survival_fraction, pileup_projections) =
+        if ctx.extra_scoring.pileup_dead_time_us > 0.0 {
+            let p = PileupScorer::new(
+                ctx.extra_scoring.pileup_dead_time_us * 1.0e-6,
+                total_spec_rate,
+            );
+            (
+                Some(p.survival_fraction()),
+                Some(p.apply_paralyzable_projection(&projections)),
+            )
+        } else {
+            (None, None)
+        };
 
     SimulationOutput {
         summary,
@@ -487,6 +579,10 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
         penetrate_pen: total_pen_pen,
         penetrate_scat: total_pen_scat,
         pileup_survival_fraction,
+        pileup_projections,
+        collim_forced: total_collim_forced,
+        pix_spectra: total_pix_spectra,
+        luke: total_luke,
     }
 }
 
@@ -502,8 +598,8 @@ fn simulate_chunk<R: SimRng>(
     max_scatter: u32,
     ewin_low: f64,
     ewin_high: f64,
-    kev_per_ch: f64,
-    pixsiz: f64,
+    inv_kev_per_ch: f64,
+    inv_pixsiz: f64,
     rng: &mut R,
     tally: &mut Tally,
     extras: &mut ChunkExtras,
@@ -545,8 +641,8 @@ fn simulate_chunk<R: SimRng>(
             linear_theta,
             ewin_low,
             ewin_high,
-            kev_per_ch,
-            pixsiz,
+            inv_kev_per_ch,
+            inv_pixsiz,
             rng,
             tally,
         );
@@ -607,10 +703,10 @@ fn simulate_chunk<R: SimRng>(
                     cover_excl,
                     cover_xrays,
                     cutoff_kev,
-                    kev_per_ch,
+                    inv_kev_per_ch,
                     ewin_low,
                     ewin_high,
-                    pixsiz,
+                    inv_pixsiz,
                     rng,
                     tally,
                     extras,
@@ -618,8 +714,8 @@ fn simulate_chunk<R: SimRng>(
             }
         }
 
-        // 2. Phantom scatter loop (orders 1..=max_scatter)
-        if max_scatter == 0 || !ctx.phantom.contains(origin_phant) {
+        // 2. Phantom scatter loop (orders 1..=max_scatter; supports exterior rays intersecting phantom)
+        if max_scatter == 0 {
             continue;
         }
 
@@ -645,12 +741,22 @@ fn simulate_chunk<R: SimRng>(
                 .clamp(1.0e-15, tau_exit * 0.999_999);
 
             let (new_pos, is_secondary) = match &ctx.phantom {
-                PhantomModel::Analytical(_) => {
+                PhantomModel::Analytical(a) => {
+                    let (start_pos, d_chord) = if a.contains(analog.pos) {
+                        (analog.pos, a.path_to_exit_interior(analog.pos, analog.dir))
+                    } else if let Some((t_enter, chord)) =
+                        a.ray_entry_and_chord(analog.pos, analog.dir)
+                    {
+                        (analog.pos + analog.dir * (t_enter + 1.0e-7), chord)
+                    } else {
+                        break;
+                    };
                     let cs = ctx.phantom_table.lookup(analog.energy_kev, phantom_excl1);
-                    (analog.pos + analog.dir * (target_tau * cs.inv_total), false)
+                    let step = (target_tau * cs.inv_total).min(d_chord * 0.999_999);
+                    (start_pos + analog.dir * step, false)
                 }
-                PhantomModel::Voxel(v) => v
-                    .step_by_optical_depth(
+                PhantomModel::Voxel(v) => {
+                    let Some(hit) = v.step_by_optical_depth(
                         analog.pos,
                         analog.dir,
                         target_tau,
@@ -659,8 +765,11 @@ fn simulate_chunk<R: SimRng>(
                         ctx.phantom_secondary_table.as_ref(),
                         phantom_excl1,
                         phantom_excl2,
-                    )
-                    .unwrap_or((analog.pos, false)),
+                    ) else {
+                        break;
+                    };
+                    hit
+                }
             };
             analog.pos = new_pos;
 
@@ -734,10 +843,10 @@ fn simulate_chunk<R: SimRng>(
                             cover_excl,
                             cover_xrays,
                             cutoff_kev,
-                            kev_per_ch,
+                            inv_kev_per_ch,
                             ewin_low,
                             ewin_high,
-                            pixsiz,
+                            inv_pixsiz,
                             rng,
                             tally,
                             extras,
@@ -996,9 +1105,10 @@ fn simulate_chunk_analytical<R: SimRng>(
                             break;
                         }
                         let p_interact = 1.0_f32 - fast_exp_f32(-tau_exit);
-                        let step = -fast_ln_f32(
+                        let step = (-fast_ln_f32(
                             (1.0_f32 - rng.uniform_f32() * p_interact).max(1.0e-30_f32),
-                        ) * cs.inv_total;
+                        ) * cs.inv_total)
+                            .min(d_exit * 0.999_9_f32);
                         analog_pos += analog_dir * step;
 
                         let mu_scatter = cs.compton + cs.coherent;
@@ -1132,11 +1242,14 @@ fn simulate_chunk_analytical<R: SimRng>(
                 } else {
                     SpectOrbit::rotate_around_x_trig(dir_cam, -sin_a, cos_a)
                 };
-                let tau = if origin_in_phantom {
-                    cs_hv0.total * phantom.path_to_exit_interior(origin_phant, dir_phant)
+                let d_chord = if origin_in_phantom {
+                    phantom.path_to_exit_interior(origin_phant, dir_phant)
                 } else {
-                    0.0
+                    phantom
+                        .ray_entry_and_chord(origin_phant, dir_phant)
+                        .map_or(0.0, |(_, chord)| chord)
                 };
+                let tau = cs_hv0.total * d_chord;
                 let w_enter = initial_weight * w_geom * fast_exp(-tau);
                 if w_enter > 0.0 {
                     tally.entering_crystal_weight += w_enter;
@@ -1160,13 +1273,19 @@ fn simulate_chunk_analytical<R: SimRng>(
             }
         }
 
-        // 2. Phantom scatter loop (orders 1..=max_scatter)
-        if max_scatter == 0 || !origin_in_phantom {
+        // 2. Phantom scatter loop (orders 1..=max_scatter; supports exterior rays intersecting phantom)
+        if max_scatter == 0 {
             continue;
         }
 
-        let mut analog_pos = origin_phant;
         let mut analog_dir = sample_isotropic(rng);
+        let mut analog_pos = if origin_in_phantom {
+            origin_phant
+        } else if let Some((t_enter, _)) = phantom.ray_entry_and_chord(origin_phant, analog_dir) {
+            origin_phant + analog_dir * (t_enter + 1.0e-7)
+        } else {
+            continue;
+        };
         let mut analog_e = hv0;
         let mut analog_w = initial_weight;
         let mut cs = cs_hv0;
@@ -1187,7 +1306,8 @@ fn simulate_chunk_analytical<R: SimRng>(
                 break;
             }
             let p_interact = 1.0 - fast_exp(-tau_exit);
-            let step = -fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30)) * cs.inv_total;
+            let step = (-fast_ln((1.0 - rng.uniform() * p_interact).max(1.0e-30)) * cs.inv_total)
+                .min(d_exit * 0.999_999);
             analog_pos += analog_dir * step;
 
             let mu_scatter = cs.compton + cs.coherent;
@@ -1283,10 +1403,10 @@ fn trace_to_detector<R: SimRng>(
     cover_excl: u8,
     cover_xrays: bool,
     cutoff_kev: f64,
-    kev_per_ch: f64,
+    inv_kev_per_ch: f64,
     ewin_low: f64,
     ewin_high: f64,
-    pixsiz: f64,
+    inv_pixsiz: f64,
     rng: &mut R,
     tally: &mut Tally,
     extras: &mut ChunkExtras,
@@ -1341,7 +1461,7 @@ fn trace_to_detector<R: SimRng>(
         )
     };
     if let Some(outcome) = outcome {
-        tally.record_detection(&outcome, kev_per_ch, ewin_low, ewin_high, pixsiz);
+        tally.record_detection(&outcome, inv_kev_per_ch, ewin_low, ewin_high, inv_pixsiz);
         if let Some(sw) = extras.scattwin.as_mut() {
             sw.record_hit(
                 outcome.detected_energy_kev,
@@ -1350,8 +1470,37 @@ fn trace_to_detector<R: SimRng>(
                 outcome.scatter_order,
             );
         }
+        if ctx.extra_scoring.listmode_full_spectrum
+            && let Some(lm) = extras.listmode.as_mut()
+        {
+            lm.record(
+                outcome.detected_xy_cm[0],
+                outcome.detected_xy_cm[1],
+                outcome.detected_energy_kev,
+                outcome.weight,
+                proj_idx,
+                outcome.scatter_order,
+                col_flag,
+                is_xray,
+            );
+        }
+        let (nj, ni) = tally.projection.dim();
+        let fx = outcome.detected_xy_cm[0] * inv_pixsiz + (ni as f64) * 0.5;
+        let fy = outcome.detected_xy_cm[1] * inv_pixsiz + (nj as f64) * 0.5;
+        let pix_ij = if fx >= 0.0 && fy >= 0.0 {
+            let i = fx as usize;
+            let j = fy as usize;
+            (i < ni && j < nj).then_some((j, i))
+        } else {
+            None
+        };
+        if let (Some(ps), Some((j, i))) = (extras.pix_spectra.as_mut(), pix_ij) {
+            ps.record(j, i, outcome.detected_energy_kev, outcome.weight);
+        }
         if outcome.detected_energy_kev >= ewin_low && outcome.detected_energy_kev <= ewin_high {
-            if let Some(lm) = extras.listmode.as_mut() {
+            if !ctx.extra_scoring.listmode_full_spectrum
+                && let Some(lm) = extras.listmode.as_mut()
+            {
                 lm.record(
                     outcome.detected_xy_cm[0],
                     outcome.detected_xy_cm[1],
@@ -1363,21 +1512,22 @@ fn trace_to_detector<R: SimRng>(
                     is_xray,
                 );
             }
-            if extras.std_error.is_some() || extras.penetrate.is_some() {
-                let (nj, ni) = tally.projection.dim();
-                let fx = outcome.detected_xy_cm[0] * pixsiz + (ni as f64) * 0.5;
-                let fy = outcome.detected_xy_cm[1] * pixsiz + (nj as f64) * 0.5;
-                if fx >= 0.0 && fy >= 0.0 {
-                    let i = fx as usize;
-                    let j = fy as usize;
-                    if i < ni && j < nj {
-                        if let Some(se) = extras.std_error.as_mut() {
-                            se.record(j, i, outcome.weight);
-                        }
-                        if let Some(pen) = extras.penetrate.as_mut() {
-                            pen.record(j, i, outcome.weight, col_flag);
-                        }
-                    }
+            if let Some(lk) = extras.luke.as_mut() {
+                lk.record(
+                    outcome.detected_xy_cm[0],
+                    outcome.detected_xy_cm[1],
+                    outcome.weight,
+                );
+            }
+            if let Some((j, i)) = pix_ij {
+                if let Some(se) = extras.std_error.as_mut() {
+                    se.record(j, i, outcome.weight);
+                }
+                if let Some(pen) = extras.penetrate.as_mut() {
+                    pen.record(j, i, outcome.weight, col_flag);
+                }
+                if let Some(cf) = extras.collim_forced.as_mut() {
+                    cf.record(j, i, outcome.weight);
                 }
             }
         }

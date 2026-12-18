@@ -280,12 +280,20 @@ pub struct ScoringSection {
     pub extra_windows: Vec<EnergyWindow>,
     /// Write per-event list-mode output (`listmode.csv`).
     pub listmode: bool,
+    /// Record list-mode events across the full pulse-height spectrum instead of gating inside the main energy window.
+    pub listmode_full_spectrum: bool,
     /// Write pixel-wise Monte Carlo standard error (`std_error.nii.gz`).
     pub std_error: bool,
     /// Write geometric / septal-penetration / septal-scatter split projections (`penetrate_*.nii.gz`).
     pub penetrate: bool,
     /// Optional paralyzable dead-time in microseconds (`> 0.0` records pileup loss metrics).
     pub pileup_dead_time_us: f64,
+    /// Optional 2D FFT Gaussian collimator PSF blur sigma in pixels (`iscore_routine == 3`, `> 0.0` writes `collim_forced.nii.gz`).
+    pub collim_forced_sigma_pix: f64,
+    /// Record per-pixel pulse-height spectra (`iscore_routine == 7`, writes `pix_spectra.nii.gz`).
+    pub pix_spectra: bool,
+    /// Number of radial bins (`dr = pixel_size_cm`) for radial/MBP `LukeScorer` (`iscore_routine == 11`, `> 0` writes `luke_radial.csv`).
+    pub luke_num_bins: usize,
 }
 
 impl Default for ScoringSection {
@@ -300,9 +308,13 @@ impl Default for ScoringSection {
             energy_window_high_kev: 154.0,
             extra_windows: Vec::new(),
             listmode: false,
+            listmode_full_spectrum: false,
             std_error: false,
             penetrate: false,
             pileup_dead_time_us: 0.0,
+            collim_forced_sigma_pix: 0.0,
+            pix_spectra: false,
+            luke_num_bins: 0,
         }
     }
 }
@@ -521,12 +533,18 @@ impl SimSpec {
             (1.0, "scattwin")
         } else if self.scoring.listmode {
             (2.0, "listmode")
+        } else if self.scoring.collim_forced_sigma_pix > 0.0 {
+            (3.0, "collim_forced")
         } else if self.scoring.penetrate {
             (4.0, "penetrate")
         } else if self.scoring.std_error {
             (5.0, "std_error")
         } else if self.scoring.pileup_dead_time_us > 0.0 {
             (6.0, "pileup")
+        } else if self.scoring.pix_spectra {
+            (7.0, "pix_spectra")
+        } else if self.scoring.luke_num_bins > 0 {
+            (11.0, "luke")
         } else {
             (0.0, "none")
         };

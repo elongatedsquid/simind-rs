@@ -5,8 +5,8 @@ use clap::Parser;
 use glam::DVec3;
 use simind_core::JaszczakSphere;
 use simind_detector::{
-    Collimator, CztDetector, FanBeamCollimator, PinholeCollimator, ScintillationDetector,
-    SlitSlatCollimator,
+    compute_dual_cutoff_kev, AnalyticalCollimator, Collimator, CztDetector, FanBeamCollimator,
+    PinholeCollimator, ScintillationDetector, SlitSlatCollimator,
 };
 use simind_engine::{
     run_simulation, ExtraScoringConfig, PhantomModel, RunOptions, SimulationContext, SourceModel,
@@ -179,16 +179,19 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
     if let Some(radii) = &spec.orbit.radii_cm {
         orbit = orbit.with_radii_cm(radii.clone());
     }
-    let max_collim_mu = collimator_table
-        .lookup(spec.source.energy_kev.abs().max(20.0), 0)
-        .total;
+    let dual_cutoff_kev = compute_dual_cutoff_kev(&cfg, &ini, Some(&collimator_table));
     let mut detector = ScintillationDetector::from_config(&cfg, &ini, energy_res_model);
     let collimator = match spec.collimator.mode.to_ascii_lowercase().as_str() {
         "pinhole" => {
             let z_ap = cfg.params.distance_to_detector_cm();
             let f = spec.collimator.focal_length_cm.max(1.0);
             let z_det = z_ap + f;
-            detector.z_front_cm = z_det;
+            let cover_off = if cfg.flags.simulate_cover() {
+                cfg.params.cover_thickness_cm().max(0.0)
+            } else {
+                0.0
+            };
+            detector.z_front_cm = z_det + cover_off;
             Collimator::Pinhole(PinholeCollimator {
                 z_aperture_cm: z_ap,
                 z_detector_cm: z_det,
@@ -198,23 +201,25 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
             })
         }
         "fan_beam" | "fanbeam" => {
-            let z_det = detector.z_front_cm;
-            let l = cfg.params.collimator_thickness_cm().max(0.5);
-            let r = 0.5 * cfg.params.collimator_hole_x_cm().max(0.05);
-            let pitch = cfg.params.collimator_hole_x_cm() + cfg.params.collimator_septa_x_cm();
+            let ana = AnalyticalCollimator::from_config(&cfg);
             Collimator::FanBeam(FanBeamCollimator {
-                z_detector_cm: z_det,
-                length_cm: l,
+                z_detector_cm: ana.z_detector_cm,
+                length_cm: ana.length_cm,
                 focal_length_cm: spec.collimator.focal_length_cm,
-                equiv_hole_radius_cm: r,
-                unit_cell_area_cm2: (pitch * pitch).max(1.0e-4),
+                equiv_hole_radius_cm: ana.equiv_hole_radius_cm,
+                unit_cell_area_cm2: ana.unit_cell_area_cm2,
             })
         }
         "slit_slat" | "slitslat" => {
             let z_slit = cfg.params.distance_to_detector_cm();
             let f = spec.collimator.focal_length_cm.max(1.0);
             let z_det = z_slit + f;
-            detector.z_front_cm = z_det;
+            let cover_off = if cfg.flags.simulate_cover() {
+                cfg.params.cover_thickness_cm().max(0.0)
+            } else {
+                0.0
+            };
+            detector.z_front_cm = z_det + cover_off;
             let gap = spec.collimator.slat_gap_cm.max(0.01);
             let septa = spec.collimator.slat_septa_cm.max(0.0);
             Collimator::SlitSlat(SlitSlatCollimator {
@@ -226,7 +231,7 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
                 slat_pitch_x_cm: gap + septa,
             })
         }
-        _ => Collimator::from_config(&cfg, &ini, max_collim_mu),
+        _ => Collimator::from_config(&cfg, &ini, dual_cutoff_kev),
     };
     let czt_detector = if spec.detector.model.eq_ignore_ascii_case("czt") {
         Some(CztDetector {
@@ -266,9 +271,13 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
         energy_windows,
         extra_scoring: ExtraScoringConfig {
             listmode: spec.scoring.listmode,
+            listmode_full_spectrum: spec.scoring.listmode_full_spectrum,
             std_error: spec.scoring.std_error,
             penetrate: spec.scoring.penetrate,
             pileup_dead_time_us: spec.scoring.pileup_dead_time_us,
+            collim_forced_sigma_pix: spec.scoring.collim_forced_sigma_pix,
+            pix_spectra: spec.scoring.pix_spectra,
+            luke_num_bins: spec.scoring.luke_num_bins,
         },
     });
 
@@ -327,6 +336,24 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
     }
     if let Some(surv) = out.pileup_survival_fraction {
         println!("  Pileup survival fraction (paralyzable): {surv:.5}");
+    }
+    if let Some(pp) = &out.pileup_projections {
+        write_nifti_f32(cli.output.join("pileup_projections.nii.gz"), pp, spacing)?;
+    }
+    if let Some(cf) = &out.collim_forced {
+        write_nifti_f32(cli.output.join("collim_forced.nii.gz"), cf, spacing)?;
+    }
+    if let Some(ps) = &out.pix_spectra {
+        ps.write_nifti(cli.output.join("pix_spectra.nii.gz"), spacing)?;
+    }
+    if let Some(lk) = &out.luke {
+        use std::fmt::Write as _;
+        let mut csv = String::from("bin,r_mid_cm,counts\n");
+        for (idx, &val) in lk.radial_bins.iter().enumerate() {
+            let r_mid = (idx as f64 + 0.5) * lk.dr_cm;
+            let _ = writeln!(csv, "{idx},{r_mid:.5},{val:.6e}");
+        }
+        fs::write(cli.output.join("luke_radial.csv"), csv)?;
     }
 
     let s = &out.summary;

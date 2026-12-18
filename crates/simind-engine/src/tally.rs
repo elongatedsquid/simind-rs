@@ -117,6 +117,84 @@ impl Tally {
     }
 }
 
+/// Full-precision `f64` reduction accumulator across chunks and SPECT projections, eliminating
+/// `f32` mantissa stagnation at $10^8+$ histories while keeping per-thread chunk `Tally` L1d-compact.
+#[derive(Debug, Clone)]
+pub struct TallyF64 {
+    pub projection: Array2<f64>,
+    pub spectrum: Vec<f64>,
+    pub detector_hits: u64,
+    pub entering_crystal_weight: f64,
+    pub primary_ewin_weight: f64,
+    pub scatter_ewin_weight: f64,
+    pub scatter_order_ewin: Vec<f64>,
+    pub total_spectrum_weight: f64,
+}
+
+impl TallyF64 {
+    pub fn new(cfg: &SimConfig, max_scatter_orders: u32) -> Self {
+        let ni = cfg.params.matrix_size_i();
+        let nj = cfg.params.matrix_size_j();
+        let nrchan = cfg.params.num_energy_channels();
+        Self {
+            projection: Array2::zeros((nj, ni)),
+            spectrum: vec![0.0; nrchan],
+            detector_hits: 0,
+            entering_crystal_weight: 0.0,
+            primary_ewin_weight: 0.0,
+            scatter_ewin_weight: 0.0,
+            scatter_order_ewin: vec![0.0; max_scatter_orders as usize],
+            total_spectrum_weight: 0.0,
+        }
+    }
+
+    pub fn merge_tally(&mut self, other: &Tally) {
+        let (nj, ni) = self.projection.dim();
+        let (onj, oni) = other.projection.dim();
+        if nj == onj && ni == oni {
+            for j in 0..nj {
+                for i in 0..ni {
+                    self.projection[[j, i]] += f64::from(other.projection[[j, i]]);
+                }
+            }
+        }
+        for (a, &b) in self.spectrum.iter_mut().zip(&other.spectrum) {
+            *a += f64::from(b);
+        }
+        self.detector_hits += other.detector_hits;
+        self.entering_crystal_weight += other.entering_crystal_weight;
+        self.primary_ewin_weight += other.primary_ewin_weight;
+        self.scatter_ewin_weight += other.scatter_ewin_weight;
+        for (a, &b) in self
+            .scatter_order_ewin
+            .iter_mut()
+            .zip(&other.scatter_order_ewin)
+        {
+            *a += b;
+        }
+        self.total_spectrum_weight += other.total_spectrum_weight;
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.projection += &other.projection;
+        for (a, &b) in self.spectrum.iter_mut().zip(&other.spectrum) {
+            *a += b;
+        }
+        self.detector_hits += other.detector_hits;
+        self.entering_crystal_weight += other.entering_crystal_weight;
+        self.primary_ewin_weight += other.primary_ewin_weight;
+        self.scatter_ewin_weight += other.scatter_ewin_weight;
+        for (a, &b) in self
+            .scatter_order_ewin
+            .iter_mut()
+            .zip(&other.scatter_order_ewin)
+        {
+            *a += b;
+        }
+        self.total_spectrum_weight += other.total_spectrum_weight;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +262,18 @@ mod tests {
         assert!((t_a.scatter_ewin_weight - 2.0).abs() < 1e-12);
         assert!((t_a.scatter_order_ewin[0] - 0.5).abs() < 1e-12);
         assert!((t_a.projection[[2, 2]] - 5.5).abs() < 1e-5);
+
+        // f64 cross-chunk accumulation avoids f32 mantissa stagnation at 2^24 (16_777_216.0 + 1.0)
+        let mut big = Tally::new(&cfg, 1);
+        big.projection[[0, 0]] = 16_777_216.0_f32;
+        big.spectrum[0] = 16_777_216.0_f32;
+        let mut small = Tally::new(&cfg, 1);
+        small.projection[[0, 0]] = 1.0_f32;
+        small.spectrum[0] = 1.0_f32;
+        let mut acc64 = TallyF64::new(&cfg, 1);
+        acc64.merge_tally(&big);
+        acc64.merge_tally(&small);
+        assert_eq!(acc64.projection[[0, 0]], 16_777_217.0_f64);
+        assert_eq!(acc64.spectrum[0], 16_777_217.0_f64);
     }
 }

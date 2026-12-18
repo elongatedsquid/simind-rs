@@ -340,6 +340,8 @@ extra_windows = [
     for (&tv, &sv) in wt.iter().zip(ws.iter()) {
         assert!(tv + 1.0e-5 >= sv && sv >= 0.0);
     }
+    assert_eq!(wt.dim(), proj.dim(), "ScattWin NIfTI must preserve all SPECT projection slices");
+    assert!(out_dir.join("pileup_projections.nii.gz").exists());
     Ok(())
 }
 
@@ -502,5 +504,46 @@ std_error = true
     run_cli(&c_gpu)?;
     assert!(tmp.0.join("out_gpu/penetrate_geom.nii.gz").exists());
     assert!(tmp.0.join("out_gpu/std_error.nii.gz").exists());
+
+    // Dual collimator (cutoff in keV from preset/penetration, NOT linear mu) + FanBeam hex preset +
+    // collim_forced / pix_spectra / luke extra scorers
+    let dual_toml = tmp.0.join("dual_scorers.toml");
+    fs::write(
+        &dual_toml,
+        r#"
+[simulation]
+histories = 2_000
+seed = 19
+[source]
+kind = "point"
+energy_kev = 140.5
+[phantom]
+kind = "ellipsoid"
+material = "h2o"
+half_dims_cm = [4.0, 4.0, 4.0]
+[collimator]
+preset = "ge-megp"
+mode = "dual"
+[detector]
+crystal = "nai"
+[scoring]
+matrix_i = 16
+matrix_j = 16
+num_energy_channels = 64
+kev_per_channel = 4.0
+collim_forced_sigma_pix = 1.2
+pix_spectra = true
+luke_num_bins = 8
+"#,
+    )?;
+    let out_dual = tmp.0.join("out_dual");
+    run_cli(&base_cli(dual_toml, out_dual.clone()))?;
+    assert!(out_dual.join("collim_forced.nii.gz").exists());
+    assert!(out_dual.join("pix_spectra.nii.gz").exists());
+    assert!(out_dual.join("luke_radial.csv").exists());
+    // At 140.5 keV <= ge-megp cutoff (180 keV), Dual collimator MUST use fast analytical GTF (0 septal penetration!)
+    let dual_sum: SimulationSummary =
+        serde_json::from_str(&fs::read_to_string(out_dual.join("summary.json"))?)?;
+    assert!(dual_sum.sensitivity_cps_mbq > 10.0);
     Ok(())
 }

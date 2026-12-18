@@ -1,6 +1,7 @@
 //! 2D FFT collimator PSF convolution scoring (`collim_forced_fsc_`) powered by `rustfft`,
 //! replacing Numerical Recipes `four1_` / `fft_2d_` / `filtering_2d_`.
 
+use crate::Scorer;
 use ndarray::Array2;
 use rustfft::{num_complex::Complex, FftPlanner};
 
@@ -14,6 +15,14 @@ impl CollimForcedScorer {
     pub fn new(nj: usize, ni: usize) -> Self {
         Self {
             image: Array2::zeros((nj, ni)),
+        }
+    }
+
+    #[inline]
+    pub fn record(&mut self, j: usize, i: usize, weight: f64) {
+        let (nj, ni) = self.image.dim();
+        if j < nj && i < ni {
+            self.image[[j, i]] += weight;
         }
     }
 
@@ -75,6 +84,12 @@ impl CollimForcedScorer {
             }
         }
         out
+    }
+}
+
+impl Scorer for CollimForcedScorer {
+    fn merge(&mut self, other: Self) {
+        Self::merge(self, &other);
     }
 }
 

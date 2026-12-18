@@ -7,4 +7,4 @@ pub use runner::{
     ExtraScoringConfig, PhantomModel, RunOptions, SimulationContext, SimulationOutput, SourceModel,
     run_simulation,
 };
-pub use tally::Tally;
+pub use tally::{Tally, TallyF64};

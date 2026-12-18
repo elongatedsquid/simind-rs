@@ -1568,7 +1568,7 @@ fn transport_crystal(
         }
     }
 
-    // Extra multi-window scoring (ScattWinScorer)
+    // Extra multi-window scoring (4D ScattWinScorer: [win, proj_idx, j, i])
     if cfg.num_extra_win > 0u && valid_pix {
         let sw_base = cfg.proj_idx * npix;
         for (var wi = 0u; wi < cfg.num_extra_win; wi = wi + 1u) {
@@ -1576,10 +1576,10 @@ fn transport_crystal(
             let lo_e = aux_f32[wbase];
             let hi_e = aux_f32[wbase + 1u];
             if det_e >= lo_e && det_e <= hi_e {
-                let total_off = sw_base + npix * (wi * 2u) + pidx;
+                let total_off = sw_base + npix * ((wi * 2u) * cfg.proj_idx + proj_idx) + pidx;
                 atomic_add_proj(total_off, weight);
                 if scatter_order > 0u {
-                    let scat_off = sw_base + npix * (wi * 2u + 1u) + pidx;
+                    let scat_off = sw_base + npix * ((wi * 2u + 1u) * cfg.proj_idx + proj_idx) + pidx;
                     atomic_add_proj(scat_off, weight);
                 }
             }

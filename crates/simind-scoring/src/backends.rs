@@ -2,7 +2,9 @@
 //! (`std_score_`), `PileupScorer` (`pileup_fsc_`), `PixSpectraScorer` (`pix_spectra_fsc_`),
 //! and `LukeScorer` (`luke_fsc_`).
 
+use crate::Scorer;
 use ndarray::{Array2, Array3};
+use simind_core::Photon;
 
 /// Septal penetration & collimator scatter component separator (`penetrate_fsc_`, `iscore_routine == 4`).
 #[derive(Debug, Clone)]
@@ -40,6 +42,12 @@ impl PenetrateScorer {
     }
 }
 
+impl Scorer for PenetrateScorer {
+    fn merge(&mut self, other: Self) {
+        Self::merge(self, &other);
+    }
+}
+
 /// Pixel-wise Monte Carlo standard error estimator (`std_score_` / `std_error_`, `iscore_routine == 5`).
 #[derive(Debug, Clone)]
 pub struct StdErrorScorer {
@@ -68,9 +76,37 @@ impl StdErrorScorer {
         self.sum_w2 += &other.sum_w2;
     }
 
-    /// Compute pixel-wise standard error $\sigma_{j,i} = \sqrt{\sum w^2}$.
+    /// Compute pixel-wise Poisson Monte Carlo standard error $\sigma_{j,i} = \sqrt{\sum w^2}$
+    /// (matching Fortran SIMIND `std_error_` and native GPU `std_error`).
     pub fn std_error_map(&self) -> Array2<f64> {
         self.sum_w2.mapv(f64::sqrt)
+    }
+
+    /// Compute unbiased finite-sample standard error of the total pixel score across `n_histories`:
+    /// $\sigma_{j,i} = \sqrt{\frac{N}{N - 1} \max\left(\sum w^2 - \frac{(\sum w)^2}{N},\, 0\right)}$.
+    pub fn sample_std_error_map(&self, n_histories: u64) -> Array2<f64> {
+        if n_histories <= 1 {
+            return self.std_error_map();
+        }
+        let n = n_histories as f64;
+        let bessel = n / (n - 1.0);
+        let (nj, ni) = self.sum_w2.dim();
+        let mut out = Array2::<f64>::zeros((nj, ni));
+        for j in 0..nj {
+            for i in 0..ni {
+                let sw = self.sum_w[[j, i]];
+                let sw2 = self.sum_w2[[j, i]];
+                let var = (sw2 - (sw * sw) / n).max(0.0) * bessel;
+                out[[j, i]] = var.sqrt();
+            }
+        }
+        out
+    }
+}
+
+impl Scorer for StdErrorScorer {
+    fn merge(&mut self, other: Self) {
+        Self::merge(self, &other);
     }
 }
 
@@ -100,9 +136,27 @@ impl PileupScorer {
         (-self.true_rate_cps * self.dead_time_s).exp()
     }
 
+    /// Observed paralyzed count rate $R_{\text{obs}} = R_{\text{true}} e^{-R_{\text{true}} \tau}$.
+    #[inline]
+    pub fn observed_rate_cps(&self) -> f64 {
+        self.true_rate_cps * self.survival_fraction()
+    }
+
+    /// Apply paralyzable dead-time throughput loss $e^{-R \tau}$ to a 3D projection stack.
+    pub fn apply_paralyzable_projection(&self, proj: &Array3<f32>) -> Array3<f32> {
+        let surv = self.survival_fraction() as f32;
+        proj.mapv(|v| v * surv)
+    }
+
     pub fn merge(&mut self, other: &Self) {
         self.total_events += other.total_events;
         self.piled_events += other.piled_events;
+    }
+}
+
+impl Scorer for PileupScorer {
+    fn merge(&mut self, other: Self) {
+        Self::merge(self, &other);
     }
 }
 
@@ -137,6 +191,30 @@ impl PixSpectraScorer {
     pub fn merge(&mut self, other: &Self) {
         self.spectra += &other.spectra;
     }
+
+    /// Export per-pixel spectra cube as `[nrchan, nj, ni]` NIfTI-1 (`pix_spectra.nii.gz`).
+    pub fn write_nifti(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        spacing_cm: [f64; 3],
+    ) -> simind_io::Result<()> {
+        let (nj, ni, nc) = self.spectra.dim();
+        let mut cube = Array3::<f32>::zeros((nc, nj, ni));
+        for ch in 0..nc {
+            for j in 0..nj {
+                for i in 0..ni {
+                    cube[[ch, j, i]] = self.spectra[[j, i, ch]] as f32;
+                }
+            }
+        }
+        simind_io::write_nifti_f32(path, &cube, spacing_cm)
+    }
+}
+
+impl Scorer for PixSpectraScorer {
+    fn merge(&mut self, other: Self) {
+        Self::merge(self, &other);
+    }
 }
 
 /// Radial / MBP custom scorer (`luke_fsc_`, `iscore_routine == 11`).
@@ -167,6 +245,17 @@ impl LukeScorer {
         for (a, b) in self.radial_bins.iter_mut().zip(&other.radial_bins) {
             *a += *b;
         }
+    }
+}
+
+impl Scorer for LukeScorer {
+    fn on_crystal_interact(&mut self, photon: &Photon) {
+        let c = photon.interaction_centroid();
+        self.record(c.x, c.y, photon.weight);
+    }
+
+    fn merge(&mut self, other: Self) {
+        Self::merge(self, &other);
     }
 }
 
@@ -237,5 +326,20 @@ mod tests {
         lk_a.merge(&lk_b);
         assert!((lk_a.radial_bins[1] - 5.0).abs() < 1e-12);
         assert!((lk_a.radial_bins.iter().sum::<f64>() - 5.0).abs() < 1e-12);
+
+        // 6. StdErrorScorer::sample_std_error_map includes -(sum_w)^2 / N finite-sample variance correction
+        //    (zero variance when every history deposits identical weight 1.0!)
+        let mut se_const = StdErrorScorer::new(1, 1);
+        for _ in 0..10 {
+            se_const.record(0, 0, 1.0);
+        }
+        let sample_se = se_const.sample_std_error_map(10);
+        assert!(sample_se[[0, 0]].abs() < 1e-12);
+
+        // 7. PileupScorer::apply_paralyzable_projection scales projections by exp(-R * tau)
+        let raw_proj = ndarray::Array3::<f32>::from_elem((1, 2, 2), 100.0);
+        let piled_proj = pu_a.apply_paralyzable_projection(&raw_proj);
+        assert!((f64::from(piled_proj[[0, 0, 0]]) - 100.0 * (-1.0_f64).exp()).abs() < 1e-4);
+        assert!((pu_a.observed_rate_cps() - 500_000.0 * (-1.0_f64).exp()).abs() < 1e-6);
     }
 }
