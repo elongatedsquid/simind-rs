@@ -53,7 +53,7 @@ struct SimUniforms {
     nrchan: u32,
     max_bs_scatter: u32,
 
-    proj_idx: u32,
+    nr_proj: u32,
     eres_model_id: u32,
     vox_nk: u32,
     vox_nj: u32,
@@ -73,62 +73,51 @@ struct SimUniforms {
     std_err_off: u32,
     pen_off: u32,
 
-    // Emission & transport scalars (160 bytes)
+    // Emission & transport scalars (144 bytes)
     hv0: f32,
     initial_weight: f32,
     cutoff_kev: f32,
     theta_max: f32,
 
     cos_max: f32,
-    sin_angle: f32,
-    cos_angle: f32,
     slope_to_t: f32,
-
     gtf_scale: f32,
     z_detector: f32,
+
     crystal_thickness: f32,
     det_half_x: f32,
-
     det_half_y: f32,
     bs_thickness: f32,
+
     energy_sigma_coeff: f32,
     spatial_sigma_cm: f32,
-
     ewin_low: f32,
     ewin_high: f32,
+
     inv_kev_per_ch: f32,
     inv_pixsiz: f32,
-
     inv_init_w_scaled: f32,
     phantom_inv_dens: f32,
+
     phantom2_inv_dens: f32,
     bone_threshold: f32,
-
     collim_z_front: f32,
     collim_z_back: f32,
+
     collim_pitch_x: f32,
     collim_pitch_y: f32,
-
     collim_inv_pitch_x: f32,
     collim_inv_pitch_y: f32,
+
     collim_half_hx: f32,
     collim_half_hy: f32,
-
     collim_dual_cutoff: f32,
     cover_thickness: f32,
+
     eres_a: f32,
     eres_b: f32,
-
     eres_c: f32,
-    fwhm_energy_pct: f32,
-    ref_energy_kev: f32,
-    _pad_f0: f32,
-
-    // K-X-ray parameters (64 bytes): (yield0, k_edge0, e_ka, e_kb)
-    xray_cryst: vec4<f32>,
-    xray_collim: vec4<f32>,
-    xray_cover: vec4<f32>,
-    xray_p_ka: vec4<f32>, // (cryst, collim, cover, 0.0)
+    xray_off: u32,
 
     // Source, phantom, voxel geometry (80 bytes)
     src_pos: vec4<f32>,
@@ -300,25 +289,33 @@ fn sample_isotope_energy(rng: ptr<function, vec4<u32>>) -> f32 {
 }
 
 fn lookup_scatter_sf(x_mom: f32, mat_idx: u32) -> f32 {
-    let base = cfg.sf_off + mat_idx * 401u;
-    if x_mom >= 2.0 {
-        return aux_f32[base + 400u];
+    let base = cfg.sf_off + mat_idx * 512u;
+    if x_mom <= 2.0 {
+        let pos = max(x_mom * 200.0, 0.0);
+        let i0 = min(u32(pos), 400u);
+        let i1 = min(i0 + 1u, 400u);
+        let frac = pos - f32(i0);
+        return aux_f32[base + i0] + frac * (aux_f32[base + i1] - aux_f32[base + i0]);
     }
-    let pos = max(x_mom * 200.0, 0.0);
-    let i0 = u32(pos);
-    let i1 = min(i0 + 1u, 400u);
+    let pos = 400.0 + min((x_mom - 2.0) * 2.0, 111.0);
+    let i0 = min(u32(pos), 511u);
+    let i1 = min(i0 + 1u, 511u);
     let frac = pos - f32(i0);
     return aux_f32[base + i0] + frac * (aux_f32[base + i1] - aux_f32[base + i0]);
 }
 
 fn lookup_form_factor_ratio(x_mom: f32, mat_idx: u32) -> f32 {
-    let base = cfg.ff_off + mat_idx * 401u;
-    if x_mom >= 4.0 {
-        return aux_f32[base + 400u];
+    let base = cfg.ff_off + mat_idx * 512u;
+    if x_mom <= 4.0 {
+        let pos = max(x_mom * 100.0, 0.0);
+        let i0 = min(u32(pos), 400u);
+        let i1 = min(i0 + 1u, 400u);
+        let frac = pos - f32(i0);
+        return aux_f32[base + i0] + frac * (aux_f32[base + i1] - aux_f32[base + i0]);
     }
-    let pos = max(x_mom * 100.0, 0.0);
-    let i0 = u32(pos);
-    let i1 = min(i0 + 1u, 400u);
+    let pos = 400.0 + min((x_mom - 4.0) * 2.0, 111.0);
+    let i0 = min(u32(pos), 511u);
+    let i1 = min(i0 + 1u, 511u);
     let frac = pos - f32(i0);
     return aux_f32[base + i0] + frac * (aux_f32[base + i1] - aux_f32[base + i0]);
 }
@@ -436,11 +433,40 @@ fn sample_kn_cos(energy_kev: f32, u: f32) -> f32 {
     return clamp(c0 + fe * (c1 - c0), -1.0, 1.0);
 }
 
+fn sample_kn_kahn(alpha: f32, rng: ptr<function, vec4<u32>>) -> f32 {
+    let a2 = 2.0 * alpha;
+    let p_branch = (1.0 + a2) / (9.0 + a2);
+    for (var k = 0u; k < 64u; k = k + 1u) {
+        let r1 = rng_f32(rng);
+        let r2 = rng_f32(rng);
+        let r3 = rng_f32(rng);
+        if r1 <= p_branch {
+            let x = 1.0 + a2 * r2;
+            let inv_x = 1.0 / x;
+            let sin2 = 1.0 - (1.0 - (x - 1.0) / alpha) * (1.0 - (x - 1.0) / alpha);
+            if r3 <= 4.0 * (inv_x - inv_x * inv_x) && sin2 >= -1.0e-5 {
+                return clamp(1.0 - (x - 1.0) / alpha, -1.0, 1.0);
+            }
+        } else {
+            let x = (1.0 + a2) / (1.0 + a2 * r2);
+            let cos_t = 1.0 - (x - 1.0) / alpha;
+            if r3 <= 0.5 * (cos_t * cos_t + 1.0 / x) {
+                return clamp(cos_t, -1.0, 1.0);
+            }
+        }
+    }
+    return 1.0;
+}
+
 fn compton_scatter(energy_kev: f32, mat_idx: u32, rng: ptr<function, vec4<u32>>) -> vec2<f32> {
     let alpha = energy_kev * INV_ME_C2;
     for (var iter = 0u; iter < 64u; iter = iter + 1u) {
-        let u = rng_f32(rng);
-        let cos_t = sample_kn_cos(energy_kev, u);
+        var cos_t = 1.0;
+        if energy_kev > 3200.0 {
+            cos_t = sample_kn_kahn(alpha, rng);
+        } else {
+            cos_t = sample_kn_cos(energy_kev, rng_f32(rng));
+        }
         let omc = max(1.0 - cos_t, 0.0);
         let x_mom = energy_kev * sqrt(0.5 * omc) * INV_HC_ANGSTROM;
         let sf = lookup_scatter_sf(x_mom, mat_idx);
@@ -461,25 +487,76 @@ fn forced_compton(energy_kev: f32, cos_theta: f32) -> vec2<f32> {
     let sin2 = max(1.0 - cos_t * cos_t, 0.0);
     let dsig = eps * eps * (eps + inv_eps - sin2);
 
-    let pos = clamp(energy_kev * 2.0, 0.0, 6047.0);
-    let i0 = u32(pos);
-    let i1 = min(i0 + 1u, 6047u);
-    let frac = pos - f32(i0);
-    let l0 = aux_f32[cfg.kn_4pi_off + i0];
-    let l1 = aux_f32[cfg.kn_4pi_off + i1];
-    let inv_4pi = l0 + frac * (l1 - l0);
+    var inv_4pi = 0.0;
+    if energy_kev <= 3023.5 {
+        let pos = clamp(energy_kev * 2.0, 0.0, 6047.0);
+        let i0 = u32(pos);
+        let i1 = min(i0 + 1u, 6047u);
+        let frac = pos - f32(i0);
+        let l0 = aux_f32[cfg.kn_4pi_off + i0];
+        let l1 = aux_f32[cfg.kn_4pi_off + i1];
+        inv_4pi = l0 + frac * (l1 - l0);
+    } else {
+        // Exact total Klein-Nishina reduced integral (sigma_tot / r_e^2) above 3023.5 keV
+        let a2 = 2.0 * alpha;
+        let ln_1_2a = log(1.0 + a2);
+        let t1 = ((1.0 + alpha) / (alpha * alpha)) * (2.0 * (1.0 + alpha) / (1.0 + a2) - ln_1_2a / alpha);
+        let t2 = ln_1_2a / a2;
+        let t3 = (1.0 + 3.0 * alpha) / ((1.0 + a2) * (1.0 + a2));
+        let sigma_red = 2.0 * PI * max(t1 + t2 - t3, 1.0e-12);
+        inv_4pi = 0.5 / sigma_red;
+    }
     return vec2<f32>(new_e, dsig * inv_4pi);
 }
 
-fn sample_k_xray_mat(energy: f32, xpar: vec4<f32>, p_ka: f32, rng: ptr<function, vec4<u32>>) -> f32 {
-    if xpar.x <= 0.0 || xpar.y <= 0.0 || energy < xpar.y {
+// Multi-element K-X-ray fluorescence (`slot`: 0=crystal, 1=collimator, 2=cover)
+fn sample_k_xray_mat(energy: f32, slot: u32, rng: ptr<function, vec4<u32>>) -> f32 {
+    let mbase = cfg.xray_off + slot * 18u;
+    var active_mass = 0.0;
+    var active_cnt = 0u;
+    var chosen = 0u;
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let ebase = mbase + i * 6u;
+        let w = aux_f32[ebase];
+        let k_bind = aux_f32[ebase + 1u];
+        if w > 0.0 && k_bind > 0.0 && energy >= k_bind {
+            active_mass += w;
+            active_cnt += 1u;
+            chosen = i;
+        }
+    }
+    if active_cnt == 0u || active_mass <= 0.0 {
+        return 0.0;
+    }
+    if active_cnt > 1u {
+        let tgt_mass = rng_f32(rng) * active_mass;
+        var acc = 0.0;
+        for (var i = 0u; i < 3u; i = i + 1u) {
+            let ebase = mbase + i * 6u;
+            let w = aux_f32[ebase];
+            let k_bind = aux_f32[ebase + 1u];
+            if w > 0.0 && k_bind > 0.0 && energy >= k_bind {
+                chosen = i;
+                acc += w;
+                if tgt_mass <= acc {
+                    break;
+                }
+            }
+        }
+    }
+    let cbase = mbase + chosen * 6u;
+    let yld = aux_f32[cbase + 2u];
+    if yld <= 0.0 {
         return 0.0;
     }
     let rx = rng_f32(rng);
-    if rx > xpar.x {
+    if rx > yld {
         return 0.0;
     }
-    let ex = select(xpar.w, xpar.z, rx <= xpar.x * p_ka || xpar.w <= 0.0);
+    let e_ka = aux_f32[cbase + 3u];
+    let e_kb = aux_f32[cbase + 4u];
+    let p_ka = aux_f32[cbase + 5u];
+    let ex = select(e_kb, e_ka, rx <= yld * p_ka || e_kb <= 0.0);
     return select(0.0, ex, ex > 0.0 && ex < energy);
 }
 
@@ -570,28 +647,113 @@ fn sample_source_pos(rng: ptr<function, vec4<u32>>) -> vec3<f32> {
 
 // --- Analytical & Voxel Phantom geometry ---
 fn phantom_contains(pos: vec3<f32>) -> bool {
+    let h = cfg.phant_half.xyz;
+    if h.x <= 0.0 || h.y <= 0.0 || h.z <= 0.0 {
+        return false;
+    }
     if cfg.phantom_kind == 5u {
-        let h = cfg.phant_half.xyz;
         return abs(pos.x) < h.x && abs(pos.y) < h.y && abs(pos.z) < h.z;
     }
     if cfg.phantom_kind == 4u {
         let py = pos.y * cfg.phant_inv_half.y;
         let pz = pos.z * cfg.phant_inv_half.z;
-        return abs(pos.x) <= cfg.phant_half.x && (py * py + pz * pz) <= 1.0;
+        return abs(pos.x) <= h.x && (py * py + pz * pz) <= 1.0;
     }
     if cfg.phantom_kind == 1u {
         let q = pos * cfg.phant_inv_half.xyz;
         return dot(q, q) <= 1.0;
     }
     if cfg.phantom_kind == 2u {
-        return abs(pos.x) <= cfg.phant_half.x && abs(pos.y) <= cfg.phant_half.y && abs(pos.z) <= cfg.phant_half.z;
+        return abs(pos.x) <= h.x && abs(pos.y) <= h.y && abs(pos.z) <= h.z;
     }
     let px = pos.x * cfg.phant_inv_half.x;
     let pz = pos.z * cfg.phant_inv_half.z;
-    return abs(pos.y) <= cfg.phant_half.y && (px * px + pz * pz) <= 1.0;
+    return abs(pos.y) <= h.y && (px * px + pz * pz) <= 1.0;
+}
+
+// Entry distance and interior chord length `vec2(t_enter, chord)` for arbitrary (interior or exterior) rays.
+fn ray_entry_and_chord_analytical(pos: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
+    let h = cfg.phant_half.xyz;
+    if h.x <= 0.0 || h.y <= 0.0 || h.z <= 0.0 {
+        return vec2<f32>(0.0, 0.0);
+    }
+    if cfg.phantom_kind == 2u {
+        var t0 = -1.0e30;
+        var t1 = 1.0e30;
+        for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+            let p_a = pos[axis];
+            let d_a = dir[axis];
+            let h_a = h[axis];
+            if abs(d_a) < 1.0e-7 {
+                if abs(p_a) > h_a { return vec2<f32>(0.0, 0.0); }
+            } else {
+                let inv_d = 1.0 / d_a;
+                let ta = (-h_a - p_a) * inv_d;
+                let tb = (h_a - p_a) * inv_d;
+                t0 = max(t0, min(ta, tb));
+                t1 = min(t1, max(ta, tb));
+            }
+        }
+        let t_start = max(t0, 0.0);
+        return select(vec2<f32>(0.0, 0.0), vec2<f32>(t_start, t1 - t_start), t1 > t_start);
+    }
+    if cfg.phantom_kind == 1u {
+        let p = pos * cfg.phant_inv_half.xyz;
+        let d = dir * cfg.phant_inv_half.xyz;
+        let a = dot(d, d);
+        if a <= 1.0e-12 { return vec2<f32>(0.0, 0.0); }
+        let b = dot(p, d);
+        let c = dot(p, p) - 1.0;
+        let disc = b * b - a * c;
+        if disc <= 0.0 { return vec2<f32>(0.0, 0.0); }
+        let s = sqrt(disc);
+        let t_start = max((-b - s) / a, 0.0);
+        let t1 = (-b + s) / a;
+        return select(vec2<f32>(0.0, 0.0), vec2<f32>(t_start, t1 - t_start), t1 > t_start);
+    }
+    // Cylinders (4=horizontal along X, 3=vertical along Y)
+    let is_horiz = cfg.phantom_kind == 4u;
+    let p_ax = select(pos.y, pos.x, is_horiz);
+    let d_ax = select(dir.y, dir.x, is_horiz);
+    let h_ax = select(h.y, h.x, is_horiz);
+    var ta0 = -1.0e30;
+    var ta1 = 1.0e30;
+    if abs(d_ax) < 1.0e-7 {
+        if abs(p_ax) > h_ax { return vec2<f32>(0.0, 0.0); }
+    } else {
+        let inv_d = 1.0 / d_ax;
+        let s0 = (-h_ax - p_ax) * inv_d;
+        let s1 = (h_ax - p_ax) * inv_d;
+        ta0 = min(s0, s1);
+        ta1 = max(s0, s1);
+    }
+    let u0 = select(pos.x * cfg.phant_inv_half.x, pos.y * cfg.phant_inv_half.y, is_horiz);
+    let du = select(dir.x * cfg.phant_inv_half.x, dir.y * cfg.phant_inv_half.y, is_horiz);
+    let v0 = pos.z * cfg.phant_inv_half.z;
+    let dv = dir.z * cfg.phant_inv_half.z;
+    let a = du * du + dv * dv;
+    let b = u0 * du + v0 * dv;
+    let c = u0 * u0 + v0 * v0 - 1.0;
+    var tr0 = -1.0e30;
+    var tr1 = 1.0e30;
+    if a <= 1.0e-12 {
+        if c > 0.0 { return vec2<f32>(0.0, 0.0); }
+    } else {
+        let disc = b * b - a * c;
+        if disc <= 0.0 { return vec2<f32>(0.0, 0.0); }
+        let s = sqrt(disc);
+        tr0 = (-b - s) / a;
+        tr1 = (-b + s) / a;
+    }
+    let t_start = max(max(ta0, tr0), 0.0);
+    let t1 = min(ta1, tr1);
+    return select(vec2<f32>(0.0, 0.0), vec2<f32>(t_start, t1 - t_start), t1 > t_start);
 }
 
 fn path_to_exit_analytical(pos: vec3<f32>, dir: vec3<f32>) -> f32 {
+    if cfg.phant_half.x <= 0.0 || cfg.phant_half.y <= 0.0 || cfg.phant_half.z <= 0.0 {
+        return 0.0;
+    }
     if cfg.phantom_kind == 4u {
         let py = pos.y * cfg.phant_inv_half.y;
         let pz = pos.z * cfg.phant_inv_half.z;
@@ -767,7 +929,8 @@ fn voxel_optical_depth_to_exit(pos: vec3<f32>, dir: vec3<f32>, energy_kev: f32) 
     }
 
     var tau = 0.0;
-    for (var iter = 0u; iter < 1024u; iter = iter + 1u) {
+    let max_dda = (cfg.vox_nk + cfg.vox_nj + cfg.vox_ni) * 2u + 16u;
+    for (var iter = 0u; iter < max_dda; iter = iter + 1u) {
         if k < 0 || k >= nk || j < 0 || j >= nj || i < 0 || i >= ni || t_cur >= t_exit {
             break;
         }
@@ -892,7 +1055,8 @@ fn voxel_step_by_optical_depth(pos: vec3<f32>, dir: vec3<f32>, target_tau: f32, 
     }
 
     var acc_tau = 0.0;
-    for (var iter = 0u; iter < 1024u; iter = iter + 1u) {
+    let max_dda = (cfg.vox_nk + cfg.vox_nj + cfg.vox_ni) * 2u + 16u;
+    for (var iter = 0u; iter < max_dda; iter = iter + 1u) {
         if k < 0 || k >= nk || j < 0 || j >= nj || i < 0 || i >= ni || t_cur >= t_exit {
             break;
         }
@@ -1116,7 +1280,7 @@ fn transport_mc_collimator(
         let r = rng_f32(rng) * cs.total;
         if r < cs.photo {
             if use_xrays {
-                let ex = sample_k_xray_mat(e, cfg.xray_collim, cfg.xray_p_ka.y, rng);
+                let ex = sample_k_xray_mat(e, 1u, rng);
                 if ex > 0.0 {
                     e = ex;
                     d = sample_isotropic(rng);
@@ -1189,7 +1353,7 @@ fn transport_cover(
         let r = rng_f32(rng) * cs.total;
         if r < cs.photo {
             if use_xrays {
-                let ex = sample_k_xray_mat(e, cfg.xray_cover, cfg.xray_p_ka.z, rng);
+                let ex = sample_k_xray_mat(e, 2u, rng);
                 if ex > 0.0 {
                     e = ex;
                     d = sample_isotropic(rng);
@@ -1453,7 +1617,7 @@ fn transport_crystal(
         let r = rng_f32(rng) * cs.total;
         if r < cs.photo {
             if use_xrays {
-                let ex = sample_k_xray_mat(energy, cfg.xray_cryst, cfg.xray_p_ka.x, rng);
+                let ex = sample_k_xray_mat(energy, 0u, rng);
                 if ex > 0.0 {
                     let dep = energy - ex;
                     deposited += dep;
@@ -1524,12 +1688,19 @@ fn transport_crystal(
     (*ls).hits += 1u;
     (*ls).spec_w += weight;
 
-    let w_rel_u32 = u32(max(weight * cfg.inv_init_w_scaled + 0.5, 0.0));
+    let w_scaled = weight * cfg.inv_init_w_scaled;
+    let use_fast_lds = w_scaled >= 32.0 && w_scaled <= 4194304.0;
+    let w_rel_u32 = select(0u, u32(w_scaled + 0.5), use_fast_lds);
+    let drain_val = 2147483648.0 * INV_FIXED_SCALE * cfg.initial_weight;
 
     if cfg.inv_kev_per_ch > 0.0 && det_e >= 0.0 {
         let bin = u32(det_e * cfg.inv_kev_per_ch);
-        if bin < 512u && bin < cfg.nrchan {
-            atomicAdd(&wg_spec[bin], w_rel_u32);
+        if use_fast_lds && bin < 512u && bin < cfg.nrchan {
+            let prev = atomicAdd(&wg_spec[bin], w_rel_u32);
+            if prev < 0x80000000u && prev + w_rel_u32 >= 0x80000000u {
+                atomicSub(&wg_spec[bin], 0x80000000u);
+                atomic_add_spec(bin, drain_val);
+            }
         } else if bin < cfg.nrchan {
             atomic_add_spec(bin, weight);
         }
@@ -1553,8 +1724,12 @@ fn transport_crystal(
             else if scatter_order == 4u { (*ls).ord3 += weight; }
         }
         if valid_pix {
-            if npix <= 4096u {
-                atomicAdd(&wg_proj[pidx], w_rel_u32);
+            if use_fast_lds && npix <= 4096u {
+                let prev = atomicAdd(&wg_proj[pidx], w_rel_u32);
+                if prev < 0x80000000u && prev + w_rel_u32 >= 0x80000000u {
+                    atomicSub(&wg_proj[pidx], 0x80000000u);
+                    atomic_add_proj(proj_base + pidx, drain_val);
+                }
             } else {
                 atomic_add_proj(proj_base + pidx, weight);
             }
@@ -1563,23 +1738,23 @@ fn transport_crystal(
             }
             if cfg.pen_off > 0u {
                 let c_clamped = min(col_flag, 2u);
-                atomic_add_proj(cfg.pen_off + (c_clamped * cfg.proj_idx + proj_idx) * npix + pidx, weight);
+                atomic_add_proj(cfg.pen_off + (c_clamped * cfg.nr_proj + proj_idx) * npix + pidx, weight);
             }
         }
     }
 
     // Extra multi-window scoring (4D ScattWinScorer: [win, proj_idx, j, i])
     if cfg.num_extra_win > 0u && valid_pix {
-        let sw_base = cfg.proj_idx * npix;
+        let sw_base = cfg.nr_proj * npix;
         for (var wi = 0u; wi < cfg.num_extra_win; wi = wi + 1u) {
             let wbase = cfg.win_off + wi * 4u;
             let lo_e = aux_f32[wbase];
             let hi_e = aux_f32[wbase + 1u];
             if det_e >= lo_e && det_e <= hi_e {
-                let total_off = sw_base + npix * ((wi * 2u) * cfg.proj_idx + proj_idx) + pidx;
+                let total_off = sw_base + npix * ((wi * 2u) * cfg.nr_proj + proj_idx) + pidx;
                 atomic_add_proj(total_off, weight);
                 if scatter_order > 0u {
-                    let scat_off = sw_base + npix * ((wi * 2u + 1u) * cfg.proj_idx + proj_idx) + pidx;
+                    let scat_off = sw_base + npix * ((wi * 2u + 1u) * cfg.nr_proj + proj_idx) + pidx;
                     atomic_add_proj(scat_off, weight);
                 }
             }
@@ -1735,12 +1910,12 @@ fn main(
                     if inside_aperture(det_x, det_y) {
                         let dir_phant = select(rotate_x(dir_cam, -sin_angle, cos_angle), dir_cam, is_zero_angle);
                         var tau = 0.0;
-                        if in_phant {
-                            if is_voxel_phant {
-                                tau = voxel_optical_depth_to_exit(origin, dir_phant, hv0);
-                            } else {
-                                tau = cs0.total * path_to_exit_analytical(origin, dir_phant);
-                            }
+                        if is_voxel_phant {
+                            tau = voxel_optical_depth_to_exit(origin, dir_phant, hv0);
+                        } else if in_phant {
+                            tau = cs0.total * path_to_exit_analytical(origin, dir_phant);
+                        } else {
+                            tau = cs0.total * ray_entry_and_chord_analytical(origin, dir_phant).y;
                         }
                         let w_enter = cfg.initial_weight * w_cone * eval_gtf(t) * exp(-tau);
                         if w_enter > 0.0 {
@@ -1764,12 +1939,12 @@ fn main(
                 var pos_cam = select(rotate_x(origin, sin_angle, cos_angle), origin, is_zero_angle); pos_cam.z -= radius_delta;
                 let dir_phant = select(rotate_x(dir_cam, -sin_angle, cos_angle), dir_cam, is_zero_angle);
                 var tau = 0.0;
-                if in_phant {
-                    if is_voxel_phant {
-                        tau = voxel_optical_depth_to_exit(origin, dir_phant, hv0);
-                    } else {
-                        tau = cs0.total * path_to_exit_analytical(origin, dir_phant);
-                    }
+                if is_voxel_phant {
+                    tau = voxel_optical_depth_to_exit(origin, dir_phant, hv0);
+                } else if in_phant {
+                    tau = cs0.total * path_to_exit_analytical(origin, dir_phant);
+                } else {
+                    tau = cs0.total * ray_entry_and_chord_analytical(origin, dir_phant).y;
                 }
                 let w_exit = cfg.initial_weight * w_cone * exp(-tau);
                 if w_exit > 0.0 {
@@ -1778,12 +1953,19 @@ fn main(
             }
         }
 
-        // 2. Phantom scatter orders 1..=max_scatter
-        if cfg.max_scatter == 0u || !in_phant {
+        // 2. Phantom scatter orders 1..=max_scatter (supports exterior rays intersecting phantom)
+        if cfg.max_scatter == 0u {
             continue;
         }
-        var a_pos = origin;
         var a_dir = sample_isotropic(&rng);
+        var a_pos = origin;
+        if !is_voxel_phant && !in_phant {
+            let ec = ray_entry_and_chord_analytical(origin, a_dir);
+            if ec.y <= 1.0e-6 {
+                continue;
+            }
+            a_pos = origin + a_dir * (ec.x + 1.0e-5);
+        }
         var a_e = hv0;
         var a_w = cfg.initial_weight;
         var cs = cs0;
@@ -1796,6 +1978,7 @@ fn main(
             }
 
             var tau_exit = 0.0;
+            var d_exit_anal = 0.0;
             if is_voxel_phant {
                 tau_exit = voxel_optical_depth_to_exit(a_pos, a_dir, a_e);
             } else {
@@ -1803,7 +1986,8 @@ fn main(
                     cs = lookup_cs(a_e, cfg.phantom_lut_off, cfg.phantom_lut_len);
                 }
                 if cs.total <= 0.0 { break; }
-                tau_exit = cs.total * path_to_exit_analytical(a_pos, a_dir);
+                d_exit_anal = path_to_exit_analytical(a_pos, a_dir);
+                tau_exit = cs.total * d_exit_anal;
             }
             if tau_exit <= 1.0e-12 {
                 break;
@@ -1828,7 +2012,8 @@ fn main(
                     cs = lookup_cs(a_e, cfg.phantom_lut_off, cfg.phantom_lut_len);
                 }
             } else {
-                a_pos = a_pos + a_dir * (target_tau * cs.inv_total);
+                let step = min(target_tau * cs.inv_total, d_exit_anal * 0.9999);
+                a_pos = a_pos + a_dir * step;
             }
 
             let mu_scat = cs.compton + cs.rayleigh;
@@ -1962,9 +2147,12 @@ fn main(
         }
     }
 
-    // Single flush of per-thread scalar stats
+    // Single flush of per-thread scalar stats (64-bit carry on detector_hits in stats[0], stats[9])
     if ls.hits > 0u || ls.entering > 0.0 {
-        atomicAdd(&stats[0], ls.hits);
+        let old_hits = atomicAdd(&stats[0], ls.hits);
+        if old_hits + ls.hits < old_hits {
+            atomicAdd(&stats[9], 1u);
+        }
         atomic_add_stat(1u, ls.entering);
         atomic_add_stat(2u, ls.spec_w);
         atomic_add_stat(3u, ls.prim_w);

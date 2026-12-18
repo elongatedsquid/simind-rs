@@ -89,7 +89,7 @@ struct SimUniforms {
     nrchan: u32,
     max_bs_scatter: u32,
 
-    proj_idx: u32,
+    nr_proj: u32,
     eres_model_id: u32,
     vox_nk: u32,
     vox_nj: u32,
@@ -109,62 +109,51 @@ struct SimUniforms {
     std_err_off: u32,
     pen_off: u32,
 
-    // Emission & transport scalars (160 bytes)
+    // Emission & transport scalars (144 bytes)
     hv0: f32,
     initial_weight: f32,
     cutoff_kev: f32,
     theta_max: f32,
 
     cos_max: f32,
-    sin_angle: f32,
-    cos_angle: f32,
     slope_to_t: f32,
-
     gtf_scale: f32,
     z_detector: f32,
+
     crystal_thickness: f32,
     det_half_x: f32,
-
     det_half_y: f32,
     bs_thickness: f32,
+
     energy_sigma_coeff: f32,
     spatial_sigma_cm: f32,
-
     ewin_low: f32,
     ewin_high: f32,
+
     inv_kev_per_ch: f32,
     inv_pixsiz: f32,
-
     inv_init_w_scaled: f32,
     phantom_inv_dens: f32,
+
     phantom2_inv_dens: f32,
     bone_threshold: f32,
-
     collim_z_front: f32,
     collim_z_back: f32,
+
     collim_pitch_x: f32,
     collim_pitch_y: f32,
-
     collim_inv_pitch_x: f32,
     collim_inv_pitch_y: f32,
+
     collim_half_hx: f32,
     collim_half_hy: f32,
-
     collim_dual_cutoff: f32,
     cover_thickness: f32,
+
     eres_a: f32,
     eres_b: f32,
-
     eres_c: f32,
-    fwhm_energy_pct: f32,
-    ref_energy_kev: f32,
-    _pad_f0: f32,
-
-    // K-X-ray parameters (64 bytes)
-    xray_cryst: [f32; 4],
-    xray_collim: [f32; 4],
-    xray_cover: [f32; 4],
-    xray_p_ka: [f32; 4],
+    xray_off: u32,
 
     // Source, phantom, voxel geometry (80 bytes)
     src_pos: [f32; 4],
@@ -199,15 +188,31 @@ pub struct GpuEngine {
 }
 
 impl GpuEngine {
-    /// Initialize `wgpu`, preferring a high-performance discrete GPU (Vulkan / Metal / DX12).
+    /// Initialize `wgpu`, preferring a high-performance discrete GPU (Vulkan / Metal / DX12)
+    /// and requesting the adapter's native storage-buffer limits for large `512^3+` CT volumes.
     pub fn new() -> Result<Self> {
-        pollster::block_on(Self::new_with_options(
-            wgpu::Backends::PRIMARY,
-            wgpu::Limits::default(),
-        ))
+        pollster::block_on(Self::new_with_adapter_limits(wgpu::Backends::PRIMARY))
     }
 
-    async fn new_with_options(
+    async fn new_with_adapter_limits(backends: wgpu::Backends) -> Result<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or(GpuError::NoAdapter)?;
+        let limits = adapter.limits();
+        Self::build_from_adapter(adapter, limits).await
+    }
+
+    /// Initialize `wgpu` with explicit backend mask and device limits.
+    pub async fn new_with_options(
         backends: wgpu::Backends,
         required_limits: wgpu::Limits,
     ) -> Result<Self> {
@@ -223,6 +228,13 @@ impl GpuEngine {
             })
             .await
             .ok_or(GpuError::NoAdapter)?;
+        Self::build_from_adapter(adapter, required_limits).await
+    }
+
+    async fn build_from_adapter(
+        adapter: wgpu::Adapter,
+        required_limits: wgpu::Limits,
+    ) -> Result<Self> {
 
         let info = adapter.get_info();
         let (device, queue) = adapter
@@ -327,8 +339,11 @@ impl GpuEngine {
             .isotope
             .photons_per_decay()
             .unwrap_or_else(|| cfg.params.photons_per_decay());
-        let initial_weight =
-            (1.0e6 * cfg.params.activity_mbq() * gamma) / (total_histories_per_proj as f64);
+        let initial_weight = if total_histories_per_proj > 0 {
+            (1.0e6 * cfg.params.activity_mbq() * gamma) / (total_histories_per_proj as f64)
+        } else {
+            0.0
+        };
 
         let max_scatter = if cfg.flags.simulate_phantom_scatter() {
             ini.max_scatter_phantom
@@ -349,13 +364,85 @@ impl GpuEngine {
         let nrchan = cfg.params.num_energy_channels();
         let num_extra_win = ctx.energy_windows.len();
 
-        // 1. Pack all material cross-section LUTs into `mat_lut`:
+        if total_histories_per_proj == 0 || nr_proj == 0 || ni == 0 || nj == 0 {
+            let elapsed_secs = start.elapsed().as_secs_f64();
+            let projections = Array3::<f32>::zeros((nr_proj, nj, ni));
+            let total_scattwin = (!ctx.energy_windows.is_empty()).then(|| {
+                ScattWinScorer::with_projections(
+                    ctx.energy_windows.clone(),
+                    cfg,
+                    nr_proj.max(1),
+                )
+            });
+            let std_error = ctx
+                .extra_scoring
+                .std_error
+                .then(|| Array3::<f32>::zeros((nr_proj, nj, ni)));
+            let (penetrate_geom, penetrate_pen, penetrate_scat) = if ctx.extra_scoring.penetrate {
+                (
+                    Some(Array3::<f32>::zeros((nr_proj, nj, ni))),
+                    Some(Array3::<f32>::zeros((nr_proj, nj, ni))),
+                    Some(Array3::<f32>::zeros((nr_proj, nj, ni))),
+                )
+            } else {
+                (None, None, None)
+            };
+            let (pileup_survival_fraction, pileup_projections) =
+                if ctx.extra_scoring.pileup_dead_time_us > 0.0 {
+                    (Some(1.0), Some(Array3::<f32>::zeros((nr_proj, nj, ni))))
+                } else {
+                    (None, None)
+                };
+            return Ok(SimulationOutput {
+                summary: SimulationSummary {
+                    input_name: opts.input_name.clone(),
+                    output_name: opts.output_name.clone(),
+                    total_histories: total_histories_per_proj,
+                    detector_hits: 0,
+                    elapsed_secs,
+                    acceptance_angle_deg: ctx.collimator.acceptance_angle_deg(),
+                    initial_weight,
+                    max_value_spectrum: 0.0,
+                    max_value_projection: 0.0,
+                    count_rate_spectrum: 0.0,
+                    count_rate_ewindow: 0.0,
+                    scatter_to_primary: 0.0,
+                    scatter_to_total: 0.0,
+                    scatter_order_pct: vec![0.0; max_scatter as usize],
+                    efficiency_ewindow: 0.0,
+                    efficiency_spectrum: 0.0,
+                    sensitivity_cps_mbq: 0.0,
+                    sensitivity_cpm_uci: 0.0,
+                    rng_name: format!(
+                        "xoshiro128++ (wgpu {} / {})",
+                        self.backend_name, self.adapter_name
+                    ),
+                    command_line: opts.command_line.clone(),
+                },
+                spectrum: vec![0.0; nrchan],
+                projections,
+                scattwin: total_scattwin,
+                listmode: None,
+                std_error,
+                penetrate_geom,
+                penetrate_pen,
+                penetrate_scat,
+                pileup_survival_fraction,
+                pileup_projections,
+                collim_forced: None,
+                pix_spectra: None,
+                luke: None,
+            });
+        }
+
+        // 1. Pack all material cross-section LUTs into `mat_lut` (with exclude_interactions[0..6] applied!):
         //    [phantom | phantom2 | crystal | backscatter | collimator | cover]
         let mut mat_lut = Vec::new();
-        let (phantom_lut_off, phantom_lut_len) = push_cs_lut(&mut mat_lut, &ctx.phantom_table);
+        let (phantom_lut_off, phantom_lut_len) =
+            push_cs_lut(&mut mat_lut, &ctx.phantom_table, ini.exclude_interactions[0]);
         let (phantom2_lut_off, phantom2_lut_len, has_phantom2, phantom2_inv_dens) =
             if let Some(t2) = &ctx.phantom_secondary_table {
-                let (off, len) = push_cs_lut(&mut mat_lut, t2);
+                let (off, len) = push_cs_lut(&mut mat_lut, t2, ini.exclude_interactions[1]);
                 let inv_d = if t2.density_g_cm3 > 0.0 {
                     (1.0 / t2.density_g_cm3) as f32
                 } else {
@@ -370,15 +457,16 @@ impl GpuEngine {
         } else {
             1.0
         };
-        let (crystal_lut_off, crystal_lut_len) = push_cs_lut(&mut mat_lut, &ctx.crystal_table);
+        let (crystal_lut_off, crystal_lut_len) =
+            push_cs_lut(&mut mat_lut, &ctx.crystal_table, ini.exclude_interactions[3]);
         let (bs_lut_off, bs_lut_len, has_bs) = if let Some(bs) = &ctx.backscatter_table {
-            let (off, len) = push_cs_lut(&mut mat_lut, bs);
+            let (off, len) = push_cs_lut(&mut mat_lut, bs, ini.exclude_interactions[4]);
             (off, len, true)
         } else {
             (0_u32, 0_u32, false)
         };
         let (collim_lut_off, collim_lut_len) = if let Some(ct) = &ctx.collimator_table {
-            push_cs_lut(&mut mat_lut, ct)
+            push_cs_lut(&mut mat_lut, ct, ini.exclude_interactions[5])
         } else {
             (0_u32, 0_u32)
         };
@@ -386,7 +474,7 @@ impl GpuEngine {
         let (cover_lut_off, cover_lut_len, has_cover) =
             if cfg.flags.simulate_cover() && cover_thick > 0.0 {
                 if let Some(ct) = &ctx.cover_table {
-                    let (off, len) = push_cs_lut(&mut mat_lut, ct);
+                    let (off, len) = push_cs_lut(&mut mat_lut, ct, ini.exclude_interactions[2]);
                     (off, len, true)
                 } else {
                     (0_u32, 0_u32, false)
@@ -463,6 +551,11 @@ impl GpuEngine {
         push_rayleigh_cdf(&mut aux_f32, ctx.collimator_table.as_ref());
         push_rayleigh_cdf(&mut aux_f32, ctx.cover_table.as_ref());
 
+        let xray_off = aux_f32.len() as u32;
+        push_xray_params(&mut aux_f32, Some(&ctx.crystal_table));
+        push_xray_params(&mut aux_f32, ctx.collimator_table.as_ref());
+        push_xray_params(&mut aux_f32, ctx.cover_table.as_ref());
+
         // 3. Pack `voxel_f32`: [density_flat | macro_max_density | voxel_src (x0, y0, z0, cdf)]
         let mut voxel_f32: Vec<f32> = Vec::new();
         let (
@@ -478,12 +571,12 @@ impl GpuEngine {
             PhantomModel::Analytical(p) => {
                 let pk = match p.kind {
                     PhantomType::Ellipsoid => 1_u32,
-                    PhantomType::RectangularBox => 2_u32,
                     PhantomType::VerticalCylinder => 3_u32,
-                    PhantomType::HorizontalCylinder
+                    PhantomType::HorizontalCylinder => 4_u32,
+                    PhantomType::RectangularBox
                     | PhantomType::VoxelMap
                     | PhantomType::ZubalOrCodeMap
-                    | PhantomType::Other(_) => 4_u32,
+                    | PhantomType::Other(_) => 2_u32,
                 };
                 (
                     pk,
@@ -734,8 +827,8 @@ impl GpuEngine {
         } else {
             0_u32
         };
-        let proj_bytes = (total_proj_elems * std::mem::size_of::<u32>()) as u64;
-        let spec_bytes = (nrchan * std::mem::size_of::<u32>()) as u64;
+        let proj_bytes = (total_proj_elems.max(1) * std::mem::size_of::<u32>()) as u64;
+        let spec_bytes = (nrchan.max(1) * std::mem::size_of::<u32>()) as u64;
         let stats_len = 16usize;
         let stats_bytes = (stats_len * std::mem::size_of::<u32>()) as u64;
 
@@ -823,23 +916,6 @@ impl GpuEngine {
         let total_threads = workgroup_size * num_workgroups;
         let histories_per_thread = total_hist_u32.div_ceil(total_threads).max(1);
 
-        let xray_cryst = xray_vec(&ctx.crystal_table);
-        let xray_collim = ctx
-            .collimator_table
-            .as_ref()
-            .map_or([0.0; 4], xray_vec);
-        let xray_cover = ctx.cover_table.as_ref().map_or([0.0; 4], xray_vec);
-        let xray_p_ka = [
-            ctx.crystal_table.k_xray_rel_prob[0] as f32,
-            ctx.collimator_table
-                .as_ref()
-                .map_or(0.0, |t| t.k_xray_rel_prob[0] as f32),
-            ctx.cover_table
-                .as_ref()
-                .map_or(0.0, |t| t.k_xray_rel_prob[0] as f32),
-            0.0,
-        ];
-
         let uniforms = SimUniforms {
             total_histories: total_hist_u32,
             histories_per_thread,
@@ -881,7 +957,7 @@ impl GpuEngine {
             nrchan: nrchan as u32,
             max_bs_scatter: det.max_scatter_backscatter,
 
-            proj_idx: nr_proj as u32,
+            nr_proj: nr_proj as u32,
             eres_model_id: det.energy_res_model.model_id.max(0) as u32,
             vox_nk: vox_dims[0],
             vox_nj: vox_dims[1],
@@ -907,54 +983,44 @@ impl GpuEngine {
             theta_max: theta_max as f32,
 
             cos_max: theta_max.cos() as f32,
-            sin_angle: 0.0,
-            cos_angle: 1.0,
             slope_to_t,
-
             gtf_scale,
             z_detector,
+
             crystal_thickness: det.thickness_z_cm as f32,
             det_half_x: det.half_length_x_cm as f32,
-
             det_half_y: det.half_width_y_cm.unwrap_or(0.0) as f32,
             bs_thickness: det.backscatter_thickness_cm as f32,
+
             energy_sigma_coeff: det.energy_sigma_coeff as f32,
             spatial_sigma_cm: det.spatial_sigma_cm as f32,
-
             ewin_low: ewin_low as f32,
             ewin_high: ewin_high as f32,
+
             inv_kev_per_ch: inv_kev_per_ch as f32,
             inv_pixsiz: inv_pixsiz as f32,
-
             inv_init_w_scaled: (1_048_576.0 / initial_weight.max(1.0e-30)) as f32,
             phantom_inv_dens,
+
             phantom2_inv_dens,
             bone_threshold,
-
             collim_z_front,
             collim_z_back,
+
             collim_pitch_x,
             collim_pitch_y,
-
             collim_inv_pitch_x: collim_pitch_x.max(1.0e-6).recip(),
             collim_inv_pitch_y: collim_pitch_y.max(1.0e-6).recip(),
+
             collim_half_hx,
             collim_half_hy,
-
             collim_dual_cutoff,
             cover_thickness: cover_thick as f32,
+
             eres_a: det.energy_res_model.a as f32,
             eres_b: det.energy_res_model.b as f32,
-
             eres_c: det.energy_res_model.c as f32,
-            fwhm_energy_pct: det.fwhm_energy_pct as f32,
-            ref_energy_kev: det.ref_energy_kev as f32,
-            _pad_f0: 0.0,
-
-            xray_cryst,
-            xray_collim,
-            xray_cover,
-            xray_p_ka,
+            xray_off,
 
             src_pos,
             src_half,
@@ -1049,9 +1115,10 @@ impl GpuEngine {
         }
         let total_spectrum: Vec<f64> = spec_data
             .iter()
+            .take(nrchan)
             .map(|&bits| f64::from(f32::from_bits(bits)))
             .collect();
-        let total_hits = u64::from(stats_data[0]);
+        let total_hits = u64::from(stats_data[0]) | (u64::from(stats_data[9]) << 32);
         let total_entering = f64::from(f32::from_bits(stats_data[1]));
         let total_spec_w = f64::from(f32::from_bits(stats_data[2]));
         let total_prim_w = f64::from(f32::from_bits(stats_data[3]));
@@ -1204,17 +1271,47 @@ impl GpuEngine {
     }
 }
 
-fn push_cs_lut(mat_lut: &mut Vec<CsEntryGpu>, table: &CrossSectionTable) -> (u32, u32) {
+fn push_cs_lut(
+    mat_lut: &mut Vec<CsEntryGpu>,
+    table: &CrossSectionTable,
+    exclude_mask: u8,
+) -> (u32, u32) {
     let off = mat_lut.len() as u32;
     let len = table.linear_lut_f32.len() as u32;
     for s in &table.linear_lut_f32 {
+        let mut photo = s.photo;
+        let mut compton = s.compton;
+        let mut coherent = s.coherent;
+        let mut pair = s.pair;
+        if exclude_mask != 0 {
+            match exclude_mask {
+                1 => coherent = 0.0,
+                2 => compton = 0.0,
+                3 => pair = 0.0,
+                4 => {
+                    coherent = 0.0;
+                    compton = 0.0;
+                    pair = 0.0;
+                }
+                _ => {
+                    let _ = &mut photo;
+                }
+            }
+        }
+        let (total, inv_total) = if exclude_mask == 0 {
+            (s.total, s.inv_total)
+        } else {
+            let t = photo + compton + coherent + pair;
+            let inv = if t > 0.0 { 1.0 / t } else { 0.0 };
+            (t, inv)
+        };
         mat_lut.push(CsEntryGpu {
-            photo: s.photo,
-            compton: s.compton,
-            coherent: s.coherent,
-            pair: s.pair,
-            total: s.total,
-            inv_total: s.inv_total,
+            photo,
+            compton,
+            coherent,
+            pair,
+            total,
+            inv_total,
             _pad0: 0.0,
             _pad1: 0.0,
         });
@@ -1222,14 +1319,27 @@ fn push_cs_lut(mat_lut: &mut Vec<CsEntryGpu>, table: &CrossSectionTable) -> (u32
     (off, len)
 }
 
+/// Pack two-tier 512-entry `S(x, Z)/S_max` table:
+/// - `[0..=400]`: fine `x in [0.0, 2.0]` at `dx = 0.005`
+/// - `[401..512]`: coarse `x in [2.5, 57.5]` at `dx = 0.5`
 fn push_sf(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
     if let Some(t) = table {
-        aux.extend(t.scatter_ratio_fast.iter().map(|&v| v as f32));
+        for i in 0..=400_u32 {
+            let x = f64::from(i) * 0.005;
+            aux.push(t.scatter_ratio(x) as f32);
+        }
+        for i in 1..=111_u32 {
+            let x = 2.0 + f64::from(i) * 0.5;
+            aux.push(t.scatter_ratio(x) as f32);
+        }
     } else {
-        aux.extend(std::iter::repeat_n(1.0_f32, 401));
+        aux.extend(std::iter::repeat_n(1.0_f32, 512));
     }
 }
 
+/// Pack two-tier 512-entry `F(x, Z)/F(0)` table:
+/// - `[0..=400]`: fine `x in [0.0, 4.0]` at `dx = 0.01`
+/// - `[401..512]`: coarse `x in [4.5, 59.5]` at `dx = 0.5`
 fn push_ff(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
     if let Some(t) = table {
         let f0 = t
@@ -1238,13 +1348,18 @@ fn push_ff(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
             .copied()
             .unwrap_or(t.effective_z.max(1.0))
             .max(1.0);
-        for i in 0..401_u32 {
+        for i in 0..=400_u32 {
             let x = f64::from(i) * 0.01;
             let r = (t.form_factor(x) / f0).clamp(0.0, 1.0);
             aux.push(r as f32);
         }
+        for i in 1..=111_u32 {
+            let x = 4.0 + f64::from(i) * 0.5;
+            let r = (t.form_factor(x) / f0).clamp(0.0, 1.0);
+            aux.push(r as f32);
+        }
     } else {
-        aux.extend(std::iter::repeat_n(1.0_f32, 401));
+        aux.extend(std::iter::repeat_n(1.0_f32, 512));
     }
 }
 
@@ -1279,13 +1394,41 @@ fn push_rayleigh_cdf(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
     }
 }
 
-fn xray_vec(table: &CrossSectionTable) -> [f32; 4] {
-    [
-        table.fluorescence_yield[0] as f32,
-        table.k_binding_energy_kev[0] as f32,
-        table.k_xray_energy_kev[0] as f32,
-        table.k_xray_energy_kev[1] as f32,
-    ]
+/// Pack all 3 elements' K-X-ray fluorescence parameters (18 floats/material):
+/// `[diff_weight, k_binding_kev, fluor_yield, e_ka, e_kb, p_ka] * 3`.
+fn push_xray_params(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
+    let Some(t) = table else {
+        aux.extend(std::iter::repeat_n(0.0_f32, 18));
+        return;
+    };
+    let rm = t.rel_mass;
+    let is_cdf = rm[1] > 0.0 && rm[1] >= rm[0] && (rm[2] == 0.0 || rm[2] >= rm[1]);
+    let weights = if is_cdf {
+        [
+            rm[0].max(0.0),
+            (rm[1] - rm[0]).max(0.0),
+            if rm[2] > 0.0 {
+                (rm[2] - rm[1]).max(0.0)
+            } else {
+                0.0
+            },
+        ]
+    } else {
+        [rm[0].max(0.0), rm[1].max(0.0), rm[2].max(0.0)]
+    };
+    for i in 0..3 {
+        let w = if i == 0 && weights == [0.0, 0.0, 0.0] {
+            1.0
+        } else {
+            weights[i]
+        };
+        aux.push(w as f32);
+        aux.push(t.k_binding_energy_kev[i] as f32);
+        aux.push(t.fluorescence_yield[i] as f32);
+        aux.push(t.k_xray_energy_kev[2 * i] as f32);
+        aux.push(t.k_xray_energy_kev[2 * i + 1] as f32);
+        aux.push(t.k_xray_rel_prob[i] as f32);
+    }
 }
 
 fn hole_shape_code(shape: HoleShape, staggered: bool) -> u32 {
@@ -1378,21 +1521,24 @@ mod tests {
         assert!(h2o.is_ok());
         let Ok(mut tbl) = h2o else { unreachable!() };
 
+        assert_eq!(std::mem::size_of::<SimUniforms>(), 416);
+        assert_eq!(std::mem::size_of::<SimUniforms>() % 16, 0);
+
         // push_sf & push_ff populated, fallback (None), and empty-form-factors branches
         let mut aux = Vec::new();
         push_sf(&mut aux, Some(&tbl));
-        assert_eq!(aux.len(), 401);
+        assert_eq!(aux.len(), 512);
         aux.clear();
         push_sf(&mut aux, None);
-        assert_eq!(aux.len(), 401);
+        assert_eq!(aux.len(), 512);
         assert!(aux.iter().all(|&v| (v - 1.0).abs() < 1.0e-6));
 
         aux.clear();
         push_ff(&mut aux, Some(&tbl));
-        assert_eq!(aux.len(), 401);
+        assert_eq!(aux.len(), 512);
         aux.clear();
         push_ff(&mut aux, None);
-        assert_eq!(aux.len(), 401);
+        assert_eq!(aux.len(), 512);
         assert!(aux.iter().all(|&v| (v - 1.0).abs() < 1.0e-6));
 
         aux.clear();
@@ -1402,7 +1548,7 @@ mod tests {
         tbl.form_factors.clear();
         aux.clear();
         push_ff(&mut aux, Some(&tbl));
-        assert_eq!(aux.len(), 401);
+        assert_eq!(aux.len(), 512);
         assert!(aux.iter().all(|&v| (0.0..=1.0).contains(&v)));
 
         // push_rayleigh_cdf for small (<= 64), large (> 64), and None tables

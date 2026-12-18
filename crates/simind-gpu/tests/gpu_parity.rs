@@ -570,6 +570,7 @@ fn gpu_zero_hit_and_edge_flag_finiteness_invariants() -> TestResult {
     let db = PhysicsDatabase::embedded()?;
 
     let mut ctx_zero = base_context(&db)?;
+    ctx_zero.config.params.set(25, 0.0)?;
     ctx_zero.config.params.set(26, 0.0)?;
     ctx_zero.config.params.set(27, 0.0)?;
     ctx_zero.config.params.set(13, 0.2)?;
@@ -695,5 +696,123 @@ fn gpu_analytical_shapes_collimators_and_pileup_invariants() -> TestResult {
     let o2 = gpu.run_simulation(&Arc::new(ctx_none_2), &opts)?;
     assert!(o1.summary.sensitivity_cps_mbq > out_anal.summary.sensitivity_cps_mbq * 10.0);
     assert!(o2.pileup_survival_fraction < o1.pileup_survival_fraction);
+    Ok(())
+}
+
+#[test]
+fn gpu_exclude_masks_low_weight_lds_overflow_exterior_and_zero_guards() -> TestResult {
+    let Ok(gpu) = GpuEngine::new() else {
+        return Ok(());
+    };
+    let db = PhysicsDatabase::embedded()?;
+
+    // 1. Zero-histories & default-channels guards must return finite outputs without wgpu validation panic
+    let mut ctx_z = base_context(&db)?;
+    ctx_z.config.params.set(80, 0.0)?; // <= 0 resolves to default 512 channels
+    let arc_z = Arc::new(ctx_z);
+    let out_z0 = gpu.run_simulation(&arc_z, &test_opts(1, Some(0)))?;
+    assert_eq!(out_z0.summary.total_histories, 0);
+    assert_eq!(out_z0.summary.initial_weight, 0.0);
+    assert!(out_z0.summary.is_all_finite());
+    assert_eq!(out_z0.spectrum.len(), 512);
+    let out_zc = gpu.run_simulation(&arc_z, &test_opts(2, Some(1024)))?;
+    assert!(out_zc.summary.is_all_finite() && out_zc.spectrum.len() == 512);
+
+    // 2. ini.exclude_interactions[0] = 4 (exclude coherent + compton + pair in phantom) -> zero scatter
+    let mut ctx_excl = base_context(&db)?;
+    ctx_excl.ini.exclude_interactions[0] = 4;
+    let out_excl = gpu.run_simulation(&Arc::new(ctx_excl), &test_opts(3, Some(40_000)))?;
+    assert!(out_excl.summary.sensitivity_cps_mbq > 0.0);
+    assert!(
+        out_excl.summary.scatter_to_primary.abs() < 1.0e-9,
+        "GPU ignored phantom exclude_interactions=4: spr={}",
+        out_excl.summary.scatter_to_primary
+    );
+
+    // 3. Sub-LSB deep attenuation (110 cm water => exp(-tau) ~ 4e-8 < 2^-20): spectrum & projection
+    //    must conserve weight instead of rounding to 0 in fixed-point LDS
+    let mut ctx_deep = base_context(&db)?;
+    ctx_deep.config.flags.set(11, false)?; // primary only
+    ctx_deep.phantom = PhantomModel::Analytical(AnalyticalPhantom {
+        kind: PhantomType::RectangularBox,
+        half_dims_cm: DVec3::new(20.0, 20.0, 110.0),
+        inv_half_dims_cm: DVec3::new(1.0 / 20.0, 1.0 / 20.0, 1.0 / 110.0),
+    });
+    let deep_col = {
+        let mut c = ctx_deep.config.clone();
+        c.params.set(12, 115.0)?;
+        AnalyticalCollimator::from_config(&c)
+    };
+    ctx_deep.detector.z_front_cm = deep_col.z_detector_cm;
+    ctx_deep.collimator = Collimator::Analytical(deep_col);
+    let out_deep = gpu.run_simulation(&Arc::new(ctx_deep), &test_opts(4, Some(50_000)))?;
+    let deep_spec_sum: f64 = out_deep.spectrum.iter().sum();
+    assert!(
+        out_deep.summary.count_rate_spectrum > 0.0
+            && (deep_spec_sum - out_deep.summary.count_rate_spectrum).abs()
+                / out_deep.summary.count_rate_spectrum
+                < 0.02,
+        "deep-attenuation spectrum underflowed: spec_sum={deep_spec_sum} vs rate={}",
+        out_deep.summary.count_rate_spectrum
+    );
+
+    // 4. High-count Collimator::None into 2x2 matrix + 16 channels (> 8000 hits/workgroup in 1 bin > 4096 * 2^20)
+    //    must drain LDS without u32 wraparound
+    let mut ctx_hi = base_context(&db)?;
+    ctx_hi.config.flags.set(11, false)?;
+    ctx_hi.config.params.set(76, 2.0)?;
+    ctx_hi.config.params.set(77, 2.0)?;
+    ctx_hi.config.params.set(28, 25.0)?;
+    ctx_hi.config.params.set(80, 16.0)?;
+    ctx_hi.config.params.set(27, 20.0)?;
+    ctx_hi.collimator = Collimator::None { z_detector_cm: 12.0 };
+    ctx_hi.detector.z_front_cm = 12.0;
+    ctx_hi.phantom_table = db.material("air")?;
+    // 256 workgroups * ~12_000 histories/wg -> each workgroup accumulates > 5000 * w0 in 1 bin!
+    let out_hi = gpu.run_simulation(&Arc::new(ctx_hi), &test_opts(5, Some(3_200_000)))?;
+    let hi_spec_sum: f64 = out_hi.spectrum.iter().sum();
+    let hi_proj_sum: f64 = out_hi.projections.iter().map(|&v| f64::from(v)).sum();
+    assert!(
+        (hi_spec_sum - out_hi.summary.count_rate_spectrum).abs()
+            / out_hi.summary.count_rate_spectrum
+            < 0.01,
+        "high-count LDS spectrum u32 overflowed: spec_sum={hi_spec_sum} vs rate={}",
+        out_hi.summary.count_rate_spectrum
+    );
+    assert!(
+        (hi_proj_sum - out_hi.summary.count_rate_ewindow).abs()
+            / out_hi.summary.count_rate_ewindow
+            < 0.01,
+        "high-count LDS projection u32 overflowed: proj_sum={hi_proj_sum} vs ewin_rate={}",
+        out_hi.summary.count_rate_ewindow
+    );
+
+    // 5. Exterior source behind analytical water box on GPU matches CPU attenuation & scatter
+    let mut ctx_ext = base_context(&db)?;
+    ctx_ext.phantom = PhantomModel::Analytical(AnalyticalPhantom {
+        kind: PhantomType::RectangularBox,
+        half_dims_cm: DVec3::new(10.0, 10.0, 5.0),
+        inv_half_dims_cm: DVec3::new(0.1, 0.1, 0.2),
+    });
+    ctx_ext.source = SourceModel::Analytical(AnalyticalSource {
+        kind: SourceType::Point,
+        half_dims_cm: DVec3::ZERO,
+        shift_cm: DVec3::new(0.0, 0.0, -8.0),
+    });
+    let arc_ext = Arc::new(ctx_ext);
+    let ext_opts = test_opts(6, Some(40_000));
+    let cpu_ext = run_simulation(&arc_ext, &ext_opts);
+    let gpu_ext = gpu.run_simulation(&arc_ext, &ext_opts)?;
+    let rel_ext = (gpu_ext.summary.sensitivity_cps_mbq - cpu_ext.summary.sensitivity_cps_mbq).abs()
+        / cpu_ext.summary.sensitivity_cps_mbq;
+    assert!(
+        rel_ext < 0.08 && gpu_ext.summary.scatter_to_primary > 0.01,
+        "exterior source GPU vs CPU mismatch: GPU sens={} spr={}, CPU sens={} spr={}",
+        gpu_ext.summary.sensitivity_cps_mbq,
+        gpu_ext.summary.scatter_to_primary,
+        cpu_ext.summary.sensitivity_cps_mbq,
+        cpu_ext.summary.scatter_to_primary
+    );
+
     Ok(())
 }
