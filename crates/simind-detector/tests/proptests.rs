@@ -120,6 +120,9 @@ proptest! {
         let ini = IniConfig::default();
         let mc = MonteCarloCollimator::from_config(&cfg, &ini);
 
+        // Origin (0, 0) is always centered on an open hole for every hole shape (`collim_1_` anint)
+        prop_assert!(!mc.in_septa(0.0, 0.0));
+
         let x_shifted = x + f64::from(kx) * mc.pitch_x_cm;
         let y_shifted = y + f64::from(ky) * mc.pitch_y_cm;
         // Skip points lying within floating-point rounding of a hole boundary

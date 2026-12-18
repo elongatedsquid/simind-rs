@@ -128,13 +128,13 @@ impl MonteCarloCollimator {
     /// or `None` if `(x, y)` lies inside the solid collimator septa (`outside_hole_`).
     #[inline(always)]
     pub fn hole_id(&self, x: f64, y: f64) -> Option<(i64, i64)> {
-        let fx = (x * self.inv_pitch_x).floor();
-        let fy = (y * self.inv_pitch_y).floor();
+        let fx = (x * self.inv_pitch_x + 0.5).floor();
+        let fy = (y * self.inv_pitch_y + 0.5).floor();
         let ix = fx as i64;
         let iy = fy as i64;
-        // Division-free periodic cell wrap into [-pitch/2, +pitch/2)
-        let lx = (x - fx * self.pitch_x_cm) - 0.5 * self.pitch_x_cm;
-        let ly = (y - fy * self.pitch_y_cm) - 0.5 * self.pitch_y_cm;
+        // Division-free periodic cell wrap into [-pitch/2, +pitch/2) centered at (0, 0) (`collim_1_` anint)
+        let lx = x - fx * self.pitch_x_cm;
+        let ly = y - fy * self.pitch_y_cm;
 
         let corner_offset = |lx: f64, ly: f64| -> (f64, i64, f64, i64) {
             let (c2x, hx) = if lx >= 0.0 {
@@ -680,15 +680,21 @@ mod tests {
         assert_eq!(mc.cutoff_kev, 0.0);
         mc.cutoff_kev = 10.0;
 
-            // Center of primary cell (0.5*px, 0.5*py) is open hole; test all 4 quadrants + septum walls
-            assert!(!mc.in_septa(0.5 * mc.pitch_x_cm, 0.5 * mc.pitch_y_cm));
+            // Primary open hole is centered at (0, 0) matching Fortran `collim_1_` (`anint(x / pitch)`);
+            // test all 4 quadrants + septum walls and periodicity
+            assert!(!mc.in_septa(0.0, 0.0));
+            if mc.is_staggered() {
+                assert!(!mc.in_septa(0.5 * mc.pitch_x_cm, 0.5 * mc.pitch_y_cm));
+            } else {
+                assert!(mc.in_septa(0.5 * mc.pitch_x_cm, 0.5 * mc.pitch_y_cm));
+            }
             for &(fx, fy) in &[
                 (0.0, 0.0),
-                (0.5, 0.02),
-                (0.75, 0.75),
-                (0.95, 0.95),
-                (0.25, 0.80),
-                (0.80, 0.25),
+                (0.0, 0.48),
+                (0.25, 0.25),
+                (0.45, 0.45),
+                (-0.25, 0.30),
+                (0.30, -0.25),
             ] {
                 let tx = fx * mc.pitch_x_cm;
                 let ty = fy * mc.pitch_y_cm;
@@ -726,7 +732,7 @@ mod tests {
             let dy_dir = if i % 5 == 2 { 0.0 } else { 0.03 };
             let dir = DVec3::new(0.08 * (f64::from(i % 5) - 2.0), dy_dir, 1.0).normalize();
             let z0 = if i == 0 { mc.z_front_cm } else { 0.0 };
-            let mut ph = Photon::new(DVec3::new(x0, 0.5 * mc.pitch_y_cm, z0), dir, 364.0, 1.0);
+            let mut ph = Photon::new(DVec3::new(x0, 0.0, z0), dir, 364.0, 1.0);
             if mc.transmit(&mut ph, &mix_tbl, &mut rng) {
                 assert!((ph.pos.z - mc.z_detector_cm).abs() < 1e-10);
                 saw_geom |= ph.collimator_flag == 0;
@@ -755,9 +761,9 @@ mod tests {
             let _ = cfg.params.set(53, routine_code);
             let c = Collimator::from_config(&cfg, &ini, 200.0);
             assert!(c.acceptance_angle_deg() > 0.0 && c.sampling_theta_rad() > 0.0);
-            let mut p1 = Photon::new(DVec3::new(0.5 * mc.pitch_x_cm, 0.5 * mc.pitch_y_cm, 0.0), DVec3::Z, energy_hi, 1.0);
+            let mut p1 = Photon::new(DVec3::ZERO, DVec3::Z, energy_hi, 1.0);
             let _ = c.transmit(&mut p1, Some(&mix_tbl), &mut rng);
-            let mut p2 = Photon::new(DVec3::new(0.5 * mc.pitch_x_cm, 0.5 * mc.pitch_y_cm, 0.0), DVec3::Z, energy_lo, 1.0);
+            let mut p2 = Photon::new(DVec3::ZERO, DVec3::Z, energy_lo, 1.0);
             let _ = c.transmit(&mut p2, Some(&mix_tbl), &mut rng);
         }
 
@@ -804,7 +810,8 @@ mod tests {
         let mut hmc = MonteCarloCollimator::from_config(&hcfg, &ini);
         assert!(hmc.dither_lattice);
         hmc.dither_lattice = false;
-        let hole_center = DVec3::new(0.5 * hmc.pitch_x_cm, 0.5 * hmc.pitch_y_cm, hmc.z_front_cm);
+        let hole_center = DVec3::new(0.0, 0.0, hmc.z_front_cm);
+        let septum_corner = DVec3::new(0.5 * hmc.pitch_x_cm, 0.5 * hmc.pitch_y_cm, hmc.z_front_cm);
         let mut survived = 0usize;
         for _ in 0..50 {
             let mut ph = Photon::new(hole_center, DVec3::Z, 90.0, 1.0);
@@ -814,21 +821,22 @@ mod tests {
         }
         assert_eq!(survived, 50, "Woodcock step cap killed {}/50 open-hole geometric photons!", 50 - survived);
 
-        // 1b. With default lattice dithering enabled (`collim_1_`), a normal-incidence beam at (0, 0)
-        //     transmits with the exact geometric open-area fraction instead of hitting a fixed septum bar.
+        // 1b. With default lattice dithering enabled (`collim_1_`), a normal-incidence beam aimed
+        //     at the stationary septum crossing `(0.5 * px, 0.5 * py)` transmits with the exact
+        //     geometric open-area fraction instead of hitting a fixed septum bar.
         hmc.dither_lattice = true;
         let n_dither = 4_000usize;
-        let mut passed_origin = 0usize;
+        let mut passed_septum = 0usize;
         for _ in 0..n_dither {
-            let mut ph = Photon::new(DVec3::new(0.0, 0.0, hmc.z_front_cm), DVec3::Z, 90.0, 1.0);
+            let mut ph = Photon::new(septum_corner, DVec3::Z, 90.0, 1.0);
             if hmc.transmit(&mut ph, &heavy_pb, &mut rng) {
-                assert_eq!(ph.pos.x, 0.0);
-                assert_eq!(ph.pos.y, 0.0);
-                passed_origin += 1;
+                assert!((ph.pos.x - septum_corner.x).abs() < 1.0e-12);
+                assert!((ph.pos.y - septum_corner.y).abs() < 1.0e-12);
+                passed_septum += 1;
             }
         }
         let open_frac = (PI * hmc.half_hole_x * hmc.half_hole_y) / (hmc.pitch_x_cm * hmc.pitch_y_cm);
-        let meas_frac = (passed_origin as f64) / (n_dither as f64);
+        let meas_frac = (passed_septum as f64) / (n_dither as f64);
         assert!(
             (meas_frac - open_frac).abs() < 0.03,
             "lattice dithering open fraction {meas_frac:.4} != expected {open_frac:.4}"
@@ -848,12 +856,12 @@ mod tests {
         let _ = rot_cfg.params.set(52, 3.0);
         let _ = rot_cfg.params.set(54, -3.0);
         let rot_mc = MonteCarloCollimator::from_config(&rot_cfg, &ini);
-        let cx = 0.5 * rot_mc.pitch_x_cm;
-        let cy = 0.5 * rot_mc.pitch_y_cm;
-        // At dx = 0.108 (> r_in = 0.10, < r_out = 0.11547), dy = 0: INSIDE rotated hex (vertex on X),
-        // whereas at dx = 0, dy = 0.108 (> r_in = 0.10): OUTSIDE rotated hex (flat on Y)!
-        assert!(!rot_mc.in_septa(cx + 0.108, cy), "rotated hex X-vertex should be open hole");
-        assert!(rot_mc.in_septa(cx, cy + 0.108), "rotated hex Y-flat beyond r_in should be septa");
+        for &(cx, cy) in &[(0.0, 0.0), (0.5 * rot_mc.pitch_x_cm, 0.5 * rot_mc.pitch_y_cm)] {
+            // At dx = 0.108 (> r_in = 0.10, < r_out = 0.11547), dy = 0: INSIDE rotated hex (vertex on X),
+            // whereas at dx = 0, dy = 0.108 (> r_in = 0.10): OUTSIDE rotated hex (flat on Y)!
+            assert!(!rot_mc.in_septa(cx + 0.108, cy), "rotated hex X-vertex should be open hole");
+            assert!(rot_mc.in_septa(cx, cy + 0.108), "rotated hex Y-flat beyond r_in should be septa");
+        }
 
         // 4. Collimator::from_config dispatches CollimatorType (Index 55) for Pinhole (4), FanBeam (3), SlitSlat (5)
         let mut ptype_cfg = cfg.clone();

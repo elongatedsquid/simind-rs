@@ -1180,12 +1180,12 @@ fn inside_aperture(x: f32, y: f32) -> bool {
 }
 
 fn hole_id(x: f32, y: f32) -> vec3<i32> {
-    let fx = floor(x * cfg.collim_inv_pitch_x);
-    let fy = floor(y * cfg.collim_inv_pitch_y);
+    let fx = floor(x * cfg.collim_inv_pitch_x + 0.5);
+    let fy = floor(y * cfg.collim_inv_pitch_y + 0.5);
     let ix = i32(fx);
     let iy = i32(fy);
-    let lx = (x - fx * cfg.collim_pitch_x) - 0.5 * cfg.collim_pitch_x;
-    let ly = (y - fy * cfg.collim_pitch_y) - 0.5 * cfg.collim_pitch_y;
+    let lx = x - fx * cfg.collim_pitch_x;
+    let ly = y - fy * cfg.collim_pitch_y;
     if cfg.collim_hole_shape == 0u {
         let r_in = cfg.collim_half_hx;
         let ax1 = abs(lx);

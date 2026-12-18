@@ -271,6 +271,46 @@ fn centroids_fortran_frame(img: &Array3<f32>, from_nifti: bool) -> Vec<(f64, f64
     out
 }
 
+fn pearson_corr_fortran_vs_nifti(f_img: &Array3<f32>, r_img: &Array3<f32>) -> f64 {
+    let (nproj, nj_f, ni_f) = f_img.dim();
+    let n = (nproj * nj_f * ni_f) as f64;
+    if n <= 1.0 {
+        return 1.0;
+    }
+    let mut sum_f = 0.0_f64;
+    let mut sum_r = 0.0_f64;
+    for p in 0..nproj {
+        for jf in 0..nj_f {
+            for if_idx in 0..ni_f {
+                sum_f += f64::from(f_img[[p, jf, if_idx]]);
+                sum_r += f64::from(r_img[[p, if_idx, nj_f - 1 - jf]]);
+            }
+        }
+    }
+    let mean_f = sum_f / n;
+    let mean_r = sum_r / n;
+    let mut cov = 0.0_f64;
+    let mut var_f = 0.0_f64;
+    let mut var_r = 0.0_f64;
+    for p in 0..nproj {
+        for jf in 0..nj_f {
+            for if_idx in 0..ni_f {
+                let df = f64::from(f_img[[p, jf, if_idx]]) - mean_f;
+                let dr = f64::from(r_img[[p, if_idx, nj_f - 1 - jf]]) - mean_r;
+                cov += df * dr;
+                var_f += df * df;
+                var_r += dr * dr;
+            }
+        }
+    }
+    let denom = (var_f * var_r).sqrt();
+    if denom <= 1.0e-18 {
+        1.0
+    } else {
+        cov / denom
+    }
+}
+
 #[test]
 fn live_fortran_v8_differential_parity_matrix() -> TestResult {
     let f_bin = Path::new(FORTRAN_BIN);
@@ -471,7 +511,7 @@ energy_window_high_kev = 154.0
         s.flags[5] = true;
         scenarios.push((
             "mc_collim_dithered_364kev",
-            500_000,
+            1_500_000,
             s,
             r#"
 [simulation]
@@ -499,6 +539,64 @@ simulate_xrays = true
 num_energy_channels = 1024
 energy_window_low_kev = 328.0
 energy_window_high_kev = 401.0
+"#,
+        ));
+    }
+
+    // 5b. Stationary Monte Carlo collimator (`random_movement = false`, Fortran Index 59 = 0.0)
+    //     high-resolution 0.04 cm/pixel hole-lattice contact radiograph: verifies pixel-by-pixel
+    //     2D hexagonal hole & septal-wall alignment (Pearson R >= 0.97) with `(0, 0)` centered.
+    {
+        let mut s = base.clone();
+        s.vals[0] = 95.0;
+        s.vals[1] = 1.0;
+        s.vals[2] = 1.0;
+        s.vals[3] = 0.01;
+        s.vals[11] = 0.2;
+        s.vals[14] = 2.0;
+        s.vals[18] = -2.0;
+        s.vals[19] = 110.0;
+        s.vals[20] = 80.0;
+        s.vals[22] = 0.01;
+        s.vals[27] = 0.04;
+        s.vals[52] = 1.0;
+        s.vals[58] = 0.0; // Index 59 = 0: stationary lattice with hole centered at (0, 0)
+        s.dfiles[0] = "air".to_owned();
+        s.flags[10] = false;
+        s.texts[0] = "ge-megp".to_owned();
+        scenarios.push((
+            "mc_collim_stationary_lattice_microscope",
+            600_000,
+            s,
+            r#"
+[simulation]
+fortran_v8_compat = true
+simulate_phantom_scatter = false
+[source]
+kind = "box"
+energy_kev = 95.0
+photons_per_decay = 0.879
+half_dims_cm = [1.0, 1.0, 0.01]
+cone_angle_deg = 2.0
+[phantom]
+kind = "horizontal_cylinder"
+material = "air"
+half_dims_cm = [5.0, 5.0, 5.0]
+[collimator]
+preset = "ge-megp"
+mode = "monte_carlo"
+material = "pb_sb2"
+random_movement = false
+[detector]
+crystal = "nai"
+thickness_cm = 0.953
+half_length_x_cm = 25.0
+distance_cm = 0.2
+intrinsic_spatial_fwhm_cm = 0.01
+[scoring]
+pixel_size_cm = 0.04
+energy_window_low_kev = 80.0
+energy_window_high_kev = 110.0
 "#,
         ));
     }
@@ -760,6 +858,13 @@ energy_window_high_kev = 1950.0
                             "[{name} {mode_tag} proj {p_idx}] F=({ft:.3}, {fcx:.2}, {fcy:.2}) vs Rust=({rt:.3}, {rcx:.2}, {rcy:.2})"
                         );
                     }
+                }
+                if name == "mc_collim_stationary_lattice_microscope" {
+                    let r_corr = pearson_corr_fortran_vs_nifti(&f_img, &r_img);
+                    assert!(
+                        r_corr >= 0.97,
+                        "[{name} {mode_tag}] 2D stationary hole lattice Pearson R={r_corr:.4} < 0.97"
+                    );
                 }
             }
         }
