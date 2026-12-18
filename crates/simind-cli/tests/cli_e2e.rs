@@ -545,5 +545,53 @@ luke_num_bins = 8
     let dual_sum: SimulationSummary =
         serde_json::from_str(&fs::read_to_string(out_dual.join("summary.json"))?)?;
     assert!(dual_sum.sensitivity_cps_mbq > 10.0);
+
+    // Anisotropic NIfTI (nz=4, ny=8, nx=16) with [dx=0.5, dy=1.0, dz=2.0] cm -> physical 8x8x8 cm cube,
+    // plus scoped library `cli.threads = 2` execution!
+    let mut aniso_dens = Array3::<f32>::zeros((4, 8, 16));
+    let mut aniso_act = Array3::<f32>::zeros((4, 8, 16));
+    aniso_dens.fill(1.0);
+    // Point source near +X corner in NIfTI axis-0 (`nx = 15`, `dx = 0.5 cm`)
+    aniso_act[[2, 4, 15]] = 1.0;
+    write_nifti_f32(tmp.0.join("aniso_dens.nii.gz"), &aniso_dens, [0.5, 1.0, 2.0])?;
+    write_nifti_f32(tmp.0.join("aniso_act.nii.gz"), &aniso_act, [0.5, 1.0, 2.0])?;
+    let aniso_toml = tmp.0.join("aniso.toml");
+    fs::write(
+        &aniso_toml,
+        r#"
+[simulation]
+histories = 4_000
+seed = 101
+[source]
+kind = "voxel"
+file = "aniso_act.nii.gz"
+energy_kev = 140.5
+[phantom]
+kind = "voxel"
+file = "aniso_dens.nii.gz"
+material = "h2o"
+[collimator]
+preset = "ge-legp"
+[detector]
+crystal = "nai"
+distance_cm = 12.0
+[scoring]
+matrix_i = 16
+matrix_j = 16
+pixel_size_cm = 0.75
+"#,
+    )?;
+    let out_aniso = tmp.0.join("out_aniso");
+    let mut c_aniso = base_cli(aniso_toml, out_aniso.clone());
+    c_aniso.threads = 2;
+    c_aniso.histories = None;
+    run_cli(&c_aniso)?;
+    let (aniso_proj, _) = read_nifti_f32(out_aniso.join("projections.nii.gz"))?;
+    // Source at nx=15 (dx=0.5 -> +3.75 cm in Y_cam => upper half j >= 8 of 16x16 matrix, NOT +15 cm out of 12 cm FOV!)
+    let total_aniso: f32 = aniso_proj.iter().sum();
+    assert!(
+        total_aniso > 0.0,
+        "anisotropic NIfTI source was mis-scaled outside FOV!"
+    );
     Ok(())
 }

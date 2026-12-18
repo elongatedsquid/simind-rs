@@ -93,7 +93,8 @@ fn gpu_benchmark_matches_golden_oracle() -> TestResult {
     let db = PhysicsDatabase::embedded()?;
     let spec_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/simind.toml");
     let spec = SimSpec::from_file(&spec_path)?;
-    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db)?;
+    let (cfg, mut ini, erf, _wins) = spec.to_engine_configs(&db)?;
+    ini.fortran_v8_compat = true;
 
     let ctx = Arc::new(SimulationContext::new(
         cfg,
@@ -881,32 +882,127 @@ distance_cm = 25.0
     let out_cpu_phys = run_simulation(&ctx_phys, &cpu_opts);
     let out_cpu_v8 = run_simulation(&ctx_v8, &cpu_opts);
 
-    // Physical H2O S(x,Z) permits more forward 126..140 keV multi-scatter than Fortran V8.0's IMAT=3 NaI S(x,Z)
+    // Physical H2O S(x,Z) + continuous unit-normalized Rayleigh phase function (eliminating V8.0's
+    // [0, 6 deg] sin(0)=0 dead zone) yields higher photopeak sensitivity and scatter/primary than V8.0 compat.
     assert!(
-        out_cpu_phys.summary.sensitivity_cps_mbq > out_cpu_v8.summary.sensitivity_cps_mbq + 0.15,
-        "expected physical H2O sensitivity ({}) > Fortran V8 IMAT=3 compat ({})",
+        out_cpu_phys.summary.sensitivity_cps_mbq > out_cpu_v8.summary.sensitivity_cps_mbq + 0.5,
+        "expected physical H2O sensitivity ({}) > Fortran V8 compat ({})",
         out_cpu_phys.summary.sensitivity_cps_mbq,
         out_cpu_v8.summary.sensitivity_cps_mbq
     );
     assert!(
-        out_cpu_v8.summary.scatter_order_pct[0] > out_cpu_phys.summary.scatter_order_pct[0] + 0.8,
-        "expected V8 IMAT=3 Order-1 share ({:.2}%) > physical H2O ({:.2}%)",
-        out_cpu_v8.summary.scatter_order_pct[0],
-        out_cpu_phys.summary.scatter_order_pct[0]
+        out_cpu_phys.summary.scatter_to_primary > out_cpu_v8.summary.scatter_to_primary + 0.02,
+        "expected physical scatter/primary ({:.4}) > Fortran V8 compat ({:.4})",
+        out_cpu_phys.summary.scatter_to_primary,
+        out_cpu_v8.summary.scatter_to_primary
     );
 
     if let Ok(gpu) = GpuEngine::new() {
         let gpu_opts = test_opts(142, Some(2_000_000));
         let out_gpu_v8 = gpu.run_simulation(&ctx_v8, &gpu_opts)?;
-        let rel = (out_gpu_v8.summary.sensitivity_cps_mbq - out_cpu_v8.summary.sensitivity_cps_mbq)
-            .abs()
-            / out_cpu_v8.summary.sensitivity_cps_mbq;
+        let rel_v8 =
+            (out_gpu_v8.summary.sensitivity_cps_mbq - out_cpu_v8.summary.sensitivity_cps_mbq).abs()
+                / out_cpu_v8.summary.sensitivity_cps_mbq;
         assert!(
-            rel < 0.015,
+            rel_v8 < 0.015,
             "GPU vs CPU V8 compat sensitivity mismatch: GPU={} vs CPU={}",
             out_gpu_v8.summary.sensitivity_cps_mbq,
             out_cpu_v8.summary.sensitivity_cps_mbq
         );
+        let out_gpu_phys = gpu.run_simulation(&ctx_phys, &gpu_opts)?;
+        let rel_phys = (out_gpu_phys.summary.sensitivity_cps_mbq
+            - out_cpu_phys.summary.sensitivity_cps_mbq)
+            .abs()
+            / out_cpu_phys.summary.sensitivity_cps_mbq;
+        assert!(
+            rel_phys < 0.015,
+            "GPU vs CPU physical Rayleigh/S(x,Z) sensitivity mismatch: GPU={} vs CPU={}",
+            out_gpu_phys.summary.sensitivity_cps_mbq,
+            out_cpu_phys.summary.sensitivity_cps_mbq
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn gpu_high_energy_compton_extended_scatter_orders_behind_collim_and_limit_guards() -> TestResult {
+    let Ok(gpu) = GpuEngine::new() else {
+        return Ok(());
+    };
+    let db = PhysicsDatabase::embedded()?;
+
+    // 1. High-energy (3600 keV > 3023.5 keV LUT ceiling) forced Compton + 6 scatter orders (> 4) CPU vs GPU parity
+    let mut hi_ctx = base_context(&db)?;
+    hi_ctx.isotope = IsotopeSampler::Monoenergetic(3600.0);
+    hi_ctx.config.params.set(1, 3600.0)?;
+    hi_ctx.config.params.set(20, 3800.0)?;
+    hi_ctx.config.params.set(21, 300.0)?;
+    hi_ctx.config.params.set(27, 10.0)?;
+    hi_ctx.ini.max_scatter_phantom = 6;
+    hi_ctx.collimator = Collimator::None {
+        z_detector_cm: 18.0,
+    };
+    hi_ctx.detector.z_front_cm = 18.0;
+    let arc_hi = Arc::new(hi_ctx);
+    let hi_opts = test_opts(2027, Some(80_000));
+    let cpu_hi = run_simulation(&arc_hi, &hi_opts);
+    let gpu_hi = gpu.run_simulation(&arc_hi, &hi_opts)?;
+    assert_eq!(gpu_hi.summary.scatter_order_pct.len(), 6);
+    assert_eq!(cpu_hi.summary.scatter_order_pct.len(), 6);
+    let rel_spr = (gpu_hi.summary.scatter_to_primary - cpu_hi.summary.scatter_to_primary).abs()
+        / cpu_hi.summary.scatter_to_primary;
+    assert!(
+        rel_spr < 0.08,
+        "3600 keV (> 3023.5 keV) forced Compton CPU vs GPU scatter/primary mismatch: CPU={}, GPU={}",
+        cpu_hi.summary.scatter_to_primary,
+        gpu_hi.summary.scatter_to_primary
+    );
+    let ord_sum: f64 = gpu_hi.summary.scatter_order_pct.iter().sum();
+    assert!(
+        (ord_sum - 100.0).abs() < 0.5,
+        "6-order GPU scatter_order_pct must sum to ~100%: {:?} (sum={ord_sum})",
+        gpu_hi.summary.scatter_order_pct
+    );
+
+    // 2. max_scatter_orders > 16 and nr_proj > max_compute_workgroups_per_dimension return GpuError::Unsupported
+    let mut over_scat = base_context(&db)?;
+    over_scat.ini.max_scatter_phantom = 17;
+    assert!(matches!(
+        gpu.run_simulation(&Arc::new(over_scat), &test_opts(1, Some(500))),
+        Err(GpuError::Unsupported(_))
+    ));
+
+    let mut over_proj = base_context(&db)?;
+    over_proj.orbit.angles_rad = vec![0.0; 100_000];
+    assert!(matches!(
+        gpu.run_simulation(&Arc::new(over_proj), &test_opts(1, Some(500))),
+        Err(GpuError::Unsupported(_))
+    ));
+
+    // 3. Behind-collimator source (z = +35 cm > z_detector) produces 0 hits on GPU across Analytical, MC, and None
+    let pb = db.material("pb_sb2")?;
+    for mode in [0_u8, 1, 2] {
+        let mut b_ctx = base_context(&db)?;
+        b_ctx.config.flags.set(11, false)?;
+        b_ctx.collimator_table = Some(pb.clone());
+        if let SourceModel::Analytical(ref mut s) = b_ctx.source {
+            s.shift_cm = DVec3::new(0.0, 0.0, 35.0);
+        }
+        if mode == 1 {
+            let analytical = AnalyticalCollimator::from_config(&b_ctx.config);
+            let mc = MonteCarloCollimator::from_config(&b_ctx.config, &b_ctx.ini);
+            b_ctx.collimator = Collimator::MonteCarlo { analytical, mc };
+        } else if mode == 2 {
+            b_ctx.collimator = Collimator::None {
+                z_detector_cm: 18.0,
+            };
+        }
+        let b_out = gpu.run_simulation(&Arc::new(b_ctx), &test_opts(9, Some(2000)))?;
+        assert_eq!(
+            b_out.summary.detector_hits, 0,
+            "GPU collimator mode {mode} leaked backward-projected rays from behind detector!"
+        );
+    }
+
     Ok(())
 }

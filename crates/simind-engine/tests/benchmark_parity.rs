@@ -11,7 +11,10 @@ fn simind_toml_benchmark_matches_golden_oracle() -> Result<(), Box<dyn Error>> {
     let db = PhysicsDatabase::embedded()?;
     let spec_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/simind.toml");
     let spec = SimSpec::from_file(&spec_path)?;
-    let (cfg, ini, erf, _wins) = spec.to_engine_configs(&db)?;
+    let (cfg, mut ini, erf, _wins) = spec.to_engine_configs(&db)?;
+    // Enable Fortran V8.0 compatibility mode when comparing directly against the Fortran V8.0 oracle
+    // (31-bin CWEIGHT sin(0)=0 Rayleigh table + IMAT=3 multi-scatter continuation).
+    ini.fortran_v8_compat = true;
 
     let phantom_tbl = db.material(&spec.phantom.material)?;
     let crystal_tbl = db.material(&spec.detector.crystal)?;

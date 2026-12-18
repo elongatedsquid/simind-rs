@@ -425,3 +425,132 @@ fn zero_hit_finiteness_and_analytical_fast_path_edge_regimes() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn transmission_corotation_behind_detector_rejection_and_czt_aperture_invariants() -> Result<()> {
+    let db = PhysicsDatabase::embedded()?;
+    let h2o = db.material("h2o")?;
+    let nai = db.material("nai")?;
+
+    // 1. TransmissionSource co-rotates with camera head across 0, 90, 180, 270 deg around a spherical phantom
+    let mut tr_spec = SimSpec::default();
+    tr_spec.phantom.kind = "ellipsoid".to_owned();
+    tr_spec.phantom.half_dims_cm = [5.0, 5.0, 5.0];
+    tr_spec.orbit.spect_mode = true;
+    tr_spec.orbit.num_projections = 4;
+    tr_spec.scoring.energy_window_low_kev = 90.0;
+    tr_spec.scoring.energy_window_high_kev = 115.0;
+    let (tr_cfg, tr_ini, tr_erf, _) = tr_spec.to_engine_configs(&db)?;
+    let mut tr_ctx = SimulationContext::new(tr_cfg, tr_ini, h2o.clone(), nai.clone(), None, None, tr_erf);
+    // Monoenergetic sampler at 140 keV must be overridden by TransmissionSource.energy_kev = 100 keV!
+    tr_ctx.isotope = IsotopeSampler::Monoenergetic(140.0);
+    tr_ctx.source = SourceModel::Transmission(TransmissionSource {
+        energy_kev: 100.0,
+        half_length_x_cm: 2.0,
+        half_width_y_cm: 2.0,
+        shift_cm: DVec3::new(0.0, 0.0, -12.0),
+        polar_angle_rad: 0.0,
+        azimuth_angle_rad: 0.0,
+    });
+    let tr_out = run_simulation(
+        &Arc::new(tr_ctx),
+        &RunOptions {
+            seed: 2026,
+            histories_override: Some(15_000),
+            input_name: "tr_rot".to_owned(),
+            output_name: "tr_rot_out".to_owned(),
+            command_line: String::new(),
+        },
+    );
+    let proj_sums: Vec<f64> = (0..4)
+        .map(|p| {
+            tr_out
+                .projections
+                .index_axis(ndarray::Axis(0), p)
+                .iter()
+                .map(|&v| f64::from(v))
+                .sum()
+        })
+        .collect();
+    let mean_sum = proj_sums.iter().sum::<f64>() / 4.0;
+    assert!(
+        mean_sum > 1.0,
+        "expected non-zero 100 keV transmission counts in [90, 115] keV window: {proj_sums:?}"
+    );
+    for (p, &s) in proj_sums.iter().enumerate() {
+        assert!(
+            (s - mean_sum).abs() / mean_sum < 0.12,
+            "transmission projection {p} lost gantry co-rotation: {proj_sums:?}"
+        );
+    }
+
+    // 2. Behind-collimator / behind-detector point source (z = +35 cm > z_detector) must produce 0 hits
+    //    on BOTH specialized analytical fast paths (horizontal cylinder SIMD + ellipsoid scalar) and general path
+    for kind in ["horizontal_cylinder", "ellipsoid"] {
+        let mut b_spec = SimSpec::default();
+        b_spec.phantom.kind = kind.to_owned();
+        b_spec.phantom.half_dims_cm = [8.0, 8.0, 40.0];
+        b_spec.source.kind = "point".to_owned();
+        b_spec.source.position_cm = [0.0, 0.0, 35.0];
+        b_spec.simulation.simulate_phantom_scatter = false;
+        let (bc, bi, be, _) = b_spec.to_engine_configs(&db)?;
+        let b_ctx = Arc::new(SimulationContext::new(
+            bc,
+            bi,
+            h2o.clone(),
+            nai.clone(),
+            None,
+            None,
+            be,
+        ));
+        let b_out = run_simulation(
+            &b_ctx,
+            &RunOptions {
+                seed: 7,
+                histories_override: Some(2048),
+                input_name: "behind".to_owned(),
+                output_name: "behind_out".to_owned(),
+                command_line: String::new(),
+            },
+        );
+        assert_eq!(
+            b_out.summary.detector_hits, 0,
+            "source behind detector ({kind}) leaked backward projections!"
+        );
+    }
+
+    // 3. Rectangular CztDetector aperture rejects rays outside czt.half_width_y_cm even if circular detector radius is larger
+    let mut czt_spec = SimSpec::default();
+    czt_spec.source.kind = "point".to_owned();
+    czt_spec.source.position_cm = [0.0, 8.0, 0.0]; // y = 8 cm > czt.half_width_y_cm = 3 cm (while detector.half_length_x_cm = 20 cm)
+    czt_spec.simulation.simulate_phantom_scatter = false;
+    let (cc, ci, ce, _) = czt_spec.to_engine_configs(&db)?;
+    let mut czt_ctx = SimulationContext::new(cc, ci, db.material("air")?, db.material("czt")?, None, None, ce);
+    czt_ctx.czt_detector = Some(CztDetector {
+        z_front_cm: czt_ctx.detector.z_front_cm,
+        thickness_z_cm: 0.5,
+        half_length_x_cm: 12.0,
+        half_width_y_cm: 3.0,
+        pixel_pitch_cm: 0.25,
+        electron_mpath_cm: 5.0,
+        hole_mpath_cm: 0.5,
+        cie_grid: None,
+        fwhm_electronic_kev: 2.0,
+        simulate_resolution: true,
+        simulate_xrays: false,
+        cutoff_kev: 10.0,
+        exclude_mask: 0,
+    });
+    let czt_out = run_simulation(
+        &Arc::new(czt_ctx),
+        &RunOptions {
+            seed: 19,
+            histories_override: Some(2000),
+            input_name: "czt_ap".to_owned(),
+            output_name: "czt_ap_out".to_owned(),
+            command_line: String::new(),
+        },
+    );
+    assert_eq!(czt_out.summary.detector_hits, 0);
+    Ok(())
+}

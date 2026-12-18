@@ -112,9 +112,9 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
         let (vol, spacing) = read_nifti_f32(base_dir.join(rel))?;
         let density_threshold = f64::from(ini.bone_density_threshold_mg_cm3) / 1000.0;
         let step_cm = spacing[0].min(spacing[1]).min(spacing[2]).max(0.05) * 0.5;
-        PhantomModel::Voxel(VoxelPhantom::new(
+        PhantomModel::Voxel(VoxelPhantom::from_nifti(
             vol,
-            DVec3::from(spacing),
+            spacing,
             density_threshold,
             step_cm,
         ))
@@ -130,9 +130,9 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
                 .as_deref()
                 .context("voxel source requires `source.file` (.nii / .nii.gz)")?;
             let (vol, spacing) = read_nifti_f32(base_dir.join(rel))?;
-            SourceModel::Voxel(VoxelSource::from_volume(
+            SourceModel::Voxel(VoxelSource::from_nifti(
                 &vol,
-                DVec3::from(spacing),
+                spacing,
                 DVec3::from(spec.source.position_cm),
             ))
         }
@@ -166,8 +166,8 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
         }
         "transmission" => SourceModel::Transmission(TransmissionSource {
             energy_kev: spec.source.energy_kev.abs(),
-            half_length_x_cm: spec.source.half_dims_cm[0].max(0.5),
-            half_width_y_cm: spec.source.half_dims_cm[1].max(0.5),
+            half_length_x_cm: spec.source.half_dims_cm[0].max(1.0e-4),
+            half_width_y_cm: spec.source.half_dims_cm[1].max(1.0e-4),
             shift_cm: DVec3::from(spec.source.position_cm),
             polar_angle_rad: 0.0,
             azimuth_angle_rad: 0.0,
@@ -177,7 +177,9 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
 
     let mut orbit = SpectOrbit::from_config(&cfg);
     if let Some(radii) = &spec.orbit.radii_cm {
-        orbit = orbit.with_radii_cm(radii.clone());
+        orbit = orbit
+            .try_with_radii_cm(radii.clone())
+            .map_err(anyhow::Error::msg)?;
     }
     let dual_cutoff_kev = compute_dual_cutoff_kev(&cfg, &ini, Some(&collimator_table));
     let mut detector = ScintillationDetector::from_config(&cfg, &ini, energy_res_model);
@@ -186,18 +188,15 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
             let z_ap = cfg.params.distance_to_detector_cm();
             let f = spec.collimator.focal_length_cm.max(1.0);
             let z_det = z_ap + f;
-            let cover_off = if cfg.flags.simulate_cover() {
-                cfg.params.cover_thickness_cm().max(0.0)
-            } else {
-                0.0
-            };
-            detector.z_front_cm = z_det + cover_off;
             Collimator::Pinhole(PinholeCollimator {
                 z_aperture_cm: z_ap,
                 z_detector_cm: z_det,
                 aperture_radius_cm: spec.collimator.aperture_radius_cm.max(0.01),
-                half_cone_rad: spec.collimator.half_cone_deg.to_radians(),
-                offset_xy_cm: [0.0, 0.0],
+                half_cone_rad: spec.collimator.half_cone_deg.clamp(0.1, 89.0).to_radians(),
+                offset_xy_cm: [
+                    cfg.params.collimator_shift_x_cm(),
+                    cfg.params.collimator_shift_y_cm(),
+                ],
             })
         }
         "fan_beam" | "fanbeam" => {
@@ -214,12 +213,6 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
             let z_slit = cfg.params.distance_to_detector_cm();
             let f = spec.collimator.focal_length_cm.max(1.0);
             let z_det = z_slit + f;
-            let cover_off = if cfg.flags.simulate_cover() {
-                cfg.params.cover_thickness_cm().max(0.0)
-            } else {
-                0.0
-            };
-            detector.z_front_cm = z_det + cover_off;
             let gap = spec.collimator.slat_gap_cm.max(0.01);
             let septa = spec.collimator.slat_septa_cm.max(0.0);
             Collimator::SlitSlat(SlitSlatCollimator {
@@ -233,6 +226,12 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
         }
         _ => Collimator::from_config(&cfg, &ini, dual_cutoff_kev),
     };
+    let cover_off = if cfg.flags.simulate_cover() && cover_table.is_some() {
+        cfg.params.cover_thickness_cm().max(0.0)
+    } else {
+        0.0
+    };
+    detector.z_front_cm = collimator.exit_z_cm() + cover_off;
     let czt_detector = if spec.detector.model.eq_ignore_ascii_case("czt") {
         Some(CztDetector {
             z_front_cm: detector.z_front_cm,
@@ -290,12 +289,24 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
         command_line: std::env::args().collect::<Vec<_>>().join(" "),
     };
 
-    let out = if cli.gpu {
-        let gpu = simind_gpu::GpuEngine::new().context("failed to initialize wgpu GPU engine")?;
-        println!("Using GPU: {} ({})", gpu.adapter_name, gpu.backend_name);
-        dispatch_gpu_or_fallback(gpu.run_simulation(&ctx, &opts), &ctx, &opts)?
+    let exec_sim = || -> Result<simind_engine::SimulationOutput> {
+        if cli.gpu {
+            let gpu =
+                simind_gpu::GpuEngine::new().context("failed to initialize wgpu GPU engine")?;
+            println!("Using GPU: {} ({})", gpu.adapter_name, gpu.backend_name);
+            dispatch_gpu_or_fallback(gpu.run_simulation(&ctx, &opts), &ctx, &opts)
+        } else {
+            Ok(run_simulation(&ctx, &opts))
+        }
+    };
+    let out = if cli.threads > 0 && rayon::current_num_threads() != cli.threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cli.threads)
+            .build()
+            .context("failed to build scoped rayon thread pool")?
+            .install(exec_sim)?
     } else {
-        run_simulation(&ctx, &opts)
+        exec_sim()?
     };
 
     fs::create_dir_all(&cli.output)

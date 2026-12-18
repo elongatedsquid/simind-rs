@@ -12,17 +12,18 @@ use simind_core::{
 };
 use wide::f32x8;
 use simind_detector::{
-    compute_dual_cutoff_kev, layer::transport_cover_layer, AnalyticalCollimator, Collimator,
-    CztDetector, ScintillationDetector,
+    compute_dual_cutoff_kev, layer::transport_cover_layer_bounded, AnalyticalCollimator,
+    Collimator, CztDetector, ScintillationDetector,
 };
 use simind_io::output::SimulationSummary;
 use simind_physics::{
     compton_scatter_trig, compton_scatter_trig_f32, compton_scatter_trig_lut,
     forced_compton_weight, forced_compton_weight_f32, forced_compton_weight_lut,
-    forced_rayleigh_weight, kn_inv_4pi_lut, kn_inv_cdf_lut, path_to_horiz_cylinder_f32,
-    rayleigh_scatter, rotate_direction_trig, rotate_direction_trig_f32, sample_cone_direction,
-    sample_isotropic, sample_isotropic_f32, AnalyticalPhantom, AnalyticalSource, IsotopeSampler,
-    JaszczakSource, MyocardSource, SpectOrbit, TransmissionSource, VoxelPhantom, VoxelSource,
+    forced_rayleigh_weight, forced_rayleigh_weight_physical, kn_inv_4pi_lut, kn_inv_cdf_lut,
+    path_to_horiz_cylinder_f32, rayleigh_scatter, rotate_direction_trig, rotate_direction_trig_f32,
+    sample_cone_direction, sample_isotropic, sample_isotropic_f32, AnalyticalPhantom,
+    AnalyticalSource, IsotopeSampler, JaszczakSource, MyocardSource, SpectOrbit,
+    TransmissionSource, VoxelPhantom, VoxelSource,
 };
 use simind_scoring::{
     CollimForcedScorer, ListmodeScorer, LukeScorer, PenetrateScorer, PileupScorer,
@@ -168,7 +169,13 @@ impl SimulationContext {
         let orbit = SpectOrbit::from_config(&config);
         let dual_cutoff = compute_dual_cutoff_kev(&config, &ini, None);
         let collimator = Collimator::from_config(&config, &ini, dual_cutoff);
-        let detector = ScintillationDetector::from_config(&config, &ini, energy_res_model);
+        let mut detector = ScintillationDetector::from_config(&config, &ini, energy_res_model);
+        let cover_off = if config.flags.simulate_cover() && cover_table.is_some() {
+            config.params.cover_thickness_cm().max(0.0)
+        } else {
+            0.0
+        };
+        detector.z_front_cm = collimator.exit_z_cm() + cover_off;
         Self {
             config,
             ini,
@@ -385,7 +392,7 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
         let proj_seed = opts.seed.wrapping_add((proj_idx as u64).wrapping_mul(0x517c_c1b7));
         let master_rng = XoshiroRng::from_seed_u64(proj_seed);
 
-        let (proj_tally, proj_extras): (TallyF64, ChunkExtras) = (0..num_chunks)
+        let chunk_results: Vec<(TallyF64, ChunkExtras)> = (0..num_chunks)
             .into_par_iter()
             .map(|chunk_idx| {
                 let n_hist = base_chunk + u64::from((chunk_idx as u64) < rem);
@@ -413,14 +420,14 @@ pub fn run_simulation(ctx: &Arc<SimulationContext>, opts: &RunOptions) -> Simula
                 t64.merge_tally(&tally);
                 (t64, extras)
             })
-            .reduce(
-                || (TallyF64::new(cfg, max_scatter), ChunkExtras::new(ctx, nj, ni)),
-                |(mut acc_t, mut acc_e), (part_t, part_e)| {
-                    acc_t.merge(&part_t);
-                    acc_e.merge(part_e);
-                    (acc_t, acc_e)
-                },
-            );
+            .collect();
+
+        let mut proj_tally = TallyF64::new(cfg, max_scatter);
+        let mut proj_extras = ChunkExtras::new(ctx, nj, ni);
+        for (part_t, part_e) in chunk_results {
+            proj_tally.merge(&part_t);
+            proj_extras.merge(part_e);
+        }
 
         for j in 0..nj {
             for i in 0..ni {
@@ -627,6 +634,7 @@ fn simulate_chunk<R: SimRng>(
         && ctx.detector.crystal_exclude_mask == 0
         && ctx.czt_detector.is_none()
         && radius_delta_cm == 0.0
+        && !matches!(ctx.source, SourceModel::Transmission(_))
     {
         simulate_chunk_analytical(
             ctx,
@@ -661,8 +669,31 @@ fn simulate_chunk<R: SimRng>(
     };
 
     for _ in 0..n_histories {
-        let origin_phant = ctx.source.sample_position(rng);
-        let hv0 = ctx.isotope.sample_energy_kev(rng);
+        let (origin_phant, primary_pos_cam, hv0) = match &ctx.source {
+            SourceModel::Transmission(ts) => {
+                // External transmission source co-rotates with the camera gantry opposite the head.
+                let pos_cam = ts.sample_position(rng);
+                let shifted = DVec3::new(pos_cam.x, pos_cam.y, pos_cam.z + radius_delta_cm);
+                let orig_p = if is_zero_angle {
+                    shifted
+                } else {
+                    SpectOrbit::rotate_around_x_trig(shifted, -sin_a, cos_a)
+                };
+                let e = if matches!(ctx.isotope, IsotopeSampler::Monoenergetic(_))
+                    && ts.energy_kev > 0.0
+                {
+                    ts.energy_kev
+                } else {
+                    ctx.isotope.sample_energy_kev(rng)
+                };
+                (orig_p, Some(pos_cam), e)
+            }
+            _ => (
+                ctx.source.sample_position(rng),
+                None,
+                ctx.isotope.sample_energy_kev(rng),
+            ),
+        };
 
         // 1. Primary (unscattered) forced-detection branch
         {
@@ -682,12 +713,15 @@ fn simulate_chunk<R: SimRng>(
                     phantom_excl1,
                     phantom_excl2,
                 );
-                let mut pos_cam = if is_zero_angle {
-                    origin_phant
-                } else {
-                    SpectOrbit::rotate_around_x_trig(origin_phant, sin_a, cos_a)
-                };
-                pos_cam.z -= radius_delta_cm;
+                let pos_cam = primary_pos_cam.unwrap_or_else(|| {
+                    let mut p = if is_zero_angle {
+                        origin_phant
+                    } else {
+                        SpectOrbit::rotate_around_x_trig(origin_phant, sin_a, cos_a)
+                    };
+                    p.z -= radius_delta_cm;
+                    p
+                });
                 let mut primary = Photon::new(
                     pos_cam,
                     dir_cam,
@@ -809,7 +843,12 @@ fn simulate_chunk<R: SimRng>(
                     } else {
                         (
                             analog.energy_kev,
-                            forced_rayleigh_weight(analog.energy_kev, cos_t, active_tbl),
+                            eval_forced_rayleigh(
+                                analog.energy_kev,
+                                cos_t,
+                                active_tbl,
+                                ini.fortran_v8_compat,
+                            ),
                         )
                     };
 
@@ -972,6 +1011,8 @@ fn simulate_chunk_analytical<R: SimRng>(
         && is_zero_angle
         && linear_theta
         && theta_max <= 0.25
+        && origin_phant.z <= col.z_collimator_front_cm + 1.0e-9
+        && origin_phant.z <= col.z_detector_cm
     {
         let theta_max_v = f32x8::splat(theta_max as f32);
         let half_theta_v = f32x8::splat((0.5 * theta_max) as f32);
@@ -995,6 +1036,8 @@ fn simulate_chunk_analytical<R: SimRng>(
         let inv_y_f32 = phantom.inv_half_dims_cm.y as f32;
         let inv_z_f32 = phantom.inv_half_dims_cm.z as f32;
         let z_det_f32 = col.z_detector_cm as f32;
+        let z_col_front_f32 = (col.z_collimator_front_cm as f32) + 1.0e-5_f32;
+        let v8_compat = ctx.ini.fortran_v8_compat;
         let theta_max_f32 = theta_max as f32;
         let half_theta_f32 = (0.5 * theta_max) as f32;
         let slope_to_t_f32 = col.slope_to_t as f32;
@@ -1094,10 +1137,10 @@ fn simulate_chunk_analytical<R: SimRng>(
                     let mut cs = cs_hv0_f32;
 
                     for order in 1..=max_scatter {
+                        if analog_e <= cutoff_f32 || analog_w <= 0.0_f32 {
+                            break;
+                        }
                         if order > 1 {
-                            if analog_e <= cutoff_f32 || analog_w <= 0.0_f32 {
-                                break;
-                            }
                             cs = phantom_table.lookup_unmasked_f32(analog_e);
                         }
                         if cs.total <= 0.0_f32 {
@@ -1135,9 +1178,9 @@ fn simulate_chunk_analytical<R: SimRng>(
                         let cos_t_c = 1.0_f32 - t2 * (0.5_f32 - t2 * (1.0_f32 / 24.0_f32));
                         let inv_w = 1.0_f32 + t2 * (0.5_f32 + t2 * (5.0_f32 / 24.0_f32));
                         let t_col = slope_to_t_f32 * sin_t * inv_w;
-                        if t_col < 1.0_f32 {
+                        let dz = z_det_f32 - analog_pos.z;
+                        if t_col < 1.0_f32 && analog_pos.z <= z_col_front_f32 && dz >= 0.0_f32 {
                             let dir_cam = Vec3::new(sin_t * cp_c, sin_t * sp_c, cos_t_c);
-                            let dz = z_det_f32 - analog_pos.z;
                             let det_x = analog_pos.x + dir_cam.x * inv_w * dz;
                             let det_y = analog_pos.y + dir_cam.y * inv_w * dz;
                             if detector.inside_aperture_f32(det_x, det_y) {
@@ -1149,10 +1192,11 @@ fn simulate_chunk_analytical<R: SimRng>(
                                 } else {
                                     (
                                         analog_e,
-                                        forced_rayleigh_weight(
+                                        eval_forced_rayleigh(
                                             f64::from(analog_e),
                                             f64::from(cos_t),
                                             phantom_table,
+                                            v8_compat,
                                         ) as f32,
                                     )
                                 };
@@ -1246,7 +1290,10 @@ fn simulate_chunk_analytical<R: SimRng>(
             let dz = col.z_detector_cm - pos_cam.z;
             let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
             let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
-            if detector.inside_aperture(det_x, det_y) {
+            if pos_cam.z <= col.z_collimator_front_cm + 1.0e-9
+                && dz >= 0.0
+                && detector.inside_aperture(det_x, det_y)
+            {
                 let dir_phant = if is_zero_angle {
                     dir_cam
                 } else {
@@ -1301,10 +1348,10 @@ fn simulate_chunk_analytical<R: SimRng>(
         let mut cs = cs_hv0;
 
         for order in 1..=max_scatter {
+            if analog_e <= cutoff_kev || analog_w <= 0.0 {
+                break;
+            }
             if order > 1 {
-                if analog_e <= cutoff_kev || analog_w <= 0.0 {
-                    break;
-                }
                 cs = phantom_table.lookup_unmasked(analog_e);
             }
             if cs.total <= 0.0 {
@@ -1339,7 +1386,10 @@ fn simulate_chunk_analytical<R: SimRng>(
                 let dz = col.z_detector_cm - pos_cam.z;
                 let det_x = pos_cam.x + dir_cam.x * inv_w * dz;
                 let det_y = pos_cam.y + dir_cam.y * inv_w * dz;
-                if detector.inside_aperture(det_x, det_y) {
+                if pos_cam.z <= col.z_collimator_front_cm + 1.0e-9
+                    && dz >= 0.0
+                    && detector.inside_aperture(det_x, det_y)
+                {
                     let dir_phant = if is_zero_angle {
                         dir_cam
                     } else {
@@ -1349,7 +1399,15 @@ fn simulate_chunk_analytical<R: SimRng>(
                     let (forced_e, pdf_4pi) = if is_compton {
                         forced_compton_weight_lut(analog_e, cos_t, kn_4pi)
                     } else {
-                        (analog_e, forced_rayleigh_weight(analog_e, cos_t, phantom_table))
+                        (
+                            analog_e,
+                            eval_forced_rayleigh(
+                                analog_e,
+                                cos_t,
+                                phantom_table,
+                                ctx.ini.fortran_v8_compat,
+                            ),
+                        )
                     };
                     let forced_w = analog_w * w_geom * pdf_4pi;
                     if forced_e > cutoff_kev && forced_w > 0.0 {
@@ -1432,20 +1490,29 @@ fn trace_to_detector<R: SimRng>(
         return;
     }
 
-    if !ctx.detector.inside_aperture(photon.pos.x, photon.pos.y) {
+    let inside_ap = |x: f64, y: f64| -> bool {
+        if let Some(czt) = &ctx.czt_detector {
+            x.abs() <= czt.half_length_x_cm && y.abs() <= czt.half_width_y_cm
+        } else {
+            ctx.detector.inside_aperture(x, y)
+        }
+    };
+
+    if !inside_ap(photon.pos.x, photon.pos.y) {
         return;
     }
 
     if use_cover
         && cover_thick > 0.0
         && let Some(cov_table) = &ctx.cover_table
-        && !transport_cover_layer(
+        && !transport_cover_layer_bounded(
             photon,
             cover_thick,
             cov_table,
             cover_excl,
             cover_xrays,
             cutoff_kev,
+            inside_ap,
             rng,
         )
     {
@@ -1541,5 +1608,19 @@ fn trace_to_detector<R: SimRng>(
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn eval_forced_rayleigh(
+    energy_kev: f64,
+    cos_t: f64,
+    table: &CrossSectionTable,
+    fortran_v8_compat: bool,
+) -> f64 {
+    if fortran_v8_compat {
+        forced_rayleigh_weight(energy_kev, cos_t, table)
+    } else {
+        forced_rayleigh_weight_physical(energy_kev, cos_t, table)
     }
 }

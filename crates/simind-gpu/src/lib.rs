@@ -350,6 +350,11 @@ impl GpuEngine {
         } else {
             0
         };
+        if max_scatter > 16 {
+            return Err(GpuError::Unsupported(format!(
+                "max_scatter_orders ({max_scatter}) exceeds GPU scatter-order tally limit (16)"
+            )));
+        }
         let (ewin_low, ewin_high) = cfg.params.resolved_energy_window_kev();
         let inv_kev_per_ch = if cfg.params.kev_per_channel() > 0.0 {
             cfg.params.kev_per_channel().recip()
@@ -727,8 +732,8 @@ impl GpuEngine {
                 a.slope_to_t as f32,
                 a.gtf_scale as f32,
                 a.z_detector_cm as f32,
-                0.0_f32,
-                0.0_f32,
+                a.z_collimator_front_cm as f32,
+                a.z_detector_cm as f32,
                 1.0_f32,
                 1.0_f32,
                 0.5_f32,
@@ -782,8 +787,8 @@ impl GpuEngine {
                 0.0_f32,
                 1.0_f32,
                 *z_detector_cm as f32,
-                0.0_f32,
-                0.0_f32,
+                *z_detector_cm as f32,
+                *z_detector_cm as f32,
                 1.0_f32,
                 1.0_f32,
                 0.5_f32,
@@ -794,7 +799,99 @@ impl GpuEngine {
             ),
         };
 
-        // 5. Upload static read-only buffers once across all projections
+        // 5. Validate buffer byte sizes, WGSL u32 indexing, and dispatch limits before allocation
+        let npix = ni
+            .checked_mul(nj)
+            .ok_or_else(|| GpuError::Unsupported("projection matrix size overflow".to_owned()))?;
+        let win_planes = 1usize
+            .checked_add(num_extra_win.checked_mul(2).ok_or_else(|| {
+                GpuError::Unsupported("extra energy window count overflow".to_owned())
+            })?)
+            .ok_or_else(|| GpuError::Unsupported("window plane count overflow".to_owned()))?;
+        let proj_planes = npix
+            .checked_mul(nr_proj)
+            .ok_or_else(|| GpuError::Unsupported("projection volume size overflow".to_owned()))?;
+        let mut total_proj_elems = proj_planes
+            .checked_mul(win_planes)
+            .ok_or_else(|| GpuError::Unsupported("projection buffer element overflow".to_owned()))?;
+        let std_err_off = if ctx.extra_scoring.std_error {
+            let off = u32::try_from(total_proj_elems).map_err(|_| {
+                GpuError::Unsupported("std_error buffer offset exceeds u32::MAX".to_owned())
+            })?;
+            total_proj_elems = total_proj_elems.checked_add(proj_planes).ok_or_else(|| {
+                GpuError::Unsupported("std_error buffer size overflow".to_owned())
+            })?;
+            off
+        } else {
+            0_u32
+        };
+        let pen_off = if ctx.extra_scoring.penetrate {
+            let off = u32::try_from(total_proj_elems).map_err(|_| {
+                GpuError::Unsupported("penetrate buffer offset exceeds u32::MAX".to_owned())
+            })?;
+            let pen_elems = proj_planes.checked_mul(3).ok_or_else(|| {
+                GpuError::Unsupported("penetrate buffer size overflow".to_owned())
+            })?;
+            total_proj_elems = total_proj_elems.checked_add(pen_elems).ok_or_else(|| {
+                GpuError::Unsupported("penetrate buffer size overflow".to_owned())
+            })?;
+            off
+        } else {
+            0_u32
+        };
+        let _ = u32::try_from(total_proj_elems).map_err(|_| {
+            GpuError::Unsupported("projection buffer elements exceed WGSL u32 indexing".to_owned())
+        })?;
+        let _ = u32::try_from(voxel_f32.len()).map_err(|_| {
+            GpuError::Unsupported("voxel buffer elements exceed WGSL u32 indexing".to_owned())
+        })?;
+        let _ = u32::try_from(aux_f32.len()).map_err(|_| {
+            GpuError::Unsupported("auxiliary LUT elements exceed WGSL u32 indexing".to_owned())
+        })?;
+        let nr_proj_u32 = u32::try_from(nr_proj).map_err(|_| {
+            GpuError::Unsupported("number of projections exceeds u32::MAX".to_owned())
+        })?;
+
+        let mat_bytes = (mat_lut.len() as u64) * (std::mem::size_of::<CsEntryGpu>() as u64);
+        let aux_bytes = (aux_f32.len() as u64) * (std::mem::size_of::<f32>() as u64);
+        let voxel_bytes = (voxel_f32.len().max(1) as u64) * (std::mem::size_of::<f32>() as u64);
+        let proj_bytes = (total_proj_elems.max(1) as u64) * (std::mem::size_of::<u32>() as u64);
+        let spec_bytes = (nrchan.max(1) as u64) * (std::mem::size_of::<u32>() as u64);
+        let stats_len = 24usize;
+        let stats_bytes = (stats_len * std::mem::size_of::<u32>()) as u64;
+
+        let limits = self.device.limits();
+        let max_storage =
+            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        for (name, bytes) in [
+            ("mat-lut", mat_bytes),
+            ("aux-f32", aux_bytes),
+            ("voxel-f32", voxel_bytes),
+            ("projection", proj_bytes),
+            ("spectrum", spec_bytes),
+            ("stats", stats_bytes),
+        ] {
+            if bytes > max_storage {
+                return Err(GpuError::Unsupported(format!(
+                    "GPU buffer '{name}' ({bytes} B) exceeds device storage buffer limit ({max_storage} B)"
+                )));
+            }
+        }
+
+        let workgroup_size = 256_u32;
+        let num_workgroups = select_workgroups(nr_proj, total_hist_u32);
+        if num_workgroups > limits.max_compute_workgroups_per_dimension
+            || nr_proj_u32 > limits.max_compute_workgroups_per_dimension
+        {
+            return Err(GpuError::Unsupported(format!(
+                "dispatch ({num_workgroups} x {nr_proj_u32}) exceeds GPU max_compute_workgroups_per_dimension ({})",
+                limits.max_compute_workgroups_per_dimension
+            )));
+        }
+        let total_threads = workgroup_size * num_workgroups;
+        let histories_per_thread = total_hist_u32.div_ceil(total_threads).max(1);
+
+        // 6. Upload static read-only buffers once across all projections
         let mat_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mat-lut"),
             contents: bytemuck::cast_slice(&mat_lut),
@@ -810,27 +907,6 @@ impl GpuEngine {
             contents: bytemuck::cast_slice(&voxel_f32),
             usage: wgpu::BufferUsages::STORAGE,
         });
-
-        let npix = ni * nj;
-        let mut total_proj_elems = npix * nr_proj * (1 + num_extra_win * 2);
-        let std_err_off = if ctx.extra_scoring.std_error {
-            let off = total_proj_elems as u32;
-            total_proj_elems += npix * nr_proj;
-            off
-        } else {
-            0_u32
-        };
-        let pen_off = if ctx.extra_scoring.penetrate {
-            let off = total_proj_elems as u32;
-            total_proj_elems += npix * nr_proj * 3;
-            off
-        } else {
-            0_u32
-        };
-        let proj_bytes = (total_proj_elems.max(1) * std::mem::size_of::<u32>()) as u64;
-        let spec_bytes = (nrchan.max(1) * std::mem::size_of::<u32>()) as u64;
-        let stats_len = 16usize;
-        let stats_bytes = (stats_len * std::mem::size_of::<u32>()) as u64;
 
         let proj_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("projection"),
@@ -913,11 +989,6 @@ impl GpuEngine {
         if ini.fortran_v8_compat {
             flags |= 2048;
         }
-
-        let workgroup_size = 256_u32;
-        let num_workgroups = select_workgroups(nr_proj, total_hist_u32);
-        let total_threads = workgroup_size * num_workgroups;
-        let histories_per_thread = total_hist_u32.div_ceil(total_threads).max(1);
 
         let uniforms = SimUniforms {
             total_histories: total_hist_u32,
@@ -1069,7 +1140,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(num_workgroups, nr_proj as u32, 1);
+            pass.dispatch_workgroups(num_workgroups, nr_proj_u32, 1);
         }
         encoder.copy_buffer_to_buffer(&proj_buf, 0, &proj_read, 0, proj_bytes);
         encoder.copy_buffer_to_buffer(&spec_buf, 0, &spec_read, 0, spec_bytes);
@@ -1121,15 +1192,11 @@ impl GpuEngine {
             .take(nrchan)
             .map(|&bits| f64::from(f32::from_bits(bits)))
             .collect();
-        let total_hits = u64::from(stats_data[0]) | (u64::from(stats_data[9]) << 32);
+        let total_hits = u64::from(stats_data[0]) | (u64::from(stats_data[21]) << 32);
         let total_entering = f64::from(f32::from_bits(stats_data[1]));
         let total_spec_w = f64::from(f32::from_bits(stats_data[2]));
         let total_prim_w = f64::from(f32::from_bits(stats_data[3]));
         let total_scat_w = f64::from(f32::from_bits(stats_data[4]));
-        let mut scatter_orders = [0.0_f64; 4];
-        for k in 0..4 {
-            scatter_orders[k] = f64::from(f32::from_bits(stats_data[5 + k]));
-        }
 
         let elapsed_secs = start.elapsed().as_secs_f64();
         let proj_norm = nr_proj as f64;
@@ -1147,10 +1214,10 @@ impl GpuEngine {
         } else {
             0.0
         };
-        let n_ord = (max_scatter as usize).min(4);
-        let scatter_order_pct: Vec<f64> = scatter_orders[..n_ord]
-            .iter()
-            .map(|&w| {
+        let n_ord = (max_scatter as usize).min(16);
+        let scatter_order_pct: Vec<f64> = (0..n_ord)
+            .map(|k| {
+                let w = f64::from(f32::from_bits(stats_data[5 + k]));
                 if total_scat_w > 0.0 {
                     100.0 * w / total_scat_w
                 } else {
@@ -1398,33 +1465,14 @@ fn push_rayleigh_cdf(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
 }
 
 /// Pack all 3 elements' K-X-ray fluorescence parameters (18 floats/material):
-/// `[diff_weight, k_binding_kev, fluor_yield, e_ka, e_kb, p_ka] * 3`.
+/// `[mass_fraction, k_binding_kev, fluor_yield, e_ka, e_kb, p_ka] * 3`.
 fn push_xray_params(aux: &mut Vec<f32>, table: Option<&CrossSectionTable>) {
     let Some(t) = table else {
         aux.extend(std::iter::repeat_n(0.0_f32, 18));
         return;
     };
-    let rm = t.rel_mass;
-    let is_cdf = rm[1] > 0.0 && rm[1] >= rm[0] && (rm[2] == 0.0 || rm[2] >= rm[1]);
-    let weights = if is_cdf {
-        [
-            rm[0].max(0.0),
-            (rm[1] - rm[0]).max(0.0),
-            if rm[2] > 0.0 {
-                (rm[2] - rm[1]).max(0.0)
-            } else {
-                0.0
-            },
-        ]
-    } else {
-        [rm[0].max(0.0), rm[1].max(0.0), rm[2].max(0.0)]
-    };
-    for i in 0..3 {
-        let w = if i == 0 && weights == [0.0, 0.0, 0.0] {
-            1.0
-        } else {
-            weights[i]
-        };
+    let masses = t.element_mass_fractions();
+    for (i, &w) in masses.iter().enumerate() {
         aux.push(w as f32);
         aux.push(t.k_binding_energy_kev[i] as f32);
         aux.push(t.fluorescence_yield[i] as f32);
