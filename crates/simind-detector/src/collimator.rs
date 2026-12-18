@@ -1,7 +1,7 @@
 //! Analytical parallel-hole collimator (`collim_0_` / `grfsetup_` / `cal_thetamax_` / `hole_shape_`).
 
 use glam::DVec3;
-use simind_core::{HoleShape, Photon, SimConfig};
+use simind_core::{HoleShape, IniConfig, Photon, SimConfig};
 use std::f64::consts::PI;
 
 const GTF_LUT_N: usize = 256;
@@ -71,8 +71,13 @@ pub struct AnalyticalCollimator {
 }
 
 impl AnalyticalCollimator {
-    /// Build precomputed collimator geometry from `SimConfig`.
+    /// Build precomputed collimator geometry from `SimConfig` using default `IniConfig`.
     pub fn from_config(cfg: &SimConfig) -> Self {
+        Self::from_config_with_ini(cfg, &IniConfig::default())
+    }
+
+    /// Build precomputed collimator geometry from `SimConfig` and `IniConfig`.
+    pub fn from_config_with_ini(cfg: &SimConfig, ini: &IniConfig) -> Self {
         let p = &cfg.params;
         let length_cm = p.collimator_thickness_cm().max(1.0e-6);
         let gap_cm = p.collimator_to_detector_gap_cm();
@@ -141,6 +146,10 @@ impl AnalyticalCollimator {
                 let area_circ = 0.25 * PI * dx * d_y;
                 let area_cell = if shx > 0.0 && shy > 0.0 {
                     2.0 * shx * shy
+                } else if ini.fortran_v8_compat {
+                    // Fortran SIMIND V8.0 `hole_shape_` (0x45c395) + `grfsetup_` evaluates all
+                    // circular-hole presets (e.g., `*GE-HEGP`, `*SI-HE`) on a hexagonal close-packed lattice.
+                    0.5 * 3.0_f64.sqrt() * (dx + sx) * (d_y + s_y)
                 } else {
                     (dx + sx) * (d_y + s_y)
                 };

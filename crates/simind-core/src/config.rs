@@ -123,9 +123,13 @@ impl SmcParams {
     pub const fn source_shift_cm(&self) -> [f64; 3] {
         [self.raw[15], self.raw[16], self.raw[17]]
     }
-    /// Index 19: Emission acceptance solid-angle mode (`tetdeg`).
+    /// Index 19: Emission acceptance solid-angle mode (`tetdeg`; negative values specify fixed cone half-angle in degrees).
     pub const fn emission_mode(&self) -> i32 {
         round_i32(self.raw[18])
+    }
+    /// Raw floating-point Index 19 (`tetdeg`; negative values specify explicit emission cone half-angle `-theta_deg`).
+    pub const fn emission_mode_raw(&self) -> f64 {
+        self.raw[18]
     }
     /// Index 20: Upper energy window threshold (keV, or `%` if negative).
     pub const fn upper_energy_window_raw(&self) -> f64 {

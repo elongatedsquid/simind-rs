@@ -36,6 +36,7 @@ pub struct MonteCarloCollimator {
     pub simulate_xrays: bool,
     pub exclude_mask: u8,
     pub cutoff_kev: f64,
+    pub explicit_cone_rad: Option<f64>,
 }
 
 impl MonteCarloCollimator {
@@ -94,6 +95,9 @@ impl MonteCarloCollimator {
 
         let pitch_x_cm = pitch_x_cm.max(1.0e-6);
         let pitch_y_cm = pitch_y_cm.max(1.0e-6);
+        let tet_raw = p.emission_mode_raw();
+        let explicit_cone_rad = (tet_raw.is_finite() && tet_raw < 0.0)
+            .then(|| tet_raw.abs().clamp(0.1, 90.0).to_radians());
         Self {
             z_front_cm,
             z_back_cm,
@@ -112,6 +116,7 @@ impl MonteCarloCollimator {
             exclude_mask: ini.exclude_interactions[5],
             // Index 83 (`cutoff_energy_kev`) only terminates phantom scatter (`MAIN__`), never Pb/W X-rays in `collim_1_`.
             cutoff_kev: 0.0,
+            explicit_cone_rad,
         }
     }
 
@@ -327,6 +332,9 @@ impl MonteCarloCollimator {
     /// Maximum polar angle used for emission cone when using MC collimator (wider than geometric
     /// acceptance to capture wide-angle septal penetration rays for medium/high-energy isotopes).
     pub fn acceptance_theta_rad(&self, analytical_theta_rad: f64) -> f64 {
+        if let Some(theta) = self.explicit_cone_rad {
+            return theta.min(0.5 * PI);
+        }
         (analytical_theta_rad * 4.5)
             .max(25.0_f64.to_radians())
             .min(0.45 * PI)
@@ -397,7 +405,7 @@ impl Collimator {
             };
         }
         let p = &cfg.params;
-        let analytical = AnalyticalCollimator::from_config(cfg);
+        let analytical = AnalyticalCollimator::from_config_with_ini(cfg, ini);
         let is_mc_or_dual = matches!(
             p.collimator_routine(),
             CollimatorRoutine::MonteCarlo | CollimatorRoutine::Dual

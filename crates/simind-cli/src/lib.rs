@@ -205,7 +205,7 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
             })
         }
         "fan_beam" | "fanbeam" => {
-            let ana = AnalyticalCollimator::from_config(&cfg);
+            let ana = AnalyticalCollimator::from_config_with_ini(&cfg, &ini);
             Collimator::FanBeam(FanBeamCollimator {
                 z_detector_cm: ana.z_detector_cm,
                 length_cm: ana.length_cm,
