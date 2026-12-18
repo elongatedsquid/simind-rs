@@ -11,5 +11,8 @@ pub mod special_collimators;
 pub use collimator::AnalyticalCollimator;
 pub use crystal::{DetectionOutcome, ScintillationDetector};
 pub use czt::{CieGrid, CztDetector};
+pub use layer::{transport_cover_layer, transport_cover_layer_bounded};
 pub use mc_collimator::{compute_dual_cutoff_kev, Collimator, MonteCarloCollimator};
-pub use special_collimators::{FanBeamCollimator, PinholeCollimator, SlitSlatCollimator};
+pub use special_collimators::{
+    ConeBeamCollimator, FanBeamCollimator, PinholeCollimator, SlitSlatCollimator,
+};

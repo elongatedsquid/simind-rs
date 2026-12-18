@@ -625,10 +625,11 @@ impl SimSpec {
         if let Some(shape) = &self.collimator.hole_shape {
             let shape_norm = shape.trim().to_ascii_lowercase();
             let code = match shape_norm.as_str() {
-                "circular" => 1.0,
-                "square" | "rectangular" => 2.0,
+                "circular" | "elliptical" => 2.0,
+                "square" | "rectangular" => 4.0,
                 "hexagonal" => 3.0,
                 "hexagonal_rotated" => -3.0,
+                "triangular" => 1.0,
                 _ => {
                     return Err(IoError::Parse {
                         file: "sim.toml".to_owned(),
@@ -642,7 +643,7 @@ impl SimSpec {
             let _ = p.set(54, code);
             // Prevent default `"ge-legp"` hexagonal `hole_y`, `septa_y`, and `shift_x/y` from polluting
             // non-hexagonal custom overrides when `preset` was omitted.
-            if matches!(shape_norm.as_str(), "circular" | "square" | "rectangular") {
+            if matches!(shape_norm.as_str(), "circular" | "elliptical" | "square" | "rectangular") {
                 if self.collimator.hole_y_cm.is_none()
                     && let Some(hx) = self.collimator.hole_x_cm
                 {

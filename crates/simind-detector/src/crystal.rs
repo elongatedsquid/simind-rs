@@ -80,14 +80,30 @@ impl ScintillationDetector {
         } else {
             0.0
         };
-        let z_front_cm = if cfg.flags.use_collimator() {
-            p.distance_to_detector_cm()
-                + p.collimator_thickness_cm()
-                + p.collimator_to_detector_gap_cm()
-                + cover_offset_cm
+        let z_collim_exit_cm = if cfg.flags.use_collimator() {
+            match p.collimator_type() {
+                simind_core::CollimatorType::Pinhole => {
+                    let focal = p
+                        .get(57)
+                        .unwrap_or(0.0)
+                        .max(p.collimator_thickness_cm())
+                        .max(1.0);
+                    p.distance_to_detector_cm() + focal
+                }
+                simind_core::CollimatorType::SlitSlat => {
+                    let focal = p.get(57).unwrap_or(20.0).max(1.0);
+                    p.distance_to_detector_cm() + focal
+                }
+                _ => {
+                    p.distance_to_detector_cm()
+                        + p.collimator_thickness_cm()
+                        + p.collimator_to_detector_gap_cm()
+                }
+            }
         } else {
-            p.distance_to_detector_cm() + cover_offset_cm
+            p.distance_to_detector_cm()
         };
+        let z_front_cm = z_collim_exit_cm + cover_offset_cm;
         Self {
             z_front_cm,
             thickness_z_cm: p.detector_thickness_z_cm(),
@@ -191,6 +207,7 @@ impl ScintillationDetector {
                 break;
             }
 
+            let mut force_to_backscatter = false;
             let step = if first_step && self.forced_interaction {
                 first_step = false;
                 let max_path = (z_back - photon.pos.z) / photon.dir.z;
@@ -211,7 +228,8 @@ impl ScintillationDetector {
                         -fast_ln((1.0 - u * p_interact).max(1.0e-30)) * cs.inv_total
                     } else {
                         photon.weight *= (1.0 - p_interact) / (1.0 - q);
-                        max_path + 1.0e-5
+                        force_to_backscatter = true;
+                        max_path
                     }
                 } else {
                     photon.weight *= p_interact;
@@ -226,7 +244,7 @@ impl ScintillationDetector {
             let next_pos = photon.pos + photon.dir * step;
 
             // Escaped out front of crystal
-            if next_pos.z < z_front {
+            if !force_to_backscatter && next_pos.z < z_front {
                 if let Some((p2, d2)) = pending_annihilation.take() {
                     photon.pos = p2;
                     photon.dir = d2;
@@ -236,7 +254,7 @@ impl ScintillationDetector {
                 break;
             }
             // Escaped out back of crystal -> optional backscatter compartment
-            if next_pos.z > z_back {
+            if force_to_backscatter || next_pos.z > z_back {
                 if self.simulate_backscatter
                     && let Some(bs_table) = backscatter_table
                     && photon.dir.z > 0.0
@@ -330,6 +348,12 @@ impl ScintillationDetector {
                     } else {
                         photon.deposit_energy(photon.energy_kev);
                         photon.energy_kev = 0.0;
+                        if let Some((p2, d2)) = pending_annihilation.take() {
+                            photon.pos = p2;
+                            photon.dir = d2;
+                            photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -438,6 +462,7 @@ impl ScintillationDetector {
                 break;
             }
 
+            let mut force_to_backscatter = false;
             let step = if forced_first {
                 forced_first = false;
                 let max_path = (z_back - pos.z) * (inv_dir_z as f32);
@@ -456,7 +481,8 @@ impl ScintillationDetector {
                             * cs.inv_total
                     } else {
                         weight *= f64::from((1.0_f32 - p_interact) / (1.0_f32 - q));
-                        max_path + 1.0e-4_f32
+                        force_to_backscatter = true;
+                        max_path
                     }
                 } else {
                     weight *= f64::from(p_interact);
@@ -468,7 +494,7 @@ impl ScintillationDetector {
             };
 
             let next_pos = pos + dir * step;
-            if next_pos.z < z_front {
+            if !force_to_backscatter && next_pos.z < z_front {
                 if let Some((p2, d2)) = pending_annihilation.take() {
                     pos = p2;
                     dir = d2;
@@ -477,7 +503,7 @@ impl ScintillationDetector {
                 }
                 break;
             }
-            if next_pos.z > z_back {
+            if force_to_backscatter || next_pos.z > z_back {
                 if use_bs
                     && let Some(bs_table) = backscatter_table
                     && dir.z > 0.0
@@ -566,6 +592,12 @@ impl ScintillationDetector {
             } else {
                 deposited += energy_kev;
                 centroid_sum += pos * energy_kev;
+                if let Some((p2, d2)) = pending_annihilation.take() {
+                    pos = p2;
+                    dir = d2;
+                    energy_kev = ELECTRON_REST_MASS_KEV as f32;
+                    continue;
+                }
                 break;
             }
         }
@@ -653,14 +685,19 @@ impl ScintillationDetector {
     ) -> DetectionOutcome {
         let (det_e, det_x, det_y) = if self.simulate_resolution {
             let sigma_e = if self.energy_res_model.model_id == 0 {
-                deposited_kev.max(0.0).sqrt() * (self.energy_sigma_coeff as f32)
+                let coeff = if self.ref_energy_kev > 0.0 {
+                    (self.fwhm_energy_pct / 100.0) * self.ref_energy_kev.sqrt() * FWHM_TO_SIGMA
+                } else {
+                    0.0
+                };
+                deposited_kev.max(0.0).sqrt() * (coeff as f32)
             } else {
                 self.sigma_e_parametric(f64::from(deposited_kev)) as f32
             };
             let e_blur = (deposited_kev + rng.normal_f32() * sigma_e).max(0.0);
             if e_blur >= ewin_low_kev && e_blur <= ewin_high_kev {
                 let (nx, ny) = rng.normal_pair_f32();
-                let s_xy = self.spatial_sigma_cm as f32;
+                let s_xy = (self.fwhm_spatial_cm * FWHM_TO_SIGMA) as f32;
                 (e_blur, centroid.x + nx * s_xy, centroid.y + ny * s_xy)
             } else {
                 (e_blur, centroid.x, centroid.y)

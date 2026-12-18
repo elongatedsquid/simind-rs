@@ -90,6 +90,7 @@ pub struct CztDetector {
     /// Optional 3D CIE lookup grid (falls back to analytical Hecht equation if `None`).
     pub cie_grid: Option<CieGrid>,
     pub fwhm_electronic_kev: f64,
+    pub simulate_resolution: bool,
     pub simulate_xrays: bool,
     pub cutoff_kev: f64,
     pub exclude_mask: u8,
@@ -187,6 +188,7 @@ impl CztDetector {
                     let depth = (photon.pos.z - z_front).clamp(0.0, self.thickness_z_cm);
                     let cce = self.cce_with_cloud(photon.pos.x, photon.pos.y, depth, cloud_sigma_cm);
                     let dep = photon.energy_kev * cce;
+                    photon.deposit_energy(dep);
                     induced_energy_kev += dep;
                     x_sum += photon.pos.x * dep;
                     y_sum += photon.pos.y * dep;
@@ -235,14 +237,17 @@ impl CztDetector {
                         && let Some(e_xray) = sample_k_xray(photon.energy_kev, crystal_table, rng)
                     {
                         let dep = (photon.energy_kev - e_xray) * cce;
+                        photon.deposit_energy(dep);
                         induced_energy_kev += dep;
                         x_sum += photon.pos.x * dep;
                         y_sum += photon.pos.y * dep;
                         photon.energy_kev = e_xray;
                         photon.dir = sample_isotropic(rng);
+                        photon.is_xray = true;
                         continue;
                     }
                     let dep = photon.energy_kev * cce;
+                    photon.deposit_energy(dep);
                     induced_energy_kev += dep;
                     x_sum += photon.pos.x * dep;
                     y_sum += photon.pos.y * dep;
@@ -258,6 +263,7 @@ impl CztDetector {
                 InteractionKind::Compton => {
                     let (cos_t, new_e) = compton_scatter(photon.energy_kev, crystal_table, rng);
                     let dep = (photon.energy_kev - new_e) * cce;
+                    photon.deposit_energy(dep);
                     induced_energy_kev += dep;
                     x_sum += photon.pos.x * dep;
                     y_sum += photon.pos.y * dep;
@@ -272,6 +278,7 @@ impl CztDetector {
                     if photon.energy_kev >= 2.0 * ELECTRON_REST_MASS_KEV {
                         let (dep_kin, dir1) = pair_production_photon(photon.energy_kev, rng);
                         let dep = dep_kin * cce;
+                        photon.deposit_energy(dep);
                         induced_energy_kev += dep;
                         x_sum += photon.pos.x * dep;
                         y_sum += photon.pos.y * dep;
@@ -280,10 +287,17 @@ impl CztDetector {
                         photon.dir = dir1;
                     } else {
                         let dep = photon.energy_kev * cce;
+                        photon.deposit_energy(dep);
                         induced_energy_kev += dep;
                         x_sum += photon.pos.x * dep;
                         y_sum += photon.pos.y * dep;
                         photon.energy_kev = 0.0;
+                        if let Some((p2, d2)) = pending_annihilation.take() {
+                            photon.pos = p2;
+                            photon.dir = d2;
+                            photon.energy_kev = ELECTRON_REST_MASS_KEV;
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -304,15 +318,17 @@ impl CztDetector {
         } else {
             (cx, cy)
         };
-        // Electronic + CZT Fano noise (Fortran stdev_energy_ F = 0.14, w_pair = 4.64 eV)
-        let sigma_elec = self.fwhm_electronic_kev / 2.354_820_045_030_949_3;
-        let var_fano = if self.fwhm_electronic_kev > 0.0 {
-            0.14 * 0.004_64 * induced_energy_kev
+        // Electronic + CZT Fano noise (Fortran stdev_energy_ F = 0.14, w_pair = 4.64 eV),
+        // gated on `simulate_resolution` (Flag 12); Fano carrier variance applies even when
+        // electronic noise FWHM is 0.0.
+        let det_e = if self.simulate_resolution {
+            let sigma_elec = self.fwhm_electronic_kev.max(0.0) / 2.354_820_045_030_949_3;
+            let var_fano = 0.14 * 0.004_64 * induced_energy_kev;
+            let sigma_e = (sigma_elec * sigma_elec + var_fano).sqrt();
+            (induced_energy_kev + rng.normal() * sigma_e).max(0.0)
         } else {
-            0.0
+            induced_energy_kev
         };
-        let sigma_e = (sigma_elec * sigma_elec + var_fano).sqrt();
-        let det_e = (induced_energy_kev + rng.normal() * sigma_e).max(0.0);
 
         Some(DetectionOutcome {
             detected_energy_kev: det_e,
@@ -339,6 +355,7 @@ mod tests {
             hole_mpath_cm: 100.0,
             cie_grid: None,
             fwhm_electronic_kev: 4.0,
+            simulate_resolution: true,
             simulate_xrays: false,
             cutoff_kev: 0.0,
             exclude_mask: 0,
@@ -429,6 +446,7 @@ mod tests {
             hole_mpath_cm: 0.08,
             cie_grid: None,
             fwhm_electronic_kev: 0.0,
+            simulate_resolution: false,
             simulate_xrays: true,
             cutoff_kev: 5.0,
             exclude_mask: 0,

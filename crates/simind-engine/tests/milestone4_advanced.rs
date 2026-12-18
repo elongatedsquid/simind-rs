@@ -89,6 +89,7 @@ fn czt_detector_and_special_collimators_and_scorers() -> TestResult {
         hole_mpath_cm: 0.5,
         cie_grid: None,
         fwhm_electronic_kev: 3.5,
+        simulate_resolution: true,
         simulate_xrays: true,
         cutoff_kev: 5.0,
         exclude_mask: 0,

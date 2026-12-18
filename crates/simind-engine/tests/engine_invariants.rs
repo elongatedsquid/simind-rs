@@ -166,6 +166,7 @@ fn extra_scorers_myocard_transmission_cover_and_czt_conservation_invariants() ->
             hole_mpath_cm: 0.5,
             cie_grid: None,
             fwhm_electronic_kev: 3.0,
+            simulate_resolution: true,
             simulate_xrays: false,
             cutoff_kev: 5.0,
             exclude_mask: 0,

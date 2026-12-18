@@ -20,6 +20,42 @@ pub fn transport_cover_layer<R: SimRng>(
     cutoff_kev: f64,
     rng: &mut R,
 ) -> bool {
+    transport_cover_layer_bounded(
+        photon,
+        thickness_cm,
+        table,
+        exclude_mask,
+        simulate_xrays,
+        cutoff_kev,
+        |_, _| true,
+        rng,
+    )
+}
+
+/// Transport a photon through a protective cover slab while enforcing lateral detector aperture
+/// bounds on entry, intermediate scatter sites, and rear exit (`z = z_back`).
+#[expect(clippy::too_many_arguments, reason = "bounded cover transport kernel")]
+pub fn transport_cover_layer_bounded<R, F>(
+    photon: &mut Photon,
+    thickness_cm: f64,
+    table: &CrossSectionTable,
+    exclude_mask: u8,
+    simulate_xrays: bool,
+    cutoff_kev: f64,
+    inside_aperture: F,
+    rng: &mut R,
+) -> bool
+where
+    R: SimRng,
+    F: Fn(f64, f64) -> bool,
+{
+    if photon.dir.z <= 0.0
+        || photon.energy_kev <= cutoff_kev
+        || photon.weight <= 0.0
+        || !inside_aperture(photon.pos.x, photon.pos.y)
+    {
+        return false;
+    }
     if thickness_cm <= 0.0 {
         return true;
     }
@@ -37,7 +73,7 @@ pub fn transport_cover_layer<R: SimRng>(
             if photon.dir.z > 0.0 {
                 let dz = z_back - photon.pos.z;
                 photon.advance(dz / photon.dir.z);
-                return true;
+                return inside_aperture(photon.pos.x, photon.pos.y);
             }
             return false;
         }
@@ -48,13 +84,16 @@ pub fn transport_cover_layer<R: SimRng>(
         if next_z >= z_back && photon.dir.z > 0.0 {
             let dz = z_back - photon.pos.z;
             photon.advance(dz / photon.dir.z);
-            return true;
+            return inside_aperture(photon.pos.x, photon.pos.y);
         }
         if next_z <= z_front && photon.dir.z < 0.0 {
             return false;
         }
 
         photon.advance(step);
+        if !inside_aperture(photon.pos.x, photon.pos.y) {
+            return false;
+        }
         match sample_interaction(cs, rng) {
             InteractionKind::Photoelectric => {
                 if simulate_xrays

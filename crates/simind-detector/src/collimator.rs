@@ -120,21 +120,31 @@ impl AnalyticalCollimator {
                 };
                 (area_hex, area_cell, d_vert)
             }
-            HoleShape::Square | HoleShape::Other(4) => {
+            HoleShape::Square => {
                 let d_y = if dy > 0.0 { dy } else { dx };
+                let s_y = if sy > 0.0 { sy } else { sx };
                 let area_sq = dx * d_y;
-                let area_cell = (dx + sx) * (d_y + sy);
+                let area_cell = (dx + sx) * (d_y + s_y);
                 (area_sq, area_cell, (dx * dx + d_y * d_y).sqrt())
             }
+            HoleShape::Other(1) => {
+                // SIMIND code 1: Triangular holes (`hole_shape_` 0x45c280)
+                let s_y = if sy > 0.0 { sy } else { sx };
+                let frey_hole = 0.371_257_624 * dx;
+                let frey_septa = (0.353_553_39 * (dx + 0.5 * s_y) - frey_hole).max(0.0);
+                let r_cell = frey_hole + frey_septa;
+                (PI * frey_hole * frey_hole, PI * r_cell * r_cell, dx)
+            }
             HoleShape::Circular | HoleShape::Other(_) => {
-                let r = 0.5 * dx;
-                let area_circ = PI * r * r;
+                let d_y = if dy > 0.0 { dy } else { dx };
+                let s_y = if sy > 0.0 { sy } else { sx };
+                let area_circ = 0.25 * PI * dx * d_y;
                 let area_cell = if shx > 0.0 && shy > 0.0 {
                     2.0 * shx * shy
                 } else {
-                    (dx + sx) * (dx + sx)
+                    (dx + sx) * (d_y + s_y)
                 };
-                (area_circ, area_cell, dx)
+                (area_circ, area_cell, dx.max(d_y))
             }
         };
 
@@ -161,27 +171,32 @@ impl AnalyticalCollimator {
         self.theta_max_rad.to_degrees()
     }
 
-    /// Evaluate Frey's analytical Geometric Transfer Function for `t in [0, 1)` via 2 KB `const` LUT
-    /// (zero `sqrt`, zero `acos`, `< 2e-6` max error).
+    /// Evaluate Frey's analytical Geometric Transfer Function for `t in [0, 1]` via 2 KB `const` LUT
+    /// (zero `sqrt`, zero `acos`, `< 2e-6` max error; clamps `t >= 1` or `NaN` to `0.0`).
     #[inline(always)]
     pub fn eval_gtf_from_t(&self, t: f64) -> f64 {
-        let pos = t * (GTF_LUT_N as f64);
+        if !t.is_finite() || t >= 1.0 {
+            return 0.0;
+        }
+        let pos = t.max(0.0) * (GTF_LUT_N as f64);
         let i = (pos as usize).min(GTF_LUT_N - 1);
         let frac = pos - (i as f64);
         let v0 = GTF_OVERLAP_LUT[i];
         let v1 = GTF_OVERLAP_LUT[i + 1];
-        self.gtf_scale * (v0 + frac * (v1 - v0))
+        (self.gtf_scale * (v0 + frac * (v1 - v0))).max(0.0)
     }
 
     /// Propagate `photon` analytically through the parallel-hole collimator (`collim_0_`).
     ///
     /// Projects `(x, y)` onto the detector face `z = z_detector_cm` and multiplies `photon.weight`
     /// by Eric Frey's analytical Geometric Transfer Function (circle-overlap area / unit-cell area).
-    /// Returns `false` if the photon falls outside the collimator acceptance cone.
+    /// Returns `false` if the photon originates behind the collimator entrance face or falls outside
+    /// the collimator acceptance cone.
     #[inline]
     pub fn transmit(&self, photon: &mut Photon) -> bool {
+        let dz_front = self.z_collimator_front_cm - photon.pos.z;
         let dz = self.z_detector_cm - photon.pos.z;
-        if photon.dir.z <= 1.0e-12 || dz < 0.0 {
+        if photon.dir.z <= 1.0e-12 || dz_front < -1.0e-9 || dz < 0.0 {
             photon.weight = 0.0;
             return false;
         }
@@ -249,13 +264,14 @@ mod tests {
             assert!((const_gtf_overlap(t) - exact).abs() < 2e-7);
         }
 
-        // Test all hole shape configurations (Hex default pitch, Square default & explicit dy, Circular shifted & unshifted)
+        // Test all hole shape configurations (Hex=3, Square=4, Circular=2 shifted & unshifted, Triangular=1)
         for (shape_code, dy, shx, shy) in [
             (3.0, 0.0, 0.0, 0.0),
+            (4.0, 0.0, 0.0, 0.0),
+            (4.0, 0.25, 0.0, 0.0),
             (2.0, 0.0, 0.0, 0.0),
-            (2.0, 0.25, 0.0, 0.0),
+            (2.0, 0.0, 0.14, 0.24),
             (1.0, 0.0, 0.0, 0.0),
-            (1.0, 0.0, 0.14, 0.24),
         ] {
             let mut cfg = SimConfig::default();
             let _ = cfg.params.set(12, 20.0);
@@ -283,6 +299,13 @@ mod tests {
 
             let mut ph_wide = Photon::new(DVec3::ZERO, DVec3::new(0.8, 0.0, 0.6), 140.0, 1.0);
             assert!(!col.transmit(&mut ph_wide) && ph_wide.weight == 0.0);
+
+            // Public eval_gtf_from_t clamps t >= 1.0 and NaN to 0.0 (never negative) and rejects behind-front emissions
+            assert_eq!(col.eval_gtf_from_t(1.0), 0.0);
+            assert_eq!(col.eval_gtf_from_t(1.5), 0.0);
+            assert_eq!(col.eval_gtf_from_t(f64::NAN), 0.0);
+            let mut ph_behind = Photon::new(DVec3::new(0.0, 0.0, col.z_collimator_front_cm + 0.5), DVec3::Z, 140.0, 1.0);
+            assert!(!col.transmit(&mut ph_behind) && ph_behind.weight == 0.0);
         }
 
         // Rotated hexagonal preset (dx = d/cos(30), dy = d, code = -3) must have the exact same

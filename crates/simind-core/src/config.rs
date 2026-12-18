@@ -682,10 +682,10 @@ pub enum HoleShape {
 impl HoleShape {
     pub const fn from_code(code: i32) -> Self {
         match code {
-            1 => Self::Circular,
-            2 => Self::Square,
+            2 | -2 => Self::Circular,
             3 => Self::Hexagonal,
             -3 => Self::HexagonalRotated,
+            4 | -4 => Self::Square,
             other => Self::Other(other),
         }
     }
@@ -967,10 +967,13 @@ mod tests {
         }
 
         for (code, expected, lbl) in [
-            (1, HoleShape::Circular, "Circular"),
-            (2, HoleShape::Square, "Square"),
+            (2, HoleShape::Circular, "Circular"),
+            (-2, HoleShape::Circular, "Circular"),
+            (4, HoleShape::Square, "Square"),
+            (-4, HoleShape::Square, "Square"),
             (3, HoleShape::Hexagonal, "Hexagonal"),
             (-3, HoleShape::HexagonalRotated, "Hexagonal"),
+            (1, HoleShape::Other(1), "Custom"),
             (9, HoleShape::Other(9), "Custom"),
         ] {
             let v = HoleShape::from_code(code);

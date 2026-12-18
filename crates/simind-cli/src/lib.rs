@@ -244,6 +244,7 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
             hole_mpath_cm: spec.detector.czt_hole_mpath_cm,
             cie_grid: None,
             fwhm_electronic_kev: spec.detector.czt_fwhm_electronic_kev,
+            simulate_resolution: detector.simulate_resolution,
             simulate_xrays: detector.simulate_xrays,
             cutoff_kev: detector.cutoff_kev,
             exclude_mask: detector.crystal_exclude_mask,

@@ -368,7 +368,7 @@ energy_window_high_kev = 400.0
 
     let opts = RunOptions {
         seed: 99,
-        histories_override: Some(1_000_000),
+        histories_override: Some(4_000_000),
         input_name: "mc_i131".to_owned(),
         output_name: "mc_i131".to_owned(),
         command_line: "cargo test".to_owned(),
@@ -482,6 +482,7 @@ fn gpu_rejects_cpu_only_modes_cleanly() -> TestResult {
         hole_mpath_cm: 1.0,
         cie_grid: None,
         fwhm_electronic_kev: 2.0,
+        simulate_resolution: true,
         simulate_xrays: false,
         cutoff_kev: 20.0,
         exclude_mask: 0,

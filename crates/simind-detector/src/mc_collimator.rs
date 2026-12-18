@@ -2,7 +2,9 @@
 //! penetration, Compton/Rayleigh scatter, and K-X-ray fluorescence, plus `Dual` collimator.
 
 use crate::collimator::AnalyticalCollimator;
-use crate::special_collimators::{FanBeamCollimator, PinholeCollimator, SlitSlatCollimator};
+use crate::special_collimators::{
+    ConeBeamCollimator, FanBeamCollimator, PinholeCollimator, SlitSlatCollimator,
+};
 use simind_core::{
     fast_ln, tables::CR4_ENERGY_STEP_KEV, CollimatorRoutine, CollimatorType, CrossSectionTable,
     HoleShape, IniConfig, InteractionKind, Photon, SimConfig, SimRng,
@@ -52,7 +54,11 @@ impl MonteCarloCollimator {
             hole_x_cm
         };
         let sx = p.collimator_septa_x_cm();
-        let sy = p.collimator_septa_y_cm();
+        let sy = if p.collimator_septa_y_cm() > 0.0 {
+            p.collimator_septa_y_cm()
+        } else {
+            sx
+        };
         let shx = p.collimator_shift_x_cm();
         let shy = p.collimator_shift_y_cm();
 
@@ -161,19 +167,23 @@ impl MonteCarloCollimator {
                 let (c2x, hx, c2y, hy) = corner_offset(lx, ly);
                 inside_hex_rot(c2x, c2y).then_some((hx, hy))
             }
-            HoleShape::Square | HoleShape::Other(4) => {
+            HoleShape::Square => {
                 (lx.abs() <= self.half_hole_x && ly.abs() <= self.half_hole_y).then_some((ix, iy))
             }
             HoleShape::Circular | HoleShape::Other(_) => {
-                let r2 = self.half_hole_x * self.half_hole_x;
+                let rx2 = (self.half_hole_x * self.half_hole_x).max(1.0e-24);
+                let ry2 = (self.half_hole_y * self.half_hole_y).max(1.0e-24);
+                let inside_ell = |dx: f64, dy: f64| -> bool {
+                    (dx * dx) / rx2 + (dy * dy) / ry2 <= 1.0
+                };
                 if self.staggered {
-                    if lx * lx + ly * ly <= r2 {
+                    if inside_ell(lx, ly) {
                         return Some((2 * ix + 1, 2 * iy + 1));
                     }
                     let (c2x, hx, c2y, hy) = corner_offset(lx, ly);
-                    (c2x * c2x + c2y * c2y <= r2).then_some((hx, hy))
+                    inside_ell(c2x, c2y).then_some((hx, hy))
                 } else {
-                    (lx * lx + ly * ly <= r2).then_some((ix, iy))
+                    inside_ell(lx, ly).then_some((ix, iy))
                 }
             }
         }
@@ -206,8 +216,12 @@ impl MonteCarloCollimator {
         if photon.dir.z <= 1.0e-12 || photon.weight <= 0.0 {
             return false;
         }
-        // Advance photon to collimator entrance face z = z_front_cm
+        // Reject photons emitted behind the collimator entrance face; advance interior photons to z = z_front_cm
         let dz_in = self.z_front_cm - photon.pos.z;
+        if dz_in < -1.0e-9 {
+            photon.weight = 0.0;
+            return false;
+        }
         if dz_in > 0.0 {
             photon.advance(dz_in / photon.dir.z);
         }
@@ -284,6 +298,7 @@ impl MonteCarloCollimator {
                         photon.energy_kev = e_xray;
                         photon.dir = sample_isotropic(rng);
                         photon.collimator_xray_flag = 1;
+                        photon.is_xray = true;
                         scattered = true;
                         continue;
                     }
@@ -318,8 +333,9 @@ impl MonteCarloCollimator {
 }
 
 /// Compute Dual-collimator switching energy threshold in keV (`cutoff_col2` in Fortran SIMIND):
-/// uses explicit preset `cutoff_kev` (Index 58) when populated, otherwise solves
-/// `exp(-mu(E) * s_min) == dual_collimator_penetration_pct / 100` on the collimator attenuation table.
+/// uses explicit preset `cutoff_kev` (Index 58) when populated, otherwise solves Anger's oblique
+/// single-septum penetration threshold `exp(-mu(E) * w_min) == dual_collimator_penetration_pct / 100`
+/// where `w_min = s * L / (2 * d + s)` on the collimator attenuation table.
 pub fn compute_dual_cutoff_kev(
     cfg: &SimConfig,
     ini: &IniConfig,
@@ -333,18 +349,21 @@ pub fn compute_dual_cutoff_kev(
         return 100.0;
     };
     let pct = ini.dual_collimator_penetration_pct.clamp(0.01, 99.0);
-    let s_min = cfg.params.collimator_septa_x_cm().max(0.01);
-    let target_mu = -(pct / 100.0).ln() / s_min;
+    let s = cfg.params.collimator_septa_x_cm().max(1.0e-4);
+    let d = cfg.params.collimator_hole_x_cm().max(1.0e-3);
+    let l = cfg.params.collimator_thickness_cm().max(s);
+    let w_min = ((s * l) / (2.0 * d + s)).max(s);
+    let target_mu = -(pct / 100.0).ln() / w_min;
     let excl = ini.exclude_interactions[5];
-    // Scan above Pb 88 keV K-edge (or from 20 keV up) for first energy where mu(E) <= target_mu
+    let min_e = tbl.k_binding_energy_kev[0].max(20.0);
     let n_bins = tbl.linear_lut.len();
-    for idx in (40..n_bins).step_by(2) {
+    for idx in (1..n_bins).step_by(2) {
         let e_kev = (idx as f64) * CR4_ENERGY_STEP_KEV;
-        if e_kev > 90.0 && tbl.lookup(e_kev, excl).total <= target_mu {
+        if e_kev > min_e && tbl.lookup(e_kev, excl).total <= target_mu {
             return e_kev;
         }
     }
-    100.0
+    tbl.max_energy_kev.max(100.0)
 }
 
 /// Unified collimator dispatcher replacing `collim_` (`0x412570`).
@@ -362,6 +381,7 @@ pub enum Collimator {
     },
     Pinhole(PinholeCollimator),
     FanBeam(FanBeamCollimator),
+    ConeBeam(ConeBeamCollimator),
     SlitSlat(SlitSlatCollimator),
     None {
         z_detector_cm: f64,
@@ -377,6 +397,10 @@ impl Collimator {
         }
         let p = &cfg.params;
         let analytical = AnalyticalCollimator::from_config(cfg);
+        let is_mc_or_dual = matches!(
+            p.collimator_routine(),
+            CollimatorRoutine::MonteCarlo | CollimatorRoutine::Dual
+        );
         match p.collimator_type() {
             CollimatorType::Pinhole => {
                 let z_ap = p.distance_to_detector_cm();
@@ -400,9 +424,29 @@ impl Collimator {
                     offset_xy_cm: [p.collimator_shift_x_cm(), p.collimator_shift_y_cm()],
                 });
             }
-            CollimatorType::FanBeam => {
+            CollimatorType::FanBeam if !is_mc_or_dual => {
                 let focal = p.get(57).unwrap_or(0.0);
                 return Self::FanBeam(FanBeamCollimator {
+                    z_detector_cm: analytical.z_detector_cm,
+                    length_cm: analytical.length_cm,
+                    focal_length_cm: focal,
+                    equiv_hole_radius_cm: analytical.equiv_hole_radius_cm,
+                    unit_cell_area_cm2: analytical.unit_cell_area_cm2,
+                });
+            }
+            CollimatorType::Converging if !is_mc_or_dual => {
+                let focal = p.get(57).unwrap_or(0.0).abs();
+                return Self::ConeBeam(ConeBeamCollimator {
+                    z_detector_cm: analytical.z_detector_cm,
+                    length_cm: analytical.length_cm,
+                    focal_length_cm: focal,
+                    equiv_hole_radius_cm: analytical.equiv_hole_radius_cm,
+                    unit_cell_area_cm2: analytical.unit_cell_area_cm2,
+                });
+            }
+            CollimatorType::Diverging if !is_mc_or_dual => {
+                let focal = -p.get(57).unwrap_or(0.0).abs();
+                return Self::ConeBeam(ConeBeamCollimator {
                     z_detector_cm: analytical.z_detector_cm,
                     length_cm: analytical.length_cm,
                     focal_length_cm: focal,
@@ -458,10 +502,27 @@ impl Collimator {
             Self::FanBeam(f) => (2.0 * f.equiv_hole_radius_cm / f.length_cm.max(1.0e-6))
                 .atan()
                 .to_degrees(),
+            Self::ConeBeam(c) => (2.0 * c.equiv_hole_radius_cm / c.length_cm.max(1.0e-6))
+                .atan()
+                .to_degrees(),
             Self::SlitSlat(s) => (s.slat_gap_x_cm / s.slat_length_cm.max(1.0e-6))
                 .atan()
                 .to_degrees(),
             Self::None { .. } => 90.0,
+        }
+    }
+
+    /// Exit Z coordinate (cm) onto which transmitted photons are placed (entrance of cover or crystal).
+    pub const fn exit_z_cm(&self) -> f64 {
+        match self {
+            Self::Analytical(a)
+            | Self::MonteCarlo { analytical: a, .. }
+            | Self::Dual { analytical: a, .. } => a.z_detector_cm,
+            Self::Pinhole(p) => p.z_detector_cm,
+            Self::FanBeam(f) => f.z_detector_cm,
+            Self::ConeBeam(c) => c.z_detector_cm,
+            Self::SlitSlat(s) => s.z_detector_cm,
+            Self::None { z_detector_cm } => *z_detector_cm,
         }
     }
 
@@ -472,7 +533,7 @@ impl Collimator {
                 mc.acceptance_theta_rad(analytical.theta_max_rad)
             }
             Self::Pinhole(p) => p.half_cone_rad.min(0.49 * PI),
-            Self::FanBeam(_) | Self::SlitSlat(_) => 0.45 * PI,
+            Self::FanBeam(_) | Self::ConeBeam(_) | Self::SlitSlat(_) => 0.45 * PI,
             Self::None { .. } => 0.5 * PI,
         }
     }
@@ -503,13 +564,15 @@ impl Collimator {
             }
             Self::Pinhole(p) => p.transmit(photon),
             Self::FanBeam(f) => f.transmit(photon),
+            Self::ConeBeam(c) => c.transmit(photon),
             Self::SlitSlat(s) => s.transmit(photon),
             Self::None { z_detector_cm } => {
-                if photon.dir.z > 1.0e-12 {
-                    let dz = *z_detector_cm - photon.pos.z;
+                let dz = *z_detector_cm - photon.pos.z;
+                if photon.dir.z > 1.0e-12 && dz >= 0.0 {
                     photon.advance(dz / photon.dir.z);
                     true
                 } else {
+                    photon.weight = 0.0;
                     false
                 }
             }
@@ -557,12 +620,12 @@ mod tests {
         let mut rng = XoshiroRng::from_seed_u64(364);
         let ini = IniConfig::default();
 
-        // Lattice periodicity invariant in_septa(x + k*px, y + m*py) == in_septa(x, y) for Hex, Square, Circular
+        // Lattice periodicity invariant in_septa(x + k*px, y + m*py) == in_septa(x, y) for Hex=3, Square=4, Circular=2
         for (shape_code, dy, shx, shy) in [
             (3.0, 0.0, 0.0, 0.0),
             (3.0, 0.28, 0.14, 0.24),
+            (4.0, 0.0, 0.0, 0.0),
             (2.0, 0.0, 0.0, 0.0),
-            (1.0, 0.0, 0.0, 0.0),
         ] {
             let mut cfg = SimConfig::default();
             let _ = cfg.params.set(12, 20.0);
@@ -601,7 +664,7 @@ mod tests {
         let _ = cfg.params.set(46, 0.25);
         let _ = cfg.params.set(48, 0.08);
         let _ = cfg.params.set(52, 2.0);
-        let _ = cfg.params.set(54, 1.0);
+        let _ = cfg.params.set(54, 2.0);
         let _ = cfg.params.set(83, 10.0);
         let _ = cfg.flags.set(4, true);
         let _ = cfg.flags.set(6, true);
@@ -737,5 +800,32 @@ mod tests {
         let _ = ptype_cfg.params.set(53, 3.0);
         let _ = ptype_cfg.params.set(55, 5.0); // SlitSlat
         assert!(matches!(Collimator::from_config(&ptype_cfg, &ini, 100.0), Collimator::SlitSlat(_)));
+        let _ = ptype_cfg.params.set(53, 0.0);
+        let _ = ptype_cfg.params.set(55, 1.0); // Converging -> ConeBeam
+        assert!(matches!(Collimator::from_config(&ptype_cfg, &ini, 100.0), Collimator::ConeBeam(_)));
+        let _ = ptype_cfg.params.set(55, 2.0); // Diverging -> ConeBeam
+        assert!(matches!(Collimator::from_config(&ptype_cfg, &ini, 100.0), Collimator::ConeBeam(_)));
+
+        // 5. Behind-collimator / behind-detector emissions (pos.z > z_front) MUST be rejected, never projected backward!
+        let mut ph_behind_mc = Photon::new(DVec3::new(0.0, 0.0, hmc.z_detector_cm + 5.0), DVec3::Z, 140.0, 1.0);
+        assert!(!hmc.transmit(&mut ph_behind_mc, &zero_tbl, &mut rng));
+        let mut ph_behind_none = Photon::new(DVec3::new(0.0, 0.0, 25.0), DVec3::Z, 140.0, 1.0);
+        assert!(!Collimator::None { z_detector_cm: 20.0 }.transmit(&mut ph_behind_none, None, &mut rng));
+
+        // 6. Anger oblique compute_dual_cutoff_kev keeps custom LEGP (s=0.03, d=0.25, L=4.1) well above 140 keV
+        let mut legp_custom = SimConfig::default();
+        let _ = legp_custom.params.set(46, 0.25);
+        let _ = legp_custom.params.set(48, 0.03);
+        let _ = legp_custom.params.set(52, 4.1);
+        let _ = legp_custom.params.set(58, 0.0);
+        let mut pb_decay = make_pb_table(60.0, 2.0, 1.0, 0.0);
+        for idx in 0..pb_decay.linear_lut.len() {
+            let e = (idx as f64) * CR4_ENERGY_STEP_KEV;
+            let mu = if e >= 88.0 { 75.0 * (88.0 / e).powi(2) } else { 30.0 };
+            pb_decay.photo[idx] = mu;
+        }
+        pb_decay.rebuild_lut();
+        let dual_e = compute_dual_cutoff_kev(&legp_custom, &ini, Some(&pb_decay));
+        assert!(dual_e > 180.0, "Anger oblique LEGP dual cutoff collapsed to {dual_e} keV!");
     }
 }

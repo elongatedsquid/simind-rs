@@ -97,8 +97,9 @@ impl FanBeamCollimator {
         {
             return false;
         }
+        let z_front = self.z_detector_cm - self.length_cm;
         let dz_det = self.z_detector_cm - photon.pos.z;
-        if dz_det < 0.0 {
+        if photon.pos.z > z_front + 1.0e-9 || dz_det < 0.0 {
             photon.weight = 0.0;
             return false;
         }
@@ -115,6 +116,60 @@ impl FanBeamCollimator {
         };
         let d_lat = self.length_cm
             * (slope_x * slope_x + (slope_y - ideal_slope_y).powi(2)).sqrt();
+        let r = self.equiv_hole_radius_cm;
+        let t = d_lat / (2.0 * r);
+        if t >= 1.0 {
+            photon.weight = 0.0;
+            return false;
+        }
+        let overlap = 2.0 * r * r * (t.acos() - t * (1.0 - t * t).max(0.0).sqrt());
+        photon.weight *= overlap / self.unit_cell_area_cm2;
+        photon.pos = DVec3::new(x_det, y_det, self.z_detector_cm);
+        photon.collimator_flag = 0;
+        photon.weight > 0.0
+    }
+}
+
+/// 2D converging (`focal_length_cm > 0`) or diverging (`focal_length_cm < 0`) cone-beam collimator
+/// (`CollimatorType::Converging` / `CollimatorType::Diverging`, SIMIND Index 55 codes `1` and `2`).
+#[derive(Debug, Clone, Copy)]
+pub struct ConeBeamCollimator {
+    pub z_detector_cm: f64,
+    pub length_cm: f64,
+    pub focal_length_cm: f64,
+    pub equiv_hole_radius_cm: f64,
+    pub unit_cell_area_cm2: f64,
+}
+
+impl ConeBeamCollimator {
+    /// Transmit `photon` analytically through a 2D converging/diverging collimator focusing in `(X, Y)`.
+    #[inline]
+    pub fn transmit(&self, photon: &mut Photon) -> bool {
+        if photon.dir.z <= 1.0e-12
+            || photon.weight <= 0.0
+            || self.equiv_hole_radius_cm <= 0.0
+            || self.unit_cell_area_cm2 <= 0.0
+        {
+            return false;
+        }
+        let z_front = self.z_detector_cm - self.length_cm;
+        let dz_det = self.z_detector_cm - photon.pos.z;
+        if photon.pos.z > z_front + 1.0e-9 || dz_det < 0.0 {
+            photon.weight = 0.0;
+            return false;
+        }
+        let slope_x = photon.dir.x / photon.dir.z;
+        let slope_y = photon.dir.y / photon.dir.z;
+        let x_det = photon.pos.x + slope_x * dz_det;
+        let y_det = photon.pos.y + slope_y * dz_det;
+
+        let (ideal_slope_x, ideal_slope_y) = if self.focal_length_cm.abs() > 1.0e-6 {
+            (x_det / self.focal_length_cm, y_det / self.focal_length_cm)
+        } else {
+            (0.0, 0.0)
+        };
+        let d_lat = self.length_cm
+            * ((slope_x - ideal_slope_x).powi(2) + (slope_y - ideal_slope_y).powi(2)).sqrt();
         let r = self.equiv_hole_radius_cm;
         let t = d_lat / (2.0 * r);
         if t >= 1.0 {

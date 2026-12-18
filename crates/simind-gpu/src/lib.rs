@@ -771,7 +771,7 @@ impl GpuEngine {
                 *cutoff_kev as f32,
                 mc.simulate_xrays,
             ),
-            Collimator::Pinhole(_) | Collimator::FanBeam(_) | Collimator::SlitSlat(_) => {
+            Collimator::Pinhole(_) | Collimator::FanBeam(_) | Collimator::ConeBeam(_) | Collimator::SlitSlat(_) => {
                 return Err(GpuError::Unsupported(
                     "specialized pinhole/fan-beam/slit-slat collimators are currently CPU-only"
                         .to_owned(),
