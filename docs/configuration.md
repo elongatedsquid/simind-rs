@@ -26,13 +26,13 @@ simind-rs <INPUT_TOML> [OPTIONS]
 | `--seed <U64>` | — | `u64` | `[simulation].seed` | Override the master PRNG seed (`xoshiro256++`). |
 | `--histories <N>` | `-n` | `u64` | `[simulation].histories` | Override total photon histories per projection. |
 | `--mhd` | — | `bool` | `false` | Also export ITK MetaImage (`projections.mhd` + `projections.raw`). |
-| `--gpu` | — | `bool` | `false` | Execute on the GPU via `wgpu` (Vulkan / Metal / DX12), including native GPU 4D `extra_windows`, `penetrate`, `std_error`, and `pileup_dead_time_us` scoring (falls back automatically to multi-core CPU for CPU-only modes such as `listmode`, `czt`, `collim_forced_sigma_pix`, `pix_spectra`, `luke_num_bins`, or specialized pinhole/Jaszczak geometries). |
+| `--gpu` | — | `bool` | `false` | Execute on the GPU via `wgpu` (Vulkan / Metal / DX12), including native GPU 4D `extra_windows`, `penetrate`, `std_error`, and analytical `pileup_dead_time_us` scoring (falls back automatically to multi-core CPU for CPU-only modes such as `listmode`, `czt`, `pileup_pulse_summing`, `collim_forced_sigma_pix`, `pix_spectra`, `luke_num_bins`, or specialized pinhole/Jaszczak geometries). |
 
 ---
 
 ## 2. `sim.toml` Complete Reference
 
-Every section and field in `sim.toml` is optional — omitted fields fall back to their documented defaults.
+Every section and field in `sim.toml` is optional — omitted fields fall back to their documented defaults. Schema validation is strict (`#[serde(deny_unknown_fields)]` across all sections, `spheres`, `energy_res_model`, and `extra_windows`), so unknown or misspelled keys fail fast at parse time instead of being silently ignored.
 
 ### `[simulation]` — Global Transport Controls
 
@@ -97,6 +97,7 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `focal_length_cm` | `f64` | `20.0` | Focal length (cm) for `pinhole` (aperture-to-detector) or `fan_beam` collimators. |
 | `aperture_radius_cm` | `f64` | `0.25` | Pinhole aperture radius (cm) when `mode = "pinhole"`. |
 | `half_cone_deg` | `f64` | `30.0` | Pinhole acceptance half-cone angle (degrees) when `mode = "pinhole"`. |
+| `pinhole_penetration` | `bool` | `false` | Enable exact 3D Metzler oblique double-cone knife-edge attenuation for `mode = "pinhole"` (and oblique double-wedge knife-edge attenuation for `mode = "slit_slat"`), flagging attenuated edge rays with `collimator_flag = 1`. |
 | `slit_width_cm`, `slat_height_cm`, `slat_gap_cm`, `slat_septa_cm` | `f64` | `0.3`, `3.0`, `0.2`, `0.05` | Slit-slat geometry (cm) when `mode = "slit_slat"`. |
 
 ---
@@ -125,6 +126,8 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `czt_electron_mpath_cm` | `f64` | `5.0` | CZT electron mean drift length $\lambda_e = \mu_e \tau_e E$ in cm for Hecht charge-induction modeling (`model = "czt"`). |
 | `czt_hole_mpath_cm` | `f64` | `0.5` | CZT hole mean drift length $\lambda_h = \mu_h \tau_h E$ in cm for Hecht tailing (`model = "czt"`). |
 | `czt_fwhm_electronic_kev` | `f64` | `3.0` | CZT baseline electronic readout noise FWHM in keV, combined in quadrature with Fano carrier-generation variance when `simulate_resolution = true` (`model = "czt"`). |
+| `czt_cloud_sigma_cm` | `f64` | `0.0` | Lateral 2D Gaussian electron-cloud radius $\sigma$ in cm (`0.0` = point charge) for 3D CIE Gauss-Hermite averaging and separable `erf` inter-pixel charge sharing across adjacent anode pads (`model = "czt"`). |
+| `czt_multi_pixel` | `bool` | `false` | When `true` (`model = "czt"`), reads out each triggered anode pad independently (with noise-floor ASIC discrimination, capturing multi-site Compton/K-X-ray splits and inter-pixel charge-sharing loss) instead of snapping the energy-weighted centroid to a single pixel. |
 
 #### `[detector.energy_res_model]` (Optional Parametric Energy Resolution)
 
@@ -159,12 +162,13 @@ Every section and field in `sim.toml` is optional — omitted fields fall back t
 | `energy_window_low_kev` | `f64` | `126.0` | Primary photopeak window lower bound (keV). |
 | `energy_window_high_kev` | `f64` | `154.0` | Primary photopeak window upper bound (keV). |
 | `extra_windows` | `Array<Table>` | `[]` | Optional list of additional energy windows (`{ lower_kev, upper_kev, scatter_flag }`) for 4D multi-window SPECT scatter scoring. Each window writes 3D `(num_projections, matrix_j, matrix_i)` volumes `window_N_total.nii.gz` and `window_N_scatter.nii.gz` (plus `window_N_primary.nii.gz` when `scatter_flag > 0`). |
-| `listmode` | `bool` | `false` | Write streaming event-by-event list-mode output (`listmode.csv`). |
+| `listmode` | `bool` | `false` | Stream event-by-event list-mode detections directly to `listmode.csv` in bounded-memory deterministic wave chunks (CPU). |
 | `listmode_full_spectrum` | `bool` | `false` | When `listmode = true`, record events across the full energy spectrum instead of gating inside `[energy_window_low_kev, energy_window_high_kev]`. |
-| `std_error` | `bool` | `false` | Write pixel-wise Monte Carlo standard error volume (`std_error.nii.gz`, supported natively on both CPU and `--gpu`). |
+| `std_error` | `bool` | `false` | Write pixel-wise Monte Carlo standard error volume (`std_error.nii.gz`, preserving exact within-history multi-branch pixel covariance on CPU and supported natively on `--gpu`). |
 | `penetrate` | `bool` | `false` | Write geometric / septal-penetration / septal-scatter split volumes (`penetrate_geom.nii.gz`, `penetrate_pen.nii.gz`, `penetrate_scat.nii.gz`, supported natively on both CPU and `--gpu`). |
 | `pileup_dead_time_us` | `f64` | `0.0` | Paralyzable dead-time resolving time in microseconds (`> 0.0` reports dead-time survival fraction and writes `pileup_projections.nii.gz`). |
-| `collim_forced_sigma_pix` | `f64` | `0.0` | Optional 2D FFT Gaussian collimator PSF blur $\sigma$ in pixels (`> 0.0` writes `collim_forced.nii.gz`, CPU). |
+| `pileup_pulse_summing` | `bool` | `false` | When `pileup_dead_time_us > 0.0`, simulate coincident $m \ge 2$ multi-photon sum-energy peaks ($E_{\text{sum}} = \sum E_k$) and energy-weighted Anger centroid shifts via exact Knoll/Muller paralyzable burst renewal statistics, writing sum-shifted `pileup_projections.nii.gz` and `pileup_spectrum.csv` (CPU). |
+| `collim_forced_sigma_pix` | `f64` | `0.0` | Optional zero-padded linear 2D FFT Gaussian collimator PSF blur $\sigma$ in pixels (`> 0.0` writes `collim_forced.nii.gz` without periodic wrap-around, CPU). |
 | `pix_spectra` | `bool` | `false` | Record per-pixel pulse-height spectra cube (`pix_spectra.nii.gz` of shape `(num_energy_channels, matrix_j, matrix_i)`, CPU). |
 | `luke_num_bins` | `usize` | `0` | Radial / MBP histogram bin count (`> 0` writes `luke_radial.csv` with bin width `pixel_size_cm`, CPU). |
 
@@ -204,11 +208,12 @@ Running `simind-rs sim.toml -o out/` creates:
 | `out/projections.nii.gz` | NIfTI-1 (`f32`) | 3D projection stack `(num_projections, matrix_j, matrix_i)` with `pixdim` set to `pixel_size_cm * 10` mm. |
 | `out/projections.mhd` + `.raw` | MetaImage | Written when `--mhd` is passed (compatible with ITK / SimpleITK / 3D Slicer / OpenGATE). |
 | `out/window_N_{total,scatter,primary}.nii.gz` | NIfTI-1 (`f32`) | 3D `(num_projections, matrix_j, matrix_i)` volumes written for each entry in `[scoring].extra_windows` (`primary` written when `scatter_flag > 0`). |
-| `out/std_error.nii.gz` | NIfTI-1 (`f32`) | Pixel-wise standard error $\sqrt{\sum w^2}$ volume when `[scoring].std_error = true` (CPU & `--gpu`). |
+| `out/std_error.nii.gz` | NIfTI-1 (`f32`) | Pixel-wise standard error $\sqrt{\sum_h (\sum_{b \in h} w_{h,b})^2}$ volume when `[scoring].std_error = true` (CPU & `--gpu`). |
 | `out/penetrate_{geom,pen,scat}.nii.gz` | NIfTI-1 (`f32`) | Geometric, septal-penetration, and collimator-scatter projection components when `[scoring].penetrate = true` (CPU & `--gpu`). |
-| `out/pileup_projections.nii.gz` | NIfTI-1 (`f32`) | Dead-time attenuated projections scaled by $e^{-R\tau}$ when `[scoring].pileup_dead_time_us > 0.0` (CPU & `--gpu`). |
-| `out/listmode.csv` | CSV | Streaming event-by-event detections when `[scoring].listmode = true` (CPU). |
-| `out/collim_forced.nii.gz` | NIfTI-1 (`f32`) | 2D FFT Gaussian PSF-convolved projections when `[scoring].collim_forced_sigma_pix > 0.0` (CPU). |
+| `out/pileup_projections.nii.gz` | NIfTI-1 (`f32`) | Dead-time attenuated projections ($e^{-R\tau}$ scaling, or Anger sum-pulse shifted projections when `pileup_pulse_summing = true`) when `[scoring].pileup_dead_time_us > 0.0`. |
+| `out/pileup_spectrum.csv` | CSV | Paralyzable dead-time + coincident $m \ge 2$ sum-peak pulse-height spectrum (`channel,energy_kev,counts`) when `pileup_dead_time_us > 0.0` and `pileup_pulse_summing = true` (CPU). |
+| `out/listmode.csv` | CSV | Wave-streamed event-by-event detections (`x_cm,y_cm,energy_kev,weight,proj_index,scatter_order,collimator_flag,is_xray`) when `[scoring].listmode = true` (CPU). |
+| `out/collim_forced.nii.gz` | NIfTI-1 (`f32`) | Zero-padded linear 2D FFT Gaussian PSF-convolved projections when `[scoring].collim_forced_sigma_pix > 0.0` (CPU). |
 | `out/pix_spectra.nii.gz` | NIfTI-1 (`f32`) | Per-pixel energy spectra `(num_energy_channels, matrix_j, matrix_i)` when `[scoring].pix_spectra = true` (CPU). |
 | `out/luke_radial.csv` | CSV | Radial counts histogram when `[scoring].luke_num_bins > 0` (CPU). |
 
