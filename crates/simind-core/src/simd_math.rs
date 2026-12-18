@@ -1,12 +1,33 @@
 //! Pure-safe (`#![forbid(unsafe_code)]`) 8-wide `f32x8` SIMD kernels for lockstep
 //! Monte Carlo primary/forced-detection transport (compiles to AVX2/FMA on x86-64).
 
-use wide::{f32x8, CmpGt, CmpLt};
+use wide::{f32x8, i32x8, CmpGt, CmpLt};
 
-/// 8-wide `exp(x)` accurate to `< 1e-6` relative error on `[-87, 88]`.
+/// 8-wide `exp(x)` accurate to `< 1e-6` relative error on `[-87, 88]`, saturating cleanly at
+/// `exp(-87)` and `exp(88)` (avoiding `wide::f32x8::exp`'s silent `0.0` wrap-to-zero above `87.3`).
 #[inline(always)]
 pub fn fast_exp_f32x8(x: f32x8) -> f32x8 {
-    x.max(f32x8::splat(-87.0)).min(f32x8::splat(88.0)).exp()
+    const LN2_HI: f32 = 0.693_145_75;
+    const LN2_LO: f32 = 1.428_606_8e-6;
+    let xc = x.max(f32x8::splat(-87.0)).min(f32x8::splat(88.0));
+    let kf = (xc * f32x8::splat(std::f32::consts::LOG2_E)).round();
+    let r = (xc - kf * f32x8::splat(LN2_HI)) - kf * f32x8::splat(LN2_LO);
+    let p = f32x8::ONE
+        + r * (f32x8::ONE
+            + r * (f32x8::splat(0.5)
+                + r * (f32x8::splat(1.0 / 6.0)
+                    + r * (f32x8::splat(1.0 / 24.0)
+                        + r * (f32x8::splat(1.0 / 120.0) + r * f32x8::splat(1.0 / 720.0))))));
+    let k_int: i32x8 = kf.round_int();
+    let scale_bits: i32x8 = (k_int + i32x8::splat(127)) << 23;
+    let scale: f32x8 = bytemuck_cast_i32x8_to_f32x8(scale_bits);
+    p * scale
+}
+
+#[inline(always)]
+fn bytemuck_cast_i32x8_to_f32x8(bits: i32x8) -> f32x8 {
+    let arr: [i32; 8] = bits.into();
+    f32x8::new(arr.map(|b| f32::from_bits(b as u32)))
 }
 
 /// 8-wide Frey analytical Geometric Transfer Function `gtf_scale * (acos(t) - t * sqrt(1 - t^2))`

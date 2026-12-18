@@ -115,9 +115,12 @@ const LN_LUT_F32: [(f32, f32); LN_LUT_SIZE] = {
     table
 };
 
-/// Fast `f32` `exp(x)` accurate to `< 2e-6` relative error on `[-87, 88]`.
+/// Fast `f32` `exp(x)` accurate to `< 1e-6` relative error on `[-87, 88]` using Cody-Waite range reduction.
 #[inline(always)]
 pub fn fast_exp_f32(x: f32) -> f32 {
+    // Cody-Waite split of ln(2): LN2_HI has 8 zero low mantissa bits so `kf * LN2_HI` is exact for |kf| <= 128.
+    const LN2_HI: f32 = 0.693_145_75;
+    const LN2_LO: f32 = 1.428_606_8e-6;
     if x < -87.0 {
         return 0.0;
     }
@@ -126,8 +129,11 @@ pub fn fast_exp_f32(x: f32) -> f32 {
     }
     let kf = (x * std::f32::consts::LOG2_E).round();
     let k = kf as i32;
-    let r = x - kf * std::f32::consts::LN_2;
-    let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0)))));
+    let r = (x - kf * LN2_HI) - kf * LN2_LO;
+    let p = 1.0
+        + r * (1.0
+            + r * (0.5
+                + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0))))));
     let scale_bits = ((k + 127) as u32) << 23;
     p * f32::from_bits(scale_bits)
 }
